@@ -1,0 +1,126 @@
+package alert
+
+import (
+	"bytes"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// gate is a writer that blocks until released, as a journal pipe that stopped draining.
+type gate struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	ch  chan struct{}
+}
+
+func (g *gate) Write(p []byte) (int, error) {
+	<-g.ch
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.buf.Write(p)
+}
+
+// p4n-W5b-r3-7: Alert never waits for the writer, so a receive loop that raises one
+// is not stopped by a journal that does not drain.
+func TestLogAlertDoesNotWaitForTheWriter(t *testing.T) {
+	g := &gate{ch: make(chan struct{})}
+	l := &Log{W: g}
+	done := make(chan struct{})
+	go func() {
+		for i := 0; i < 5*logQueue; i++ { // more than the queue holds, all different codes
+			l.Alert(Alert{Code: fmt.Sprintf("c%d", i), Detail: "x"})
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Alert blocked on a writer that does not drain")
+	}
+	if l.dropped.Load() == 0 {
+		t.Error("nothing was dropped although the queue overflowed")
+	}
+	close(g.ch)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		g.mu.Lock()
+		n := strings.Count(g.buf.String(), "\n")
+		g.mu.Unlock()
+		if n >= logQueue {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Error("the queued lines were never written")
+}
+
+func TestLogRateLimitsOneCode(t *testing.T) {
+	g := &gate{ch: make(chan struct{})}
+	close(g.ch)
+	now := time.Unix(1000, 0)
+	l := &Log{W: g, Now: func() time.Time { return now }}
+	l.Alert(Alert{Code: "a", Detail: "1"})
+	l.Alert(Alert{Code: "a", Detail: "2"})
+	now = now.Add(2 * time.Minute)
+	l.Alert(Alert{Code: "a", Detail: "3"})
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		g.mu.Lock()
+		s := g.buf.String()
+		g.mu.Unlock()
+		if strings.Count(s, "\n") == 2 {
+			if strings.Contains(s, `"2"`) {
+				t.Fatal("a second alert of one code within a minute was written")
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expected two lines")
+}
+
+// A clear is one fixed line, held to one a minute like an alert, and it never keeps the
+// next alert of its code from being written.
+func TestLogClearLineIsFixedAndBounded(t *testing.T) {
+	var buf lockedBuf
+	now := time.Unix(1_800_000_000, 0)
+	l := &Log{W: &buf, Now: func() time.Time { return now }}
+	l.Alert(Alert{Code: HubUnreachable, Detail: "x"})
+	l.Clear(HubUnreachable)
+	l.Clear(HubUnreachable) // inside the minute: dropped
+	l.Alert(Alert{Code: HubUnreachable, Detail: "x"})
+	now = now.Add(61 * time.Second)
+	l.Alert(Alert{Code: HubUnreachable, Detail: "x"})
+	l.Clear(HubUnreachable)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && strings.Count(buf.String(), "\n") < 4 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	got := buf.String()
+	if n := strings.Count(got, "alert_clear code=hub_unreachable"); n != 2 {
+		t.Errorf("%d clear lines, want 2:\n%s", n, got)
+	}
+	if n := strings.Count(got, "alert code=hub_unreachable"); n != 2 {
+		t.Errorf("%d alert lines, want 2:\n%s", n, got)
+	}
+}
+
+type lockedBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
