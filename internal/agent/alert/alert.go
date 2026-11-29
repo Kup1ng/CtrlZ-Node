@@ -202,10 +202,7 @@ func (l *Log) Alert(a Alert) { l.TryAlert(a) }
 // TryAlert implements Trier: false when the minute of the code has not ended or the
 // queue was full, so the caller can ask again at its next look.
 func (l *Log) TryAlert(a Alert) bool {
-	if !l.due(a.Code) {
-		return false
-	}
-	return l.write(fmt.Sprintf("ctrlz-agent alert code=%s detail=%q\n", a.Code, a.Detail))
+	return l.try(a.Code, fmt.Sprintf("ctrlz-agent alert code=%s detail=%q\n", a.Code, a.Detail))
 }
 
 // Clear implements Clearer: one fixed line, held to the same one a minute for a code
@@ -214,15 +211,15 @@ func (l *Log) Clear(code string) { l.TryClear(code) }
 
 // TryClear implements Trier.
 func (l *Log) TryClear(code string) bool {
-	if !l.due("clear:" + code) {
-		return false
-	}
-	return l.write(fmt.Sprintf("ctrlz-agent alert_clear code=%s\n", code))
+	return l.try("clear:"+code, fmt.Sprintf("ctrlz-agent alert_clear code=%s\n", code))
 }
 
-// due reports whether key has not written a line in the last minute, and notes that it
-// does now.
-func (l *Log) due(key string) bool {
+// try queues line unless key wrote one in the last minute. The minute starts only when
+// the line is queued: a line dropped because the queue was full must not hold the key
+// back for a minute, or the caller's next look (which is the retry the Trier contract
+// promises) would be refused for a line that was never written. write does not block,
+// so holding mu across it costs nothing and keeps two callers from both passing.
+func (l *Log) try(key, line string) bool {
 	now := time.Now
 	if l.Now != nil {
 		now = l.Now
@@ -234,6 +231,9 @@ func (l *Log) due(key string) bool {
 	}
 	t := now()
 	if p, ok := l.last[key]; ok && t.Sub(p) < time.Minute {
+		return false
+	}
+	if !l.write(line) {
 		return false
 	}
 	l.last[key] = t
@@ -275,26 +275,35 @@ func (m Multi) Alert(a Alert) {
 	}
 }
 
-// TryAlert implements Trier: written when any member wrote it (a member that cannot
-// refuse counts as written), so a counter beside the journal does not make the caller
-// believe the journal has the line.
+// TryAlert implements Trier: every member hears the alert, and the answer is false
+// while any member that can refuse (a Trier) refused. A member that cannot refuse, a
+// counter, is neutral: it must not make the caller believe the journal has a line it
+// held back (CA-r1-1). With no Trier among the members the answer is true.
 func (m Multi) TryAlert(a Alert) bool {
-	ok := false
+	ok := true
 	for _, x := range m {
-		if Raise(x, a) {
-			ok = true
+		if t, isTrier := x.(Trier); isTrier {
+			if !t.TryAlert(a) {
+				ok = false
+			}
+			continue
 		}
+		x.Alert(a)
 	}
 	return ok
 }
 
 // TryClear implements Trier, as TryAlert does.
 func (m Multi) TryClear(code string) bool {
-	ok := false
+	ok := true
 	for _, x := range m {
-		if TryClear(x, code) {
-			ok = true
+		if t, isTrier := x.(Trier); isTrier {
+			if !t.TryClear(code) {
+				ok = false
+			}
+			continue
 		}
+		Clear(x, code)
 	}
 	return ok
 }

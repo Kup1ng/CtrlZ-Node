@@ -607,8 +607,21 @@ func TestSecondHubLossInsideTheMinuteIsWrittenWhenItEnds(t *testing.T) {
 	l.start()
 	s := l.session()
 	_ = s.Send(serverTime())
+	// Let the agent take that ServerTime before the clock moves. Moved at once, the
+	// ServerTime is read at the new time: the agent sees a 40 s offset and a fresh
+	// ServerTime, so the hub is never lost and the first alert never comes (red-1).
+	time.Sleep(150 * time.Millisecond)
 
-	last := func() string { ls := j.lines(); return ls[len(ls)-1] }
+	// The last line about the hub: other codes (a skew, an Unbound unit) share the journal.
+	last := func() string {
+		out := ""
+		for _, ln := range j.lines() {
+			if strings.Contains(ln, "hub_unreachable") {
+				out = ln
+			}
+		}
+		return out
+	}
 	l.skew.Store(40)
 	eventually(t, "the first alert", func() bool { return strings.Contains(last(), "alert code=hub_unreachable") })
 	l.skew.Store(0)

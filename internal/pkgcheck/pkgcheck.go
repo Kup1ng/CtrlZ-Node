@@ -924,9 +924,19 @@ var loggingPinned = [][2]string{
 
 // loggingProblems lists what is wrong with the logging settings of one rendered
 // configuration. Unbound takes the last value of a repeated key, so a key must stand
-// once or a later line could undo the pinned one.
+// once or a later line could undo the pinned one. A dnstap clause streams every query
+// name and client address to a socket, and an include: can bring in any setting this
+// check never sees, so neither may appear in the rendered file at all.
 func loggingProblems(conf string) []string {
 	var out []string
+	sc := bufio.NewScanner(strings.NewReader(conf))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if strings.HasPrefix(line, "dnstap") || strings.HasPrefix(line, "include") {
+			key, _, _ := strings.Cut(line, ":")
+			out = append(out, fmt.Sprintf("%s must not appear in the rendered configuration (it can send queries to a socket or hide a setting from this check, SC 5.2a)", key))
+		}
+	}
 	for _, kv := range loggingPinned {
 		vals := keyValues(conf, kv[0])
 		if len(vals) != 1 || vals[0] != kv[1] {

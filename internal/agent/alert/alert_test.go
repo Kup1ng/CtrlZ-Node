@@ -149,13 +149,56 @@ func TestLogTryReportsWhetherTheLineWasWritten(t *testing.T) {
 	if !Raise(l, a) || !TryClear(l, HubUnreachable) {
 		t.Fatal("the lines were not written when the minute was over")
 	}
-	// A counter has no bound, and Multi is written when any member wrote.
+	// A counter has no bound, so alone it always counts as written.
 	var m Memory
 	if !Raise(&m, a) || !TryClear(&m, HubUnreachable) {
 		t.Fatal("Memory reported a line held back")
 	}
+	// Beside a journal that held the line back, a counter must not make Multi say
+	// written (CA-r2-1); the counter still hears it.
 	now = now.Add(time.Second)
-	if !Raise(Multi{l, &m}, a) {
-		t.Fatal("Multi with a counter reported held back")
+	if Raise(Multi{l, &m}, a) || TryClear(Multi{l, &m}, HubUnreachable) {
+		t.Fatal("Multi with a counter reported written while the journal held the line back")
+	}
+	if m.Count(HubUnreachable) != 2 || m.Cleared(HubUnreachable) != 2 {
+		t.Fatalf("the counter did not hear every try: %d raised, %d cleared", m.Count(HubUnreachable), m.Cleared(HubUnreachable))
+	}
+	// Order does not matter, and with no Trier member the answer is true.
+	if Raise(Multi{&m, l}, a) {
+		t.Fatal("Multi{counter, journal} reported written while the journal held the line back")
+	}
+	if !Raise(Multi{&m, Discard{}}, a) || !TryClear(Multi{&m}, HubUnreachable) {
+		t.Fatal("Multi of members that cannot refuse reported held back")
+	}
+	now = now.Add(time.Minute)
+	if !Raise(Multi{l, &m}, a) || !TryClear(Multi{l, &m}, HubUnreachable) {
+		t.Fatal("Multi did not report written once the journal wrote")
+	}
+}
+
+// A line dropped because the queue was full does not start the minute of its code, so
+// the caller's next look is not refused for a line that was never written (CA-r2-2).
+func TestLogDroppedLineDoesNotHoldItsCodeForAMinute(t *testing.T) {
+	g := &gate{ch: make(chan struct{})}
+	now := time.Unix(1_800_000_000, 0)
+	l := &Log{W: g, Now: func() time.Time { return now }}
+	// The writer takes one line and blocks on it; the queue then fills with others.
+	for i := 0; i < logQueue+2; i++ {
+		l.TryAlert(Alert{Code: fmt.Sprintf("fill%d", i), Detail: "x"})
+	}
+	a := Alert{Code: HubUnreachable, Detail: "x"}
+	if l.TryAlert(a) {
+		t.Fatal("a line was queued although the queue was full")
+	}
+	close(g.ch) // the journal drains again; the clock has not moved
+	deadline := time.Now().Add(5 * time.Second)
+	for !l.TryAlert(a) {
+		if time.Now().After(deadline) {
+			t.Fatal("the dropped line held its code back after the queue drained")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if l.TryAlert(a) {
+		t.Fatal("a line written now did not start the minute")
 	}
 }

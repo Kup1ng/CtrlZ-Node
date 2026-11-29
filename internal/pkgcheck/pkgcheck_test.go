@@ -284,6 +284,11 @@ func TestUnboundLoggingPinCatchesEveryQuerySetting(t *testing.T) {
 		{"log file moved", `logfile: "/dev/null"`, `logfile: ""`},
 		{"a later duplicate verbosity", "verbosity: 0\n", "verbosity: 0\n    verbosity: 2\n"},
 		{"a missing line", "log-replies: no\n", ""},
+		{"a dnstap clause", "verbosity: 0\n", "verbosity: 0\n    dnstap:\n"},
+		{"dnstap on", "verbosity: 0\n", "verbosity: 0\n    dnstap-enable: yes\n"},
+		{"dnstap logs client queries", "verbosity: 0\n", "verbosity: 0\n    dnstap-log-client-query-messages: yes\n"},
+		{"an include", "verbosity: 0\n", "verbosity: 0\n    include: /etc/unbound/more.conf\n"},
+		{"an include of a glob", "verbosity: 0\n", "verbosity: 0\n    include-toplevel: /etc/unbound/*.conf\n"},
 	} {
 		if !strings.Contains(conf, c.from) {
 			t.Fatalf("%s: the template has no %q", c.name, c.from)
