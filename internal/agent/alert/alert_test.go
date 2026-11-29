@@ -155,25 +155,76 @@ func TestLogTryReportsWhetherTheLineWasWritten(t *testing.T) {
 		t.Fatal("Memory reported a line held back")
 	}
 	// Beside a journal that held the line back, a counter must not make Multi say
-	// written (CA-r2-1); the counter still hears it.
+	// written (CA-r2-1), and it hears one edge once however often the caller asks
+	// again while the journal holds the line back (CA-r3-1).
 	now = now.Add(time.Second)
-	if Raise(Multi{l, &m}, a) || TryClear(Multi{l, &m}, HubUnreachable) {
-		t.Fatal("Multi with a counter reported written while the journal held the line back")
+	mu := NewMulti(l, &m)
+	for i := 0; i < 8; i++ {
+		if Raise(mu, a) {
+			t.Fatal("Multi with a counter reported written while the journal held the line back")
+		}
 	}
-	if m.Count(HubUnreachable) != 2 || m.Cleared(HubUnreachable) != 2 {
-		t.Fatalf("the counter did not hear every try: %d raised, %d cleared", m.Count(HubUnreachable), m.Cleared(HubUnreachable))
+	if m.Count(HubUnreachable) != 2 {
+		t.Fatalf("one held-back edge counted %d times (2 before it)", m.Count(HubUnreachable))
+	}
+	// Once the journal writes, the answer is true and no member hears it again.
+	now = now.Add(time.Minute)
+	if !Raise(mu, a) || m.Count(HubUnreachable) != 2 {
+		t.Fatalf("Multi did not report written once the journal wrote, or told the counter again (%d)", m.Count(HubUnreachable))
+	}
+	// The clear is an edge of its own, and the minute of its code is over.
+	if !TryClear(mu, HubUnreachable) || m.Cleared(HubUnreachable) != 2 {
+		t.Fatalf("the clear was held back or counted %d times (1 before it)", m.Cleared(HubUnreachable))
 	}
 	// Order does not matter, and with no Trier member the answer is true.
-	if Raise(Multi{&m, l}, a) {
+	now = now.Add(time.Second)
+	if Raise(NewMulti(&m, l), a) {
 		t.Fatal("Multi{counter, journal} reported written while the journal held the line back")
 	}
-	if !Raise(Multi{&m, Discard{}}, a) || !TryClear(Multi{&m}, HubUnreachable) {
+	if !Raise(NewMulti(&m, Discard{}), a) || !TryClear(NewMulti(&m), HubUnreachable) {
 		t.Fatal("Multi of members that cannot refuse reported held back")
 	}
-	now = now.Add(time.Minute)
-	if !Raise(Multi{l, &m}, a) || !TryClear(Multi{l, &m}, HubUnreachable) {
-		t.Fatal("Multi did not report written once the journal wrote")
+}
+
+// With two journals, the one that took the line is not told again when the other's
+// minute ends: one edge is one line in each (CA-r3-1).
+func TestMultiTwoJournalsOneLineEach(t *testing.T) {
+	var b1, b2 lockedBuf
+	now := time.Unix(1_800_000_000, 0)
+	clock := func() time.Time { return now }
+	l1 := &Log{W: &b1, Now: clock}
+	l2 := &Log{W: &b2, Now: clock}
+	a := Alert{Code: HubUnreachable, Detail: "x"}
+	// l2 already wrote this code a moment ago, so it refuses the next line.
+	if !Raise(l2, a) {
+		t.Fatal("the first line was not written")
 	}
+	now = now.Add(time.Second)
+	mu := NewMulti(l1, l2)
+	if Raise(mu, a) {
+		t.Fatal("Multi reported written while l2 held the line back")
+	}
+	now = now.Add(5 * time.Second)
+	if Raise(mu, a) {
+		t.Fatal("Multi reported written while l2 held the line back")
+	}
+	now = now.Add(time.Minute)
+	if !Raise(mu, a) {
+		t.Fatal("Multi did not report written once l2 wrote")
+	}
+	waitLines := func(b *lockedBuf, want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for strings.Count(b.String(), "\n") < want && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if got := strings.Count(b.String(), "\n"); got != want {
+			t.Fatalf("%d lines, want %d", got, want)
+		}
+	}
+	waitLines(&b1, 1)
+	waitLines(&b2, 2)
 }
 
 // A line dropped because the queue was full does not start the minute of its code, so

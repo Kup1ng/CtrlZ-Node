@@ -258,52 +258,81 @@ func (l *Log) write(line string) bool {
 	}
 }
 
-// Multi sends an alert to every Alerter.
-type Multi []Alerter
+// Multi sends an alert to every Alerter. Build one with NewMulti: it keeps a retry
+// memory, so it must not be copied.
+type Multi struct {
+	members []Alerter
+
+	mu sync.Mutex
+	// taken remembers, for the pending try of one alert or clear ("a:code",
+	// "c:code"), which members already took the line. A caller that is told false asks
+	// again with the same alert (checkHub every 5 s); without this memory every member
+	// that did not refuse would hear it again each time, so a counter beside a journal
+	// that holds the line back counts one edge a dozen times (CA-r3-1).
+	taken map[string]map[int]bool
+}
+
+// NewMulti returns a Multi of members.
+func NewMulti(members ...Alerter) *Multi { return &Multi{members: members} }
 
 // Clear implements Clearer for the members that listen.
-func (m Multi) Clear(code string) {
-	for _, x := range m {
+func (m *Multi) Clear(code string) {
+	for _, x := range m.members {
 		Clear(x, code)
 	}
 }
 
 // Alert implements Alerter.
-func (m Multi) Alert(a Alert) {
-	for _, x := range m {
+func (m *Multi) Alert(a Alert) {
+	for _, x := range m.members {
 		x.Alert(a)
 	}
 }
 
-// TryAlert implements Trier: every member hears the alert, and the answer is false
-// while any member that can refuse (a Trier) refused. A member that cannot refuse, a
-// counter, is neutral: it must not make the caller believe the journal has a line it
-// held back (CA-r1-1). With no Trier among the members the answer is true.
-func (m Multi) TryAlert(a Alert) bool {
-	ok := true
-	for _, x := range m {
-		if t, isTrier := x.(Trier); isTrier {
-			if !t.TryAlert(a) {
-				ok = false
-			}
-			continue
-		}
-		x.Alert(a)
-	}
-	return ok
+// TryAlert implements Trier: every member hears the alert once per attempt, and the
+// answer is false while any member that can refuse (a Trier) refused. A member that
+// cannot refuse, a counter, is neutral: it must not make the caller believe the
+// journal has a line it held back (CA-r1-1). With no Trier among the members the
+// answer is true. A retry after false is told only to the members that have not yet
+// taken the line.
+func (m *Multi) TryAlert(a Alert) bool {
+	return m.try("a:"+a.Code, "c:"+a.Code, func(x Alerter) bool { return Raise(x, a) })
 }
 
 // TryClear implements Trier, as TryAlert does.
-func (m Multi) TryClear(code string) bool {
+func (m *Multi) TryClear(code string) bool {
+	return m.try("c:"+code, "a:"+code, func(x Alerter) bool { return TryClear(x, code) })
+}
+
+// try offers one line to the members that have not taken it, remembering who did
+// until every Trier has. The opposite kind's memory is dropped: a clear after a
+// pending alert (or the other way) is a new edge, and that edge starts afresh.
+func (m *Multi) try(key, other string, offer func(Alerter) bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.taken, other)
+	done := m.taken[key]
+	if done == nil {
+		done = map[int]bool{}
+	}
 	ok := true
-	for _, x := range m {
-		if t, isTrier := x.(Trier); isTrier {
-			if !t.TryClear(code) {
-				ok = false
-			}
+	for i, x := range m.members {
+		if done[i] {
 			continue
 		}
-		Clear(x, code)
+		if offer(x) {
+			done[i] = true
+		} else {
+			ok = false
+		}
 	}
-	return ok
+	if ok {
+		delete(m.taken, key)
+		return true
+	}
+	if m.taken == nil {
+		m.taken = map[string]map[int]bool{}
+	}
+	m.taken[key] = done
+	return false
 }
