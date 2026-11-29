@@ -124,3 +124,38 @@ func (b *lockedBuf) String() string {
 	defer b.mu.Unlock()
 	return b.buf.String()
 }
+
+// A caller that keeps state about an alert needs to know the line was written: Log
+// answers false inside the minute and when the minute is over, true again (CA-r1-1).
+func TestLogTryReportsWhetherTheLineWasWritten(t *testing.T) {
+	var buf lockedBuf
+	now := time.Unix(1_800_000_000, 0)
+	l := &Log{W: &buf, Now: func() time.Time { return now }}
+	a := Alert{Code: HubUnreachable, Detail: "x"}
+	if !Raise(l, a) {
+		t.Fatal("the first alert was not written")
+	}
+	if !TryClear(l, HubUnreachable) {
+		t.Fatal("the first clear was not written")
+	}
+	now = now.Add(5 * time.Second)
+	if Raise(l, a) {
+		t.Fatal("a second alert inside the minute reported written")
+	}
+	if TryClear(l, HubUnreachable) {
+		t.Fatal("a second clear inside the minute reported written")
+	}
+	now = now.Add(56 * time.Second)
+	if !Raise(l, a) || !TryClear(l, HubUnreachable) {
+		t.Fatal("the lines were not written when the minute was over")
+	}
+	// A counter has no bound, and Multi is written when any member wrote.
+	var m Memory
+	if !Raise(&m, a) || !TryClear(&m, HubUnreachable) {
+		t.Fatal("Memory reported a line held back")
+	}
+	now = now.Add(time.Second)
+	if !Raise(Multi{l, &m}, a) {
+		t.Fatal("Multi with a counter reported held back")
+	}
+}

@@ -40,7 +40,8 @@ const (
 	UnboundStale        = "unbound_stale"         // an Unbound ran from a binary or library that was replaced; it was restarted
 	CertBundleRefused   = "cert_bundle_refused"   // a CertBundle did not open or did not match
 	Skew                = "clock_skew"            // the node clock differs from the hub's by more than 2 s
-	HubUnreachable      = "hub_unreachable"       // no Control stream or no ServerTime for PanelStaleAfter (cleared when both are back); also a failed certificate renewal
+	HubUnreachable      = "hub_unreachable"       // no Control stream or no ServerTime for PanelStaleAfter (cleared when both are back)
+	CertRenewFailed     = "cert_renew_failed"     // the node certificate could not be renewed; its own code so hub_unreachable and its clear mean only the loss of Control (CA-r1-4)
 	RevocationOverflow  = "revocation_overflow"   // more revocation ids than the node holds: the oldest were dropped
 	DNSRestartFailed    = "dns_restart_failed"    // ctrlz-dns could not be restarted onto a new NodeConfig
 	ImagePublishFailed  = "image_publish_failed"  // the image of an applied state could not be published (disk fault)
@@ -73,6 +74,35 @@ func Clear(a Alerter, code string) {
 	if c, ok := a.(Clearer); ok {
 		c.Clear(code)
 	}
+}
+
+// Trier is an Alerter that can say whether a line was written. Log holds a code to one
+// line a minute, and Alert gives the caller no answer, so a caller that keeps state
+// about a raised alert (hub_unreachable) would believe a line that was dropped.
+type Trier interface {
+	TryAlert(a Alert) bool
+	TryClear(code string) bool
+}
+
+// Raise sends x to a and reports whether it was written. An Alerter that keeps no
+// such bound (Memory, Discard) always counts as written.
+func Raise(a Alerter, x Alert) bool {
+	if t, ok := a.(Trier); ok {
+		return t.TryAlert(x)
+	}
+	a.Alert(x)
+	return true
+}
+
+// TryClear tells a that the condition of code is over and reports whether a line was
+// written. An Alerter that does not listen counts as written, so a caller never waits
+// on something that cannot answer.
+func TryClear(a Alerter, code string) bool {
+	if t, ok := a.(Trier); ok {
+		return t.TryClear(code)
+	}
+	Clear(a, code)
+	return true
 }
 
 // Discard drops every alert.
@@ -167,18 +197,27 @@ type Log struct {
 const logQueue = 256
 
 // Alert implements Alerter.
-func (l *Log) Alert(a Alert) {
-	if l.due(a.Code) {
-		l.write(fmt.Sprintf("ctrlz-agent alert code=%s detail=%q\n", a.Code, a.Detail))
+func (l *Log) Alert(a Alert) { l.TryAlert(a) }
+
+// TryAlert implements Trier: false when the minute of the code has not ended or the
+// queue was full, so the caller can ask again at its next look.
+func (l *Log) TryAlert(a Alert) bool {
+	if !l.due(a.Code) {
+		return false
 	}
+	return l.write(fmt.Sprintf("ctrlz-agent alert code=%s detail=%q\n", a.Code, a.Detail))
 }
 
 // Clear implements Clearer: one fixed line, held to the same one a minute for a code
 // as an alert is, under a key of its own so a clear never hides the next alert.
-func (l *Log) Clear(code string) {
-	if l.due("clear:" + code) {
-		l.write(fmt.Sprintf("ctrlz-agent alert_clear code=%s\n", code))
+func (l *Log) Clear(code string) { l.TryClear(code) }
+
+// TryClear implements Trier.
+func (l *Log) TryClear(code string) bool {
+	if !l.due("clear:" + code) {
+		return false
 	}
+	return l.write(fmt.Sprintf("ctrlz-agent alert_clear code=%s\n", code))
 }
 
 // due reports whether key has not written a line in the last minute, and notes that it
@@ -201,7 +240,7 @@ func (l *Log) due(key string) bool {
 	return true
 }
 
-func (l *Log) write(line string) {
+func (l *Log) write(line string) bool {
 	l.once.Do(func() {
 		l.q = make(chan string, logQueue)
 		go func() {
@@ -212,8 +251,10 @@ func (l *Log) write(line string) {
 	})
 	select {
 	case l.q <- line:
+		return true
 	default:
 		l.dropped.Add(1)
+		return false
 	}
 }
 
@@ -232,4 +273,28 @@ func (m Multi) Alert(a Alert) {
 	for _, x := range m {
 		x.Alert(a)
 	}
+}
+
+// TryAlert implements Trier: written when any member wrote it (a member that cannot
+// refuse counts as written), so a counter beside the journal does not make the caller
+// believe the journal has the line.
+func (m Multi) TryAlert(a Alert) bool {
+	ok := false
+	for _, x := range m {
+		if Raise(x, a) {
+			ok = true
+		}
+	}
+	return ok
+}
+
+// TryClear implements Trier, as TryAlert does.
+func (m Multi) TryClear(code string) bool {
+	ok := false
+	for _, x := range m {
+		if TryClear(x, code) {
+			ok = true
+		}
+	}
+	return ok
 }

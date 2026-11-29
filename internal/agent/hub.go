@@ -128,16 +128,24 @@ func (a *Agent) hubWatchLoop(ctx context.Context) {
 // again every second or more, and a line for each would be the journal flooded by a
 // hub that is simply down. The other causes of PanelStale (a refused or expired push)
 // have alerts of their own.
+//
+// hubLost moves only when the line was written. The journal holds one line a minute for
+// a key, so a loss that follows a clear within the minute of the first alert would be
+// dropped, hubLost would say "raised" and the last line would read "cleared" for as long
+// as the node stays cut off (CA-r1-1). While the line is held back the state stays and
+// the next 5 s look asks again.
 func (a *Agent) checkHub() {
 	down, since := a.controlClocks()
 	lost := down >= PanelStaleAfter || since >= PanelStaleAfter
 	switch {
 	case lost && !a.hubLost:
-		a.hubLost = true
-		a.al.Alert(alert.Alert{Code: alert.HubUnreachable, Detail: "no Control stream or ServerTime from the hub for 30 s; the node answers in local mode"})
+		if alert.Raise(a.al, alert.Alert{Code: alert.HubUnreachable, Detail: "no Control stream or ServerTime from the hub for 30 s; the node answers in local mode"}) {
+			a.hubLost = true
+		}
 	case !lost && a.hubLost:
-		a.hubLost = false
-		alert.Clear(a.al, alert.HubUnreachable)
+		if alert.TryClear(a.al, alert.HubUnreachable) {
+			a.hubLost = false
+		}
 	}
 }
 

@@ -32,7 +32,7 @@ func (a *Agent) renewLoop(ctx context.Context) {
 		}
 		wait = renewEvery
 		if _, err := a.RenewIfDue(ctx); err != nil && ctx.Err() == nil {
-			a.al.Alert(alert.Alert{Code: alert.HubUnreachable, Detail: "the node certificate could not be renewed"})
+			a.al.Alert(alert.Alert{Code: alert.CertRenewFailed, Detail: "the node certificate could not be renewed"})
 		}
 	}
 }

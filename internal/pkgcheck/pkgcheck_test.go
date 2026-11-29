@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/unbound"
 )
 
 const realPackaging = "../../packaging"
@@ -257,6 +259,37 @@ func TestApparmorAdditionsAreNarrow(t *testing.T) {
 		mutate(t, root, "apparmor/local-usr.sbin.unbound", c.from, c.to)
 		if fs := Check(root); !hasFinding(fs, c.want) {
 			t.Errorf("%s: no finding mentioning %q; got %v", c.name, c.want, toStrings(fs))
+		}
+	}
+}
+
+// The logging pin of SC 5.2a covers every setting that can write a query name, and a
+// repeated key fails it: Unbound uses the last value, so a later "verbosity: 2" would
+// undo the pinned one while a check that only looks for the good line stays green
+// (CA-r1-5).
+func TestUnboundLoggingPinCatchesEveryQuerySetting(t *testing.T) {
+	conf, err := unbound.Render(unbound.DefaultParams(unbound.Identified))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := loggingProblems(conf); len(p) != 0 {
+		t.Fatalf("the real template fails its own pin: %v", p)
+	}
+	for _, c := range []struct{ name, from, to string }{
+		{"servfail logged", "log-servfail: no", "log-servfail: yes"},
+		{"local actions logged", "log-local-actions: no", "log-local-actions: yes"},
+		{"tag queryreply logged", "log-tag-queryreply: no", "log-tag-queryreply: yes"},
+		{"validator log level raised", "val-log-level: 0", "val-log-level: 2"},
+		{"syslog on", "use-syslog: no", "use-syslog: yes"},
+		{"log file moved", `logfile: "/dev/null"`, `logfile: ""`},
+		{"a later duplicate verbosity", "verbosity: 0\n", "verbosity: 0\n    verbosity: 2\n"},
+		{"a missing line", "log-replies: no\n", ""},
+	} {
+		if !strings.Contains(conf, c.from) {
+			t.Fatalf("%s: the template has no %q", c.name, c.from)
+		}
+		if p := loggingProblems(strings.Replace(conf, c.from, c.to, 1)); len(p) == 0 {
+			t.Errorf("%s: the pin passed", c.name)
 		}
 	}
 }

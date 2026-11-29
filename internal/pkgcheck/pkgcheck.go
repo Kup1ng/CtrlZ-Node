@@ -915,9 +915,33 @@ func checkTmpfiles(text string, acc Accounts, bad func(string, ...any)) {
 	}
 }
 
+// loggingPinned is every setting of SC 5.2a that keeps a query name out of a log.
+var loggingPinned = [][2]string{
+	{"verbosity", "0"}, {"use-syslog", "no"}, {"logfile", `"/dev/null"`},
+	{"log-queries", "no"}, {"log-replies", "no"}, {"log-servfail", "no"},
+	{"log-local-actions", "no"}, {"log-tag-queryreply", "no"}, {"val-log-level", "0"},
+}
+
+// loggingProblems lists what is wrong with the logging settings of one rendered
+// configuration. Unbound takes the last value of a repeated key, so a key must stand
+// once or a later line could undo the pinned one.
+func loggingProblems(conf string) []string {
+	var out []string
+	for _, kv := range loggingPinned {
+		vals := keyValues(conf, kv[0])
+		if len(vals) != 1 || vals[0] != kv[1] {
+			out = append(out, fmt.Sprintf("%s must be set once, to %s, in the rendered configuration (it keeps queries out of the journal, SC 5.2a); found %q", kv[0], kv[1], vals))
+		}
+	}
+	return out
+}
+
 // unboundLogging pins, on what the agent renders for both Unbound processes, the two
 // halves of the logging rule of SC 5.2a: the unit sends standard error to the journal,
-// so what Unbound writes must be its errors only (verbosity 0) and never a query.
+// so what Unbound writes must be its errors only and never a query. Every setting that
+// can put a query name into a log is pinned, not the three that are the usual ones:
+// log-servfail, log-local-actions and a validator log level above 0 name the queries
+// they concern at verbosity 0, and logfile or use-syslog decide where the lines go.
 func unboundLogging(bad func(string, ...any)) {
 	for _, k := range []unbound.Kind{unbound.Identified, unbound.Free} {
 		conf, err := unbound.Render(unbound.DefaultParams(k))
@@ -925,21 +949,21 @@ func unboundLogging(bad func(string, ...any)) {
 			bad("unbound %s: the template does not render: %v", k.String(), err)
 			continue
 		}
-		for _, want := range []string{"verbosity: 0", "log-queries: no", "log-replies: no"} {
-			if !hasLine(conf, want) {
-				bad("unbound %s: the rendered configuration lacks %q, which keeps queries out of the journal (SC 5.2a)", k.String(), want)
-			}
+		for _, p := range loggingProblems(conf) {
+			bad("unbound %s: %s", k.String(), p)
 		}
 	}
 }
 
-// hasLine reports whether conf has a line that is exactly want once its indent is gone.
-func hasLine(conf, want string) bool {
+// keyValues is the value of every line of conf that sets key, in file order.
+func keyValues(conf, key string) []string {
+	var out []string
 	sc := bufio.NewScanner(strings.NewReader(conf))
 	for sc.Scan() {
-		if strings.TrimSpace(sc.Text()) == want {
-			return true
+		line := strings.TrimSpace(sc.Text())
+		if v, ok := strings.CutPrefix(line, key+":"); ok {
+			out = append(out, strings.TrimSpace(v))
 		}
 	}
-	return false
+	return out
 }

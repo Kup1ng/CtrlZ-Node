@@ -338,6 +338,17 @@ func TestFreeJoinRefusesWhenTheUpstreamPoolIsFull(t *testing.T) {
 	cfg := labConfig(t, 1, commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM, upstreamRow('D', up.addr, 20000))
 	l := startJoinLab(t, 5389, local.addr, querypath.FreeOptions{Unbound: netip.MustParseAddrPort(free.addr), MissCap: 10000}, cfg)
 
+	// The free path answers only once the agent's facts and the image have reached dns, which
+	// happens after OnReady. A fill written before that is REFUSED as off and never reaches the
+	// upstream, so the count of frames below stays under 256 for good (red-1 of the GitHub run
+	// 46213304883, on a loaded host). A query with RD=0 is refused as RD0 only past the gate
+	// (SC 5.2a point 1, then point 2) and never touches the pool, so it tells that the path is on.
+	eventually(t, 30*time.Second, "the free path is on", func() bool {
+		r, err := l.ask("ready.example.net", false)
+		return err == nil && r.Rcode == dns.RcodeRefused &&
+			l.counted(freeCountKey{commonv1.Protocol_PROTOCOL_TCP, telemetryv1.FreeOutcome_FREE_OUTCOME_RD0, uint32(dns.RcodeRefused)}) >= 1
+	})
+
 	// The fill is written at once over a few connections and never read. A miss holds
 	// its stream for policy.FetchDeadline (8 s), so the pool is full only while all 256
 	// are in flight together. One connection a query took seconds to deliver on a

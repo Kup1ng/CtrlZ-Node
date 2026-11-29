@@ -3,7 +3,9 @@ package agent_test
 import (
 	"bytes"
 	"context"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -571,4 +573,60 @@ func TestLostHubRaisesOneAlertAndClearsIt(t *testing.T) {
 	// a second loss is a second alert
 	l.skew.Store(40)
 	eventually(t, "raised again", func() bool { return l.alerts.Count("hub_unreachable") == 2 })
+}
+
+// journalBuf is a journal a test may read while the alert writer goroutine fills it.
+type journalBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (j *journalBuf) Write(p []byte) (int, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.b.Write(p)
+}
+
+func (j *journalBuf) lines() []string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return strings.Split(strings.TrimSpace(j.b.String()), "\n")
+}
+
+// With the real alert.Log, which holds a code to one line a minute, a loss that comes
+// within the minute of the first one must still be written once the minute is over:
+// the journal's last line may never be alert_clear while the node is cut off (CA-r1-1).
+// alert.Memory has no such bound, so TestLostHubRaisesOneAlertAndClearsIt cannot see it.
+func TestSecondHubLossInsideTheMinuteIsWrittenWhenItEnds(t *testing.T) {
+	l := newLab(t)
+	l.cfg.HubWatchEvery = 10 * time.Millisecond
+	var clock atomic.Int64 // the journal's own clock, apart from the node's
+	clock.Store(time.Unix(1_800_000_000, 0).UnixNano())
+	j := &journalBuf{}
+	l.cfg.Alert = &alert.Log{W: j, Now: func() time.Time { return time.Unix(0, clock.Load()) }}
+	l.start()
+	s := l.session()
+	_ = s.Send(serverTime())
+
+	last := func() string { ls := j.lines(); return ls[len(ls)-1] }
+	l.skew.Store(40)
+	eventually(t, "the first alert", func() bool { return strings.Contains(last(), "alert code=hub_unreachable") })
+	l.skew.Store(0)
+	_ = s.Send(serverTime())
+	eventually(t, "the clear", func() bool { return strings.Contains(last(), "alert_clear code=hub_unreachable") })
+
+	// the hub is lost again, inside the minute of the first alert
+	l.skew.Store(40)
+	time.Sleep(300 * time.Millisecond)
+	if !strings.Contains(last(), "alert_clear") {
+		t.Fatalf("a line was written inside the minute: %q", last())
+	}
+	clock.Add(int64(61 * time.Second))
+	eventually(t, "the second alert", func() bool {
+		return strings.Contains(last(), "alert code=hub_unreachable") && !strings.Contains(last(), "clear")
+	})
+	time.Sleep(100 * time.Millisecond)
+	if n := strings.Count(strings.Join(j.lines(), "\n"), "alert code=hub_unreachable"); n != 2 {
+		t.Fatalf("%d alert lines, want 2: %v", n, j.lines())
+	}
 }
