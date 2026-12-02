@@ -78,6 +78,17 @@ func (s *Store) Load() (*Record, error) {
 	return &Record{Held: body[0] == 1, Digest: append([]byte(nil), body[1:]...)}, nil
 }
 
+// Remove deletes the record, so that the next start reads nothing stored. It is the
+// best effort left to a hold that could not be written over an older "not held": the
+// old record would be read as a clear for the same addresses (N-r2-3).
+func (s *Store) Remove() error {
+	err := os.Remove(filepath.Join(s.dir, file))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
 // Save writes the record atomically. A record with no digest of 32 bytes is refused.
 func (s *Store) Save(r Record) error {
 	if len(r.Digest) != 32 {
@@ -95,22 +106,24 @@ func (s *Store) Save(r Record) error {
 
 // Held says whether a node that stored rec and serves cfg holds its Plain listeners.
 //
-//   - No config: nothing but the Plain-only fallback runs, which has no second role to
-//     cross, so no hold.
+//   - A stored hold stands, with or without a config.
+//   - No config (and no stored hold): nothing but the Plain-only fallback runs, which
+//     has no second role to cross, so no hold.
 //   - Nothing stored: held only when cfg carries a free_bind_ip. A node with no third
 //     address has no second role to cross, and a hub from before D82 never sends
 //     RoleHold, so holding such a node would refuse all Plain DNS while the nodes are
 //     upgraded before the panel (S-r1-5).
-//   - A stored hold stands.
 //   - A stored "not held" stands only for the config it was decided for.
 func Held(rec *Record, cfg *hubv1.NodeConfig) bool {
 	switch {
+	case rec != nil && rec.Held:
+		// First, whatever the config: a hold the hub put, or a record that did not read,
+		// stands when the config cannot be read too (N-r2-2).
+		return true
 	case cfg == nil:
 		return false
 	case rec == nil:
 		return len(cfg.GetFreeBindIp()) != 0
-	case rec.Held:
-		return true
 	}
 	return !bytes.Equal(rec.Digest, wire.RoleAddrsDigest(cfg))
 }

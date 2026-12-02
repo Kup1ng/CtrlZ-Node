@@ -141,9 +141,13 @@ table inet {{.Table}} {
 		{{.FFam}} daddr {{.FreeIP}} udp dport 53 accept
 		{{.FFam}} daddr {{.FreeIP}} tcp dport 53 accept
 		# Replies to connections the host itself opened (the hub stream, NTS-KE, probes,
-		# apt) come back to FREE_IP when it is the host's source address. Port 53 is
-		# notrack, so this refuses only new inbound connections (N-r1-7).
+		# apt) come back to FREE_IP when it is the host's source address (N-r1-7).
 		{{.FFam}} daddr {{.FreeIP}} ct state established,related accept
+		# The free Unbound's own UDP queries and their replies are notrack (raw_in and raw_out
+		# above), so their state is untracked and the rule above never matches them: without
+		# this line a node whose source address is FREE_IP drops every upstream reply and
+		# every free cache miss times out (N-r2-1, N-r2-7).
+		{{.FFam}} daddr {{.FreeIP}} udp sport 53 udp dport {{.Lo}}-{{.Hi}} accept
 		# Neighbour discovery and path-MTU signals are what FREE_IP needs to be reachable
 		# and to carry a large TCP answer (N-r1-8).
 {{- if eq .FFam "ip6"}}

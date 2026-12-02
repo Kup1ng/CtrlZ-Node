@@ -233,6 +233,9 @@ type Agent struct {
 	// it, dns is restarted (it binds its listeners once, at start).
 	dnsKey     string
 	dnsRestart atomic.Bool
+	// dnsRestarting is true while restartDNSIfDue runs systemctl: dnsRestart is already
+	// false then, but dns has not come up on the new bind yet.
+	dnsRestarting atomic.Bool
 }
 
 // heldBundle is a CertBundle that was refused only because no NodeConfig names its

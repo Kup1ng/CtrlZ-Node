@@ -66,7 +66,6 @@ func (a *Agent) onStream(up bool) {
 	a.streamUp.Store(up)
 	if !up {
 		a.downSince.Store(a.now().UnixNano())
-		a.roleStreamEnded()
 	}
 	a.pokeTable()
 }
@@ -432,6 +431,16 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 		}
 		a.cfgVersion.Store(c.Version)
 		a.nodeCfg.Store(kept)
+		// dns binds its listeners once, at its start, from the NodeConfig on disk: a
+		// first config ends its Plain-only fallback, and a new bind address moves it. The
+		// restart is owed from the moment the config is the applied one, inside the role
+		// lock, so a clear handled right after the apply already sees it owed (N-r2-5).
+		a.mu.Lock()
+		if key := dnsKeyOf(c); key != a.dnsKey {
+			a.dnsKey = key
+			a.dnsRestart.Store(true)
+		}
+		a.mu.Unlock()
 		if a.srv != nil {
 			if b, err := proto.Marshal(kept); err == nil {
 				_ = a.srv.Publish(&sock.Msg{Type: sock.TypeConfig, Config: &sock.Config{NodeConfig: b}})
@@ -442,14 +451,6 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 		return
 	}
 	a.partsConfig(c, kept)
-	// dns binds its listeners once, at its start, from the NodeConfig on disk: a
-	// first config ends its Plain-only fallback, and a new bind address moves it.
-	a.mu.Lock()
-	if key := dnsKeyOf(c); key != a.dnsKey {
-		a.dnsKey = key
-		a.dnsRestart.Store(true)
-	}
-	a.mu.Unlock()
 	a.afterConfigCerts()
 	a.afterConfig(ctx)
 }

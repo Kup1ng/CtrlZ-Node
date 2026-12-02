@@ -13,6 +13,7 @@ import (
 	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
 	"github.com/Kup1ng/CtrlZ-Shared/wire"
 
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/fakehub"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
 )
 
@@ -86,9 +87,8 @@ func TestRoleHoldFollowsTheAddressesAndSurvivesASilentHub(t *testing.T) {
 	l.waitConfigVersion(1)
 	l.waitHeld("held with a third address and nothing stored", true)
 
-	// A clear for its digest lifts the hold.
-	_ = s.Send(roleMsg(false, c1))
-	l.waitHeld("cleared by the matching digest", false)
+	// A clear for its digest lifts the hold, once dns runs on the config's binds.
+	l.clearUntilLifted(s, c1, "cleared by the matching digest")
 
 	// A clear whose digest is another config's lifts nothing (and a held node stays held).
 	other := freeNodeConfig(1, 9)
@@ -122,8 +122,7 @@ func TestRoleHoldFollowsTheAddressesAndSurvivesASilentHub(t *testing.T) {
 	}
 
 	// The clear for the applied config does, on a stream after the config was applied.
-	_ = s2.Send(roleMsg(false, c2))
-	l.waitHeld("cleared by the digest of the applied config", false)
+	l.clearUntilLifted(s2, c2, "cleared by the digest of the applied config")
 
 	// The clear is stored with its config: it survives another restart.
 	l.restart()
@@ -144,9 +143,26 @@ func (l *lab) lastHoldBefore(i int) bool {
 	return false
 }
 
-// A clear that wins the race against the NodeConfig it was decided for is kept for it: the
-// two travel on separate queues. A hold of the hub, and the end of the stream, drop it.
-func TestAClearThatArrivesBeforeItsConfigWaitsForIt(t *testing.T) {
+// clearUntilLifted sends the clear for c the way the hub does, again until it takes: a
+// clear is refused while dns still has to be restarted onto the applied config, and the
+// hub says its verdict again (N-r2-5).
+func (l *lab) clearUntilLifted(s *fakehub.Session, c *hubv1.NodeConfig, what string) {
+	l.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		_ = s.Send(roleMsg(false, c))
+		time.Sleep(100 * time.Millisecond)
+		if h, ok := l.heldAtDNS(); ok && !h {
+			return
+		}
+	}
+	l.t.Fatalf("%s: the hold was not lifted", what)
+}
+
+// A clear that wins the race against the NodeConfig it was decided for is dropped, not
+// kept for it: replayed after the config it would lift the hold for listeners nobody
+// probed (N-r2-5). The hub's next clear lifts it.
+func TestAClearThatArrivesBeforeItsConfigIsDropped(t *testing.T) {
 	l := newLab(t)
 	l.start()
 	l.attachDNS()
@@ -157,11 +173,17 @@ func TestAClearThatArrivesBeforeItsConfigWaitsForIt(t *testing.T) {
 	l.waitConfigVersion(1)
 	l.waitHeld("held at the start", true)
 
-	c2 := freeNodeConfig(2, 8)
+	l.clearUntilLifted(s, c1, "the first clear")
+	c2 := freeNodeConfig(2, 9)
 	_ = s.Send(roleMsg(false, c2)) // before c2 reaches the agent
 	_ = s.Send(configMsg(c2))
 	l.waitConfigVersion(2)
-	l.waitHeld("the early clear applied to its config", false)
+	l.waitHeld("held by the address edit", true)
+	time.Sleep(300 * time.Millisecond)
+	if h, _ := l.heldAtDNS(); !h {
+		t.Fatal("a clear that came before its config was kept and replayed")
+	}
+	l.clearUntilLifted(s, c2, "the clear after the config")
 
 	// A hub hold ends it again, and a clear for the old addresses is refused.
 	_ = s.Send(roleMsg(true, nil))

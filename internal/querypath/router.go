@@ -120,11 +120,13 @@ func (j *Join) loopSet(cfg *hubv1.NodeConfig) map[[16]byte]bool {
 	return out
 }
 
-// nodeAddrs are the node's own addresses: its bind and advertised addresses and
-// the dns_ip of every node of the table in the serving image.
+// nodeAddrs are the node's own addresses: its bind and advertised addresses, the
+// free ones included (SC 5.2a, Loops: an upstream at a FREE_IP would send a miss into
+// another free path, N-r2-8), and the dns_ip and free_ip of every node of the table in
+// the serving image.
 func (j *Join) nodeAddrs(cfg *hubv1.NodeConfig) []netip.Addr {
 	var out []netip.Addr
-	for _, b := range [][]byte{cfg.DnsBindIp, cfg.DnsAdvertisedIp} {
+	for _, b := range [][]byte{cfg.DnsBindIp, cfg.DnsAdvertisedIp, cfg.FreeBindIp, cfg.FreeAdvertisedIp} {
 		if a := addr(b); a.IsValid() {
 			out = append(out, a)
 		}
@@ -132,8 +134,10 @@ func (j *Join) nodeAddrs(cfg *hubv1.NodeConfig) []netip.Addr {
 	if img := j.env.Image(); img != nil {
 		if pt := img.PairTable(); pt != nil {
 			for _, n := range pt.Nodes {
-				if a := addr(n.DnsIp); a.IsValid() {
-					out = append(out, a)
+				for _, b := range [][]byte{n.DnsIp, n.FreeIp} {
+					if a := addr(b); a.IsValid() {
+						out = append(out, a)
+					}
 				}
 			}
 		}

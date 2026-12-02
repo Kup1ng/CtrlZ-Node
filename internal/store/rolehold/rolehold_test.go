@@ -157,3 +157,33 @@ func TestACorruptRecordHolds(t *testing.T) {
 		t.Fatal("a corrupt record did not hold")
 	}
 }
+
+// N-r2-2: a stored hold stands even when the config cannot be read (the node is on the
+// Plain-only fallback), so a record that did not read, or a hold the hub put, is not
+// forgotten by a second fault.
+func TestAStoredHoldStandsWithNoConfig(t *testing.T) {
+	if !rolehold.Held(&rolehold.Record{Held: true}, nil) {
+		t.Fatal("a stored hold was ignored for want of a config")
+	}
+	if rolehold.Held(&rolehold.Record{Held: false, Digest: make([]byte, 32)}, nil) {
+		t.Fatal("a stored clear held a node with no config")
+	}
+}
+
+// N-r2-3: Remove takes the record away, and a second Remove is not an error.
+func TestRemoveForgetsTheRecord(t *testing.T) {
+	s := rolehold.New(t.TempDir(), nil)
+	c := cfg(true)
+	if err := s.Save(rolehold.Hold(c)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Remove(); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := s.Load(); rec != nil || err != nil {
+		t.Fatalf("a removed record loaded: %+v %v", rec, err)
+	}
+	if err := s.Remove(); err != nil {
+		t.Fatalf("removing nothing: %v", err)
+	}
+}

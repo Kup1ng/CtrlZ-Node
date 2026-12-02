@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -209,6 +210,13 @@ func TestRenderFreeIPRules(t *testing.T) {
 		est := fam + " daddr " + free + " ct state established,related accept"
 		if i := strings.Index(in, est); i < 0 || i > dropAt {
 			t.Errorf("free %s: %q is not before the drop:\n%s", free, est, in)
+		}
+		// The free Unbound's UDP replies are notrack, so "established" never matches them:
+		// they need a rule of their own before the drop (N-r2-1, N-r2-7). Lo and Hi are
+		// the free port range of the params.
+		reply := fam + " daddr " + free + " udp sport 53 udp dport " + strconv.Itoa(p.FreePortLo) + "-" + strconv.Itoa(p.FreePortHi) + " accept"
+		if i := strings.Index(in, reply); i < 0 || i > dropAt {
+			t.Errorf("free %s: %q is not before the drop:\n%s", free, reply, in)
 		}
 		icmp := "icmp type destination-unreachable ip daddr " + free + " accept"
 		if fam == "ip6" {

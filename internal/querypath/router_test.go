@@ -5,6 +5,8 @@ import (
 
 	commonv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/common/v1"
 	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
+
+	"github.com/Kup1ng/CtrlZ-Node/internal/dnsrole"
 )
 
 func cfgWith(version uint64, mode commonv1.ResolveMode, addr string) *hubv1.NodeConfig {
@@ -49,4 +51,35 @@ func TestResolveKeyIgnoresWhatTheRouterDoesNotUse(t *testing.T) {
 	if resolveKey(nilA) != resolveKey(nilB) {
 		t.Error("the fallback config has no stable key")
 	}
+}
+
+// N-r2-8: an upstream at the node's own free address, bind or advertised, is a loop like
+// one at its dns_ip: the Router never sees it.
+func TestLoopSetHoldsTheFreeAddresses(t *testing.T) {
+	j := &Join{env: &dnsrole.Env{}}
+	cfg := &hubv1.NodeConfig{
+		DnsBindIp: []byte{10, 0, 0, 1}, DnsAdvertisedIp: []byte{203, 0, 113, 1},
+		FreeBindIp: []byte{10, 0, 0, 3}, FreeAdvertisedIp: []byte{203, 0, 113, 3},
+		Upstreams: []*hubv1.Upstream{
+			{Id: bytes16(1), Address: "203.0.113.3:53"},          // the advertised free address
+			{Id: bytes16(2), Address: "10.0.0.3"},                // the free bind
+			{Id: bytes16(3), Address: "203.0.113.1:53"},          // dns_ip, as before
+			{Id: bytes16(4), Address: "198.51.100.9:53"},         // elsewhere
+			{Id: bytes16(5), Address: "[::ffff:203.0.113.3]:53"}, // the embedded form
+		},
+	}
+	loops := j.loopSet(cfg)
+	for id, want := range map[byte]bool{1: true, 2: true, 3: true, 4: false, 5: true} {
+		var k [16]byte
+		k[0] = id
+		if loops[k] != want {
+			t.Errorf("upstream %d: loop=%v, want %v", id, loops[k], want)
+		}
+	}
+}
+
+func bytes16(first byte) []byte {
+	b := make([]byte, 16)
+	b[0] = first
+	return b
 }

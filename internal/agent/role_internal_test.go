@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Shared/wire"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/alert"
+	"github.com/Kup1ng/CtrlZ-Node/internal/store/fsx"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/rolehold"
 )
 
@@ -116,4 +118,84 @@ func (a *Agent) roleHeldNow() bool {
 	a.role.mu.Lock()
 	defer a.role.mu.Unlock()
 	return rolehold.Held(a.role.rec, a.nodeCfg.Load())
+}
+
+// N-r2-3: a hold that cannot be written must not leave the old clear on disk, where the
+// next start would read it as a clear for the same addresses.
+func TestAHoldThatCannotBeWrittenRemovesTheOldClear(t *testing.T) {
+	dir := t.TempDir()
+	c1 := roleCfg(1, 7)
+	cleared := rolehold.Record{Held: false, Digest: wire.RoleAddrsDigest(c1)}
+	if err := rolehold.New(dir, nil).Save(cleared); err != nil {
+		t.Fatal(err)
+	}
+	a := roleAgent(dir, c1, &cleared)
+	a.role.st = rolehold.New(dir, &fsx.Writer{Hook: func(string, fsx.Step) error { return errors.New("disk full") }})
+	a.onRoleHold(context.Background(), &hubv1.RoleHold{Held: true})
+	if !a.roleHeldNow() {
+		t.Fatal("the hold did not hold in memory")
+	}
+	rec, err := rolehold.New(dir, nil).Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// After a restart the node reads what is on disk against the config it serves: it
+	// must hold.
+	if !rolehold.Held(rec, c1) {
+		t.Fatalf("after a restart the old clear lifted the hold: %+v", rec)
+	}
+}
+
+// N-r2-5: a clear is not taken while dns has still to be restarted onto the applied
+// config, or is being restarted: the hub probed the old DNS_IP bind. It is dropped, not
+// kept for later, and a clear that arrives once dns runs on the config lifts the hold.
+func TestAClearWaitsForTheOwedDNSRestart(t *testing.T) {
+	c1 := roleCfg(1, 7)
+	held := rolehold.Hold(c1)
+	for _, state := range []string{"owed", "restarting"} {
+		a := roleAgent(t.TempDir(), c1, &held)
+		if state == "owed" {
+			a.dnsRestart.Store(true)
+		} else {
+			a.dnsRestarting.Store(true)
+		}
+		a.onRoleHold(context.Background(), clearMsg(c1))
+		if !a.roleHeldNow() {
+			t.Fatalf("a clear lifted the hold while the dns restart was %s", state)
+		}
+		// The restart is done. The clear that was refused is not replayed ...
+		a.dnsRestart.Store(false)
+		a.dnsRestarting.Store(false)
+		a.publishRole()
+		if !a.roleHeldNow() {
+			t.Fatalf("a refused clear took effect by itself (%s)", state)
+		}
+		// ... and the hub's next one lifts the hold.
+		a.onRoleHold(context.Background(), clearMsg(c1))
+		if a.roleHeldNow() || a.toldDNSHeld() {
+			t.Fatalf("a clear after the restart did not lift the hold (%s)", state)
+		}
+	}
+}
+
+// N-r2-5: an apply that moves DNS_IP owes the restart before the role lock is let go,
+// so a clear handled right behind it is refused (a bind-only swap whose clear came from
+// probes of the old listeners).
+func TestAClearBehindABindEditIsRefused(t *testing.T) {
+	c1 := roleCfg(1, 7)
+	cleared := rolehold.Record{Held: false, Digest: wire.RoleAddrsDigest(c1)}
+	a := roleAgent(t.TempDir(), c1, &cleared)
+	c2 := roleCfg(2, 7)
+	c2.DnsBindIp = []byte{10, 0, 0, 9}
+	if !a.applyWithRole(c2, func() bool {
+		a.nodeCfg.Store(c2)
+		a.dnsRestart.Store(true) // what the NodeConfig worker does inside the closure
+		return true
+	}) {
+		t.Fatal("the apply failed")
+	}
+	a.onRoleHold(context.Background(), clearMsg(c2))
+	if !a.roleHeldNow() {
+		t.Fatal("a clear for a bind nobody probed lifted the hold")
+	}
 }

@@ -621,3 +621,31 @@ func TestRoleHoldIsTakenBeforeServerTimeAndOnlyWhenValid(t *testing.T) {
 		t.Fatalf("callbacks: %d", got.Load())
 	}
 }
+
+// N-r2-4: the hold the hub sends before a ServerTime has been applied by its worker when
+// the ServerTime callback runs, so free gate (c) never opens ahead of the hold.
+func TestAServerTimeWaitsForTheHoldBeforeIt(t *testing.T) {
+	var holdDone, sawDone, sawTime atomic.Bool
+	r := newRig(t, func(c *Config, r *rig) {
+		c.CB.RoleHold = func(context.Context, *hubv1.RoleHold) {
+			time.Sleep(150 * time.Millisecond) // a worker busy with a disk write
+			holdDone.Store(true)
+		}
+		c.CB.ServerTime = func(int64) {
+			if sawTime.CompareAndSwap(false, true) {
+				sawDone.Store(holdDone.Load())
+			}
+		}
+	})
+	r.start()
+	s, err := r.hub.NextSession(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_RoleHold{RoleHold: &hubv1.RoleHold{Held: true}}})
+	_ = s.Send(serverTime())
+	eventually(t, "the ServerTime callback", sawTime.Load)
+	if !sawDone.Load() {
+		t.Fatal("the ServerTime callback ran before the hold sent ahead of it was applied")
+	}
+}

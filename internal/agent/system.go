@@ -139,6 +139,14 @@ const DNSUnit = "ctrlz-dns.service"
 // NodeConfig yet) would otherwise stay Plain-only. A failed restart is tried again
 // on the next host tick.
 func (a *Agent) restartDNSIfDue(ctx context.Context) {
+	if !a.dnsRestart.Load() {
+		return
+	}
+	// Set before the owed flag is cleared, so a reader of both never sees a restart that
+	// is neither owed nor under way while it is (rolehold: a clear waits for dns to run
+	// on the new bind).
+	a.dnsRestarting.Store(true)
+	defer a.dnsRestarting.Store(false)
 	if !a.dnsRestart.Swap(false) {
 		return
 	}

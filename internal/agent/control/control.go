@@ -373,6 +373,9 @@ func (c *Client) session(ctx context.Context) (gotServerTime bool) {
 // validServerTime refuses a clock that is not a date of this century.
 func validServerTime(now int64) bool { return now > 1_600_000_000 && now < 4_000_000_000 }
 
+// roleSettleMax bounds how long a ServerTime waits for a queued RoleHold.
+const roleSettleMax = 500 * time.Millisecond
+
 // dispatch handles one HubMessage on the receive loop. Nothing in it waits.
 func (c *Client) dispatch(m *hubv1.HubMessage) {
 	// A callback that panics costs the message, never the loop.
@@ -389,6 +392,14 @@ func (c *Client) dispatch(m *hubv1.HubMessage) {
 			return
 		}
 		c.lastST.Store(c.cfg.Now().UnixNano())
+		// The hub sends a RoleHold before the ServerTime that opens free gate (c). A
+		// worker applies the hold, so a ServerTime that follows it waits a moment for that
+		// worker, and a held node never answers free queries on a new stream (N-r2-4). The
+		// wait is bounded: a worker stuck on a slow apply must not stall the receive loop,
+		// and the hold still lands when it finishes.
+		if c.cfg.CB.RoleHold != nil {
+			c.roleQ.waitIdle(roleSettleMax)
+		}
 		if f := c.cfg.CB.ServerTime; f != nil {
 			f(now)
 		}
