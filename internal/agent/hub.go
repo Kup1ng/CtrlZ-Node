@@ -65,6 +65,7 @@ func (a *Agent) onFreeOff(version uint64) {
 func (a *Agent) onStream(up bool) {
 	a.streamUp.Store(up)
 	if !up {
+		a.dropPendingClear()
 		a.downSince.Store(a.now().UnixNano())
 	}
 	a.pokeTable()
@@ -415,7 +416,9 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 	// agent dies after the store, the next run must not take the stored config for
 	// the one dns was started with (that is what dnsKey is computed from at start).
 	a.mu.Lock()
-	owed := dnsKeyOf(c) != a.dnsKey
+	// A NoSystem agent (a lab run) has no systemLoop to make the restart and no unit to
+	// restart, so it can never pay the debt: it would hold every clear back for good.
+	owed := !a.cfg.NoSystem && dnsKeyOf(c) != a.dnsKey
 	a.mu.Unlock()
 	if owed {
 		a.markDNSRestartOwed()
@@ -438,7 +441,7 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 		a.mu.Lock()
 		if key := dnsKeyOf(c); key != a.dnsKey {
 			a.dnsKey = key
-			a.dnsRestart.Store(true)
+			a.dnsRestart.Store(!a.cfg.NoSystem)
 		}
 		a.mu.Unlock()
 		if a.srv != nil {

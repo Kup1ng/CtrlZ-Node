@@ -12,6 +12,8 @@ import (
 	"github.com/Kup1ng/CtrlZ-Shared/wire"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/alert"
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sysx/fake"
+	"github.com/Kup1ng/CtrlZ-Node/internal/store"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/fsx"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/rolehold"
 )
@@ -146,45 +148,135 @@ func TestAHoldThatCannotBeWrittenRemovesTheOldClear(t *testing.T) {
 	}
 }
 
-// N-r2-5: a clear is not taken while dns has still to be restarted onto the applied
-// config, or is being restarted: the hub probed the old DNS_IP bind. It is dropped, not
-// kept for later, and a clear that arrives once dns runs on the config lifts the hold.
-func TestAClearWaitsForTheOwedDNSRestart(t *testing.T) {
+// restartAgent is a roleAgent that can run restartDNSIfDue: a root for the owed marker and
+// a runner whose "systemctl restart" fails while *failing is true.
+func restartAgent(t *testing.T, applied *hubv1.NodeConfig, rec *rolehold.Record, failing *bool) *Agent {
+	t.Helper()
+	root, err := store.Open(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := roleAgent(t.TempDir(), applied, rec)
+	a.root = root
+	a.cfg.Runner = &fake.Runner{Reply: func(fake.Call) ([]byte, error) {
+		if failing != nil && *failing {
+			return nil, errors.New("polkit rule not loaded")
+		}
+		return nil, nil
+	}}
+	return a
+}
+
+// N-r2-5, N-r3-1: a clear is not taken while dns has still to be restarted onto the applied
+// config, or is being restarted: the hub probed the old DNS_IP bind. The hub sends it once,
+// so it is kept, and it lifts the hold when the restart has succeeded, with no second clear.
+func TestAClearWaitsForTheOwedDNSRestartAndThenTakesEffect(t *testing.T) {
 	c1 := roleCfg(1, 7)
 	held := rolehold.Hold(c1)
-	for _, state := range []string{"owed", "restarting"} {
-		a := roleAgent(t.TempDir(), c1, &held)
-		if state == "owed" {
-			a.dnsRestart.Store(true)
+
+	// Owed: the clear arrives, the restart is made, the hold lifts.
+	a := restartAgent(t, c1, &held, nil)
+	a.dnsRestart.Store(true)
+	a.onRoleHold(context.Background(), clearMsg(c1))
+	if !a.roleHeldNow() {
+		t.Fatal("a clear lifted the hold while the dns restart was owed")
+	}
+	a.restartDNSIfDue(context.Background())
+	if a.roleHeldNow() || a.toldDNSHeld() {
+		t.Fatal("the clear was not applied once dns had been restarted")
+	}
+
+	// Under way: the clear arrives while systemctl runs; the restart's end applies it.
+	b := restartAgent(t, c1, &held, nil)
+	b.dnsRestarting.Store(true)
+	b.onRoleHold(context.Background(), clearMsg(c1))
+	if !b.roleHeldNow() {
+		t.Fatal("a clear lifted the hold while dns was being restarted")
+	}
+	b.dnsRestarting.Store(false)
+	b.replayPendingClear()
+	if b.roleHeldNow() || b.toldDNSHeld() {
+		t.Fatal("the clear was not applied when the restart ended")
+	}
+}
+
+// N-r3-1: a restart that fails and later succeeds. The clear stays pending through the
+// failure (the debt is owed again) and takes effect with the success.
+func TestAClearSurvivesAFailedThenSuccessfulRestart(t *testing.T) {
+	c1 := roleCfg(1, 7)
+	held := rolehold.Hold(c1)
+	failing := true
+	a := restartAgent(t, c1, &held, &failing)
+	a.dnsRestart.Store(true)
+	a.onRoleHold(context.Background(), clearMsg(c1))
+	a.restartDNSIfDue(context.Background())
+	if !a.roleHeldNow() || !a.dnsRestart.Load() {
+		t.Fatal("a failed restart lifted the hold, or did not stay owed")
+	}
+	failing = false
+	a.restartDNSIfDue(context.Background())
+	if a.roleHeldNow() || a.toldDNSHeld() {
+		t.Fatal("the clear was lost across the failed restart")
+	}
+}
+
+// N-r3-1, N-r3-2: a clear that wins the race against the config it was decided for takes
+// effect when that config is applied, and a clear for another config never does.
+func TestAClearBeforeItsConfigTakesEffectWithTheConfig(t *testing.T) {
+	c1, c2 := roleCfg(1, 7), roleCfg(2, 8)
+	cleared := rolehold.Record{Held: false, Digest: wire.RoleAddrsDigest(c1)}
+	a := roleAgent(t.TempDir(), c1, &cleared)
+	a.onRoleHold(context.Background(), clearMsg(c2)) // one clear, before the config
+	if a.roleHeldNow() {
+		t.Fatal("setup: the node is clear for c1")
+	}
+	if !a.applyWithRole(c2, func() bool { a.nodeCfg.Store(c2); return true }) {
+		t.Fatal("the apply failed")
+	}
+	if a.roleHeldNow() || a.toldDNSHeld() {
+		t.Fatal("the clear that came before its config did not lift the hold")
+	}
+
+	// A clear for neither config stays pending and lifts nothing, whatever is applied.
+	c3 := roleCfg(3, 9)
+	d := roleAgent(t.TempDir(), c1, &cleared)
+	d.onRoleHold(context.Background(), clearMsg(roleCfg(9, 99)))
+	if !d.applyWithRole(c3, func() bool { d.nodeCfg.Store(c3); return true }) {
+		t.Fatal("the apply failed")
+	}
+	if !d.roleHeldNow() || !d.toldDNSHeld() {
+		t.Fatal("a clear for other addresses lifted the hold")
+	}
+}
+
+// N-r3-1: a hold from the hub and the end of the stream both forget the pending clear.
+func TestAPendingClearEndsWithTheStreamOrAHold(t *testing.T) {
+	c1 := roleCfg(1, 7)
+	held := rolehold.Hold(c1)
+	for _, how := range []string{"stream", "hold"} {
+		a := restartAgent(t, c1, &held, nil)
+		a.now = time.Now
+		a.dnsRestart.Store(true)
+		a.onRoleHold(context.Background(), clearMsg(c1))
+		if how == "stream" {
+			a.onStream(false)
 		} else {
-			a.dnsRestarting.Store(true)
+			a.onRoleHold(context.Background(), &hubv1.RoleHold{Held: true})
 		}
-		a.onRoleHold(context.Background(), clearMsg(c1))
+		a.restartDNSIfDue(context.Background())
 		if !a.roleHeldNow() {
-			t.Fatalf("a clear lifted the hold while the dns restart was %s", state)
-		}
-		// The restart is done. The clear that was refused is not replayed ...
-		a.dnsRestart.Store(false)
-		a.dnsRestarting.Store(false)
-		a.publishRole()
-		if !a.roleHeldNow() {
-			t.Fatalf("a refused clear took effect by itself (%s)", state)
-		}
-		// ... and the hub's next one lifts the hold.
-		a.onRoleHold(context.Background(), clearMsg(c1))
-		if a.roleHeldNow() || a.toldDNSHeld() {
-			t.Fatalf("a clear after the restart did not lift the hold (%s)", state)
+			t.Fatalf("a clear from before the %s ended was applied", how)
 		}
 	}
 }
 
 // N-r2-5: an apply that moves DNS_IP owes the restart before the role lock is let go,
-// so a clear handled right behind it is refused (a bind-only swap whose clear came from
-// probes of the old listeners).
-func TestAClearBehindABindEditIsRefused(t *testing.T) {
+// so a clear handled right behind it is not applied until dns runs on the new bind
+// (a bind-only swap whose clear came from probes of the old listeners).
+func TestAClearBehindABindEditWaitsForTheRestart(t *testing.T) {
 	c1 := roleCfg(1, 7)
 	cleared := rolehold.Record{Held: false, Digest: wire.RoleAddrsDigest(c1)}
-	a := roleAgent(t.TempDir(), c1, &cleared)
+	a := restartAgent(t, c1, &cleared, nil)
 	c2 := roleCfg(2, 7)
 	c2.DnsBindIp = []byte{10, 0, 0, 9}
 	if !a.applyWithRole(c2, func() bool {
@@ -197,5 +289,36 @@ func TestAClearBehindABindEditIsRefused(t *testing.T) {
 	a.onRoleHold(context.Background(), clearMsg(c2))
 	if !a.roleHeldNow() {
 		t.Fatal("a clear for a bind nobody probed lifted the hold")
+	}
+	a.restartDNSIfDue(context.Background())
+	if a.roleHeldNow() {
+		t.Fatal("the clear did not take effect after the restart")
+	}
+}
+
+// N-r3-3: a hold from the hub while there is no config is stored, so the first config is
+// held and only a clear for it lifts it.
+func TestAHubHoldWithNoConfigHoldsTheFirstConfig(t *testing.T) {
+	dir := t.TempDir()
+	a := roleAgent(dir, nil, nil)
+	a.onRoleHold(context.Background(), &hubv1.RoleHold{Held: true})
+	if !a.roleHeldNow() || !a.toldDNSHeld() {
+		t.Fatal("a hold with no config was ignored")
+	}
+	// On disk too: after a restart of the agent, still held with no config.
+	rec, err := rolehold.New(dir, nil).Load()
+	if err != nil || !rolehold.Held(rec, nil) {
+		t.Fatalf("the hold was not stored: %+v %v", rec, err)
+	}
+	c1 := roleCfg(1, 7)
+	if !a.applyWithRole(c1, func() bool { a.nodeCfg.Store(c1); return true }) {
+		t.Fatal("the apply failed")
+	}
+	if !a.roleHeldNow() {
+		t.Fatal("the first config lifted a hold of the hub's")
+	}
+	a.onRoleHold(context.Background(), clearMsg(c1))
+	if a.roleHeldNow() {
+		t.Fatal("a clear for the first config did not lift it")
 	}
 }

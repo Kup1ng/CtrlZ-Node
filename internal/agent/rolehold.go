@@ -31,6 +31,16 @@ type roleState struct {
 	// told is the hold last handed to dns. Only tests read it: it is how they see that dns
 	// and the agent agree after a race.
 	told bool
+	// pending is the newest clear the hub sent that could not apply when it arrived: its
+	// config was not applied yet, or dns still has to be restarted onto it. The hub says a
+	// clear once (before a stream's first ServerTime and on each change of role_held), so a
+	// clear the node threw away would never come again and the node would stay held for
+	// every tenant until the stream broke (N-r3-1, N-r3-2). It is kept for the stream it
+	// came on and tried again where the thing it waited for happens: when a config has
+	// been applied and when the dns restart has succeeded. It lifts the hold only through
+	// the same test as a fresh clear (its digest is the applied config's and dns runs on
+	// that config), so a replay opens nothing nobody probed.
+	pending *hubv1.RoleHold
 }
 
 // loadRoleHold reads the record at start. A record that does not read is a hold, with
@@ -111,6 +121,8 @@ func (a *Agent) applyWithRole(next *hubv1.NodeConfig, apply func() bool) bool {
 		return false
 	}
 	a.publishRoleLocked()
+	// A clear that came before this config, for it, takes effect now.
+	a.replayPendingLocked()
 	return true
 }
 
@@ -121,39 +133,69 @@ func (a *Agent) applyWithRole(next *hubv1.NodeConfig, apply func() bool) bool {
 func (a *Agent) dnsRestartOwed() bool { return a.dnsRestart.Load() || a.dnsRestarting.Load() }
 
 // tryClearLocked applies a clear when its digest is the applied config's and dns runs
-// on that config's binds. A clear that does not match is dropped, never kept for later:
-// the hub says its verdict again on every stream and whenever it changes, and a clear
-// replayed after a config or a restart would lift the hold for listeners nobody probed.
+// on that config's binds. A clear that cannot apply yet is kept as the pending one (the
+// newest wins) and tried again by replayPendingLocked.
 func (a *Agent) tryClearLocked(m *hubv1.RoleHold) {
 	if a.dnsRestartOwed() {
+		a.role.pending = m
 		return
 	}
-	cfg := a.nodeCfg.Load()
-	rec, ok := rolehold.Clear(m, cfg)
+	rec, ok := rolehold.Clear(m, a.nodeCfg.Load())
 	if !ok {
+		a.role.pending = m
 		return
 	}
+	a.role.pending = nil
 	if a.role.rec != nil && !a.role.rec.Held && string(a.role.rec.Digest) == string(rec.Digest) {
 		return // already clear for this config
 	}
 	if a.saveRoleLocked(rec) {
 		a.publishRoleLocked()
+	} else {
+		a.role.pending = m // not written: the next replay tries again
 	}
 }
 
-// onRoleHold takes the hub's RoleHold. A hold applies at once to the applied config. A
-// clear applies only when its digest is that config's and dns runs on it; otherwise it
-// is dropped (tryClearLocked).
+// replayPendingLocked tries the pending clear again. It runs after a config has been
+// applied and after a dns restart has succeeded, the two things a clear waits for.
+func (a *Agent) replayPendingLocked() {
+	if m := a.role.pending; m != nil {
+		a.role.pending = nil
+		a.tryClearLocked(m)
+	}
+}
+
+func (a *Agent) replayPendingClear() {
+	a.role.mu.Lock()
+	defer a.role.mu.Unlock()
+	a.replayPendingLocked()
+}
+
+// dropPendingClear forgets the pending clear when the control stream goes away: it was
+// the hub's verdict on that stream, and the next stream starts with its own.
+func (a *Agent) dropPendingClear() {
+	a.role.mu.Lock()
+	a.role.pending = nil
+	a.role.mu.Unlock()
+}
+
+// onRoleHold takes the hub's RoleHold. A hold applies at once and ends any pending clear.
+// A clear applies when its digest is the applied config's and dns runs on it; otherwise
+// it waits (tryClearLocked).
 func (a *Agent) onRoleHold(_ context.Context, m *hubv1.RoleHold) {
 	a.role.mu.Lock()
 	defer a.role.mu.Unlock()
-	cfg := a.nodeCfg.Load()
 	if m.GetHeld() {
-		if cfg == nil {
-			return // no config, no second role: the first config decides (rolehold.Held)
+		a.role.pending = nil
+		// With no config dns serves the Plain-only fallback, but the crossing the hub found
+		// is on the provider's side and the fallback runs the whole handler, so the hold is
+		// stored with an all-zero digest: Held honours it with no config, the first config
+		// keeps it (OnApply), and only a clear for that config lifts it (N-r3-3).
+		rec := rolehold.Record{Held: true, Digest: make([]byte, 32)}
+		if cfg := a.nodeCfg.Load(); cfg != nil {
+			rec = rolehold.Hold(cfg)
 		}
-		rec := rolehold.Hold(cfg)
-		if a.role.rec != nil && a.role.rec.Held && string(a.role.rec.Digest) == string(rec.Digest) {
+		if a.role.rec != nil && a.role.rec.Held && bytes.Equal(a.role.rec.Digest, rec.Digest) {
 			return
 		}
 		if a.saveRoleLocked(rec) {
