@@ -143,13 +143,9 @@ func (a *Agent) restartDNSIfDue(ctx context.Context) {
 		return
 	}
 	// Set before the owed flag is cleared, so a reader of both never sees a restart that
-	// is neither owed nor under way while it is (rolehold: a clear waits for dns to run
+	// is neither owed nor under way while it is (rolehold: a clear is dropped until dns runs
 	// on the new bind).
 	a.dnsRestarting.Store(true)
-	// Deferred first, so it runs after dnsRestarting is false: a clear that waited for this
-	// restart is tried again once dns runs on the new bind (N-r3-1, N-r3-2). After a failed
-	// restart the debt is owed again and the clear keeps waiting.
-	defer a.replayPendingClear()
 	defer a.dnsRestarting.Store(false)
 	if !a.dnsRestart.Swap(false) {
 		return

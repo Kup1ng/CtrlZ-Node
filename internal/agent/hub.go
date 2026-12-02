@@ -65,7 +65,6 @@ func (a *Agent) onFreeOff(version uint64) {
 func (a *Agent) onStream(up bool) {
 	a.streamUp.Store(up)
 	if !up {
-		a.dropPendingClear()
 		a.downSince.Store(a.now().UnixNano())
 	}
 	a.pokeTable()

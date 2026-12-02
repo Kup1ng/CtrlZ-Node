@@ -167,62 +167,42 @@ func restartAgent(t *testing.T, applied *hubv1.NodeConfig, rec *rolehold.Record,
 	return a
 }
 
-// N-r2-5, N-r3-1: a clear is not taken while dns has still to be restarted onto the applied
-// config, or is being restarted: the hub probed the old DNS_IP bind. The hub sends it once,
-// so it is kept, and it lifts the hold when the restart has succeeded, with no second clear.
-func TestAClearWaitsForTheOwedDNSRestartAndThenTakesEffect(t *testing.T) {
+// N-r2-5, N-r1-3: a clear is not taken while dns has still to be restarted onto the applied
+// config, or is being restarted: the hub probed the old DNS_IP bind. It is dropped, not kept,
+// because a kept clear would lift the hold the moment the restart ended with nobody having
+// probed the new bind. The node stays held, and a clear the hub says after the restart lifts it.
+func TestAClearWhileTheDNSRestartIsOwedIsDroppedNotKept(t *testing.T) {
 	c1 := roleCfg(1, 7)
 	held := rolehold.Hold(c1)
 
-	// Owed: the clear arrives, the restart is made, the hold lifts.
+	// Owed: the clear arrives, the restart is made, the node is still held.
 	a := restartAgent(t, c1, &held, nil)
 	a.dnsRestart.Store(true)
 	a.onRoleHold(context.Background(), clearMsg(c1))
-	if !a.roleHeldNow() {
-		t.Fatal("a clear lifted the hold while the dns restart was owed")
-	}
 	a.restartDNSIfDue(context.Background())
+	if !a.roleHeldNow() {
+		t.Fatal("a clear that came while the dns restart was owed lifted the hold when the restart ended")
+	}
+	a.onRoleHold(context.Background(), clearMsg(c1)) // the hub's verdict after the restart
 	if a.roleHeldNow() || a.toldDNSHeld() {
-		t.Fatal("the clear was not applied once dns had been restarted")
+		t.Fatal("a clear received after the restart did not lift the hold")
 	}
 
-	// Under way: the clear arrives while systemctl runs; the restart's end applies it.
+	// Under way: the same while systemctl runs.
 	b := restartAgent(t, c1, &held, nil)
 	b.dnsRestarting.Store(true)
 	b.onRoleHold(context.Background(), clearMsg(c1))
-	if !b.roleHeldNow() {
-		t.Fatal("a clear lifted the hold while dns was being restarted")
-	}
 	b.dnsRestarting.Store(false)
-	b.replayPendingClear()
-	if b.roleHeldNow() || b.toldDNSHeld() {
-		t.Fatal("the clear was not applied when the restart ended")
+	if !b.roleHeldNow() {
+		t.Fatal("a clear that came during the dns restart lifted the hold")
 	}
 }
 
-// N-r3-1: a restart that fails and later succeeds. The clear stays pending through the
-// failure (the debt is owed again) and takes effect with the success.
-func TestAClearSurvivesAFailedThenSuccessfulRestart(t *testing.T) {
-	c1 := roleCfg(1, 7)
-	held := rolehold.Hold(c1)
-	failing := true
-	a := restartAgent(t, c1, &held, &failing)
-	a.dnsRestart.Store(true)
-	a.onRoleHold(context.Background(), clearMsg(c1))
-	a.restartDNSIfDue(context.Background())
-	if !a.roleHeldNow() || !a.dnsRestart.Load() {
-		t.Fatal("a failed restart lifted the hold, or did not stay owed")
-	}
-	failing = false
-	a.restartDNSIfDue(context.Background())
-	if a.roleHeldNow() || a.toldDNSHeld() {
-		t.Fatal("the clear was lost across the failed restart")
-	}
-}
-
-// N-r3-1, N-r3-2: a clear that wins the race against the config it was decided for takes
-// effect when that config is applied, and a clear for another config never does.
-func TestAClearBeforeItsConfigTakesEffectWithTheConfig(t *testing.T) {
+// N-r1-3: a clear that wins the race against the config it was decided for is dropped, so
+// applying that config leaves the node held, and a clear for it received afterwards (and
+// only that one) lifts the hold. The hub's probes cannot tell a bind change apart, so the
+// early clear says nothing about the new bind.
+func TestAClearBeforeItsConfigIsDroppedAndTheNodeStaysHeld(t *testing.T) {
 	c1, c2 := roleCfg(1, 7), roleCfg(2, 8)
 	cleared := rolehold.Record{Held: false, Digest: wire.RoleAddrsDigest(c1)}
 	a := roleAgent(t.TempDir(), c1, &cleared)
@@ -233,47 +213,49 @@ func TestAClearBeforeItsConfigTakesEffectWithTheConfig(t *testing.T) {
 	if !a.applyWithRole(c2, func() bool { a.nodeCfg.Store(c2); return true }) {
 		t.Fatal("the apply failed")
 	}
-	if a.roleHeldNow() || a.toldDNSHeld() {
-		t.Fatal("the clear that came before its config did not lift the hold")
+	if !a.roleHeldNow() || !a.toldDNSHeld() {
+		t.Fatal("the clear that came before its config lifted the hold of the new addresses")
 	}
-
-	// A clear for neither config stays pending and lifts nothing, whatever is applied.
-	c3 := roleCfg(3, 9)
-	d := roleAgent(t.TempDir(), c1, &cleared)
-	d.onRoleHold(context.Background(), clearMsg(roleCfg(9, 99)))
-	if !d.applyWithRole(c3, func() bool { d.nodeCfg.Store(c3); return true }) {
-		t.Fatal("the apply failed")
-	}
-	if !d.roleHeldNow() || !d.toldDNSHeld() {
+	// A clear for another config lifts nothing, and the one for this config does.
+	a.onRoleHold(context.Background(), clearMsg(roleCfg(9, 99)))
+	if !a.roleHeldNow() {
 		t.Fatal("a clear for other addresses lifted the hold")
+	}
+	a.onRoleHold(context.Background(), clearMsg(c2))
+	if a.roleHeldNow() || a.toldDNSHeld() {
+		t.Fatal("a clear received after its config did not lift the hold")
 	}
 }
 
-// N-r3-1: a hold from the hub and the end of the stream both forget the pending clear.
-func TestAPendingClearEndsWithTheStreamOrAHold(t *testing.T) {
+// N-r1-1: a clear handled after the stream it came on has ended is judged like any other
+// clear, against the config and dns as they are now, and leaves nothing behind that a later
+// config or restart could replay. With the restart owed it lifts nothing.
+func TestAClearHandledAfterTheStreamEndedLeavesNothingToReplay(t *testing.T) {
 	c1 := roleCfg(1, 7)
 	held := rolehold.Hold(c1)
-	for _, how := range []string{"stream", "hold"} {
-		a := restartAgent(t, c1, &held, nil)
-		a.now = time.Now
-		a.dnsRestart.Store(true)
-		a.onRoleHold(context.Background(), clearMsg(c1))
-		if how == "stream" {
-			a.onStream(false)
-		} else {
-			a.onRoleHold(context.Background(), &hubv1.RoleHold{Held: true})
-		}
-		a.restartDNSIfDue(context.Background())
-		if !a.roleHeldNow() {
-			t.Fatalf("a clear from before the %s ended was applied", how)
-		}
+	a := restartAgent(t, c1, &held, nil)
+	a.now = time.Now
+	a.dnsRestart.Store(true)
+	a.onStream(false)
+	a.onRoleHold(context.Background(), clearMsg(c1)) // the worker gets to it after the stream broke
+	a.restartDNSIfDue(context.Background())
+	if !a.roleHeldNow() {
+		t.Fatal("a clear from a stream that ended was replayed after the restart")
+	}
+	// The next config applies and replays nothing either.
+	c2 := roleCfg(2, 7)
+	if !a.applyWithRole(c2, func() bool { a.nodeCfg.Store(c2); return true }) {
+		t.Fatal("the apply failed")
+	}
+	if !a.roleHeldNow() {
+		t.Fatal("a clear that was not applied came back with a config")
 	}
 }
 
 // N-r2-5: an apply that moves DNS_IP owes the restart before the role lock is let go,
-// so a clear handled right behind it is not applied until dns runs on the new bind
-// (a bind-only swap whose clear came from probes of the old listeners).
-func TestAClearBehindABindEditWaitsForTheRestart(t *testing.T) {
+// so a clear handled right behind it is not applied (a bind-only swap whose clear came
+// from probes of the old listeners), and it is not applied by the restart either.
+func TestAClearBehindABindEditIsDroppedAndTheNodeStaysHeld(t *testing.T) {
 	c1 := roleCfg(1, 7)
 	cleared := rolehold.Record{Held: false, Digest: wire.RoleAddrsDigest(c1)}
 	a := restartAgent(t, c1, &cleared, nil)
@@ -291,8 +273,12 @@ func TestAClearBehindABindEditWaitsForTheRestart(t *testing.T) {
 		t.Fatal("a clear for a bind nobody probed lifted the hold")
 	}
 	a.restartDNSIfDue(context.Background())
+	if !a.roleHeldNow() {
+		t.Fatal("the restart applied a clear decided on the old bind")
+	}
+	a.onRoleHold(context.Background(), clearMsg(c2))
 	if a.roleHeldNow() {
-		t.Fatal("the clear did not take effect after the restart")
+		t.Fatal("a clear received after the restart did not lift the hold")
 	}
 }
 
