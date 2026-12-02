@@ -276,7 +276,7 @@ func (n *nftApplier) applyWith(ctx context.Context, cfg Config, al alert.Alerter
 		n.g.Reject()
 		return
 	}
-	p := nft.Params{DNSIP: dnsIP, FreeIP: n.free, PanelAddrs: cfg.Conf.Panel(), FreePortLo: unbound.FreePortLo, FreePortHi: unbound.FreePortHi, Proxy: px}
+	p := nft.Params{DNSIP: dnsIP, FreeIP: n.free, FreeOutgoing: cfg.Conf.FreeOutgoingInterface, PanelAddrs: cfg.Conf.Panel(), FreePortLo: unbound.FreePortLo, FreePortHi: unbound.FreePortHi, Proxy: px}
 	if len(p.PanelAddrs) == 0 {
 		// The hub is a name: resolve it once, here, because nftables needs addresses.
 		p.PanelAddrs = n.resolvePanel(ctx, cfg)

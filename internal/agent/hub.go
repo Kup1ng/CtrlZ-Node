@@ -422,23 +422,25 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 		a.markDNSRestartOwed()
 	}
 	// The hold the new addresses call for is on disk, and dns has it, before the config
-	// is stored or handed on: a node must never open an address it is not holding for
-	// (SC 5.2b, S-r2-4).
-	if !a.roleBeforeConfig(kept) {
-		return
-	}
-	if err := a.ncs.Save(c); err != nil {
-		a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: "a NodeConfig could not be stored"})
-		return
-	}
-	a.cfgVersion.Store(c.Version)
-	a.nodeCfg.Store(kept)
-	if a.srv != nil {
-		if b, err := proto.Marshal(kept); err == nil {
-			_ = a.srv.Publish(&sock.Msg{Type: sock.TypeConfig, Config: &sock.Config{NodeConfig: b}})
+	// is stored or handed on, and the role lock is kept until the config is the applied
+	// one: a node must never open an address it is not holding for, and a clear for the
+	// old addresses must not land between the two (SC 5.2b, S-r2-4, N-r1-1).
+	if !a.applyWithRole(kept, func() bool {
+		if err := a.ncs.Save(c); err != nil {
+			a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: "a NodeConfig could not be stored"})
+			return false
 		}
+		a.cfgVersion.Store(c.Version)
+		a.nodeCfg.Store(kept)
+		if a.srv != nil {
+			if b, err := proto.Marshal(kept); err == nil {
+				_ = a.srv.Publish(&sock.Msg{Type: sock.TypeConfig, Config: &sock.Config{NodeConfig: b}})
+			}
+		}
+		return true
+	}) {
+		return
 	}
-	a.roleAfterConfig()
 	a.partsConfig(c, kept)
 	// dns binds its listeners once, at its start, from the NodeConfig on disk: a
 	// first config ends its Plain-only fallback, and a new bind address moves it.

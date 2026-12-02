@@ -651,12 +651,12 @@ func TestFreeSpoofedSlowMissesLeaveASlotForTCP(t *testing.T) {
 	r.back.stall.Store(true)
 	udp := func(i int) qopt {
 		no := false
-		return qopt{t: listen.UDP, src: fmt.Sprintf("100.66.%d.1", i), validated: &no}
+		return qopt{t: listen.UDP, src: fmt.Sprintf("100.66.%d.1", i), validated: &no, free: true}
 	}
 	// Ten spoofed misses from ten prefixes take the unvalidated half.
 	wait := stallMisses(t, w, r, "spoof", 10, udp)
 	no := false
-	if rep := w.call(qopt{t: listen.UDP, src: "100.66.200.1", validated: &no}, "spoof-more.example.com", dns.TypeA); rcodeOf(rep) != "REFUSED" || r.n(oMissCap) != 1 {
+	if rep := w.call(qopt{t: listen.UDP, src: "100.66.200.1", validated: &no, free: true}, "spoof-more.example.com", dns.TypeA); rcodeOf(rep) != "REFUSED" || r.n(oMissCap) != 1 {
 		t.Fatalf("an eleventh spoofed miss: %v counts %v", rcodeOf(rep), r.counts)
 	}
 	// The TCP miss of a real client gets one of the other half.
@@ -668,10 +668,12 @@ func TestFreeSpoofedSlowMissesLeaveASlotForTCP(t *testing.T) {
 
 	// One prefix holds at most a tenth (two of 20), whatever its addresses.
 	r.back.stall.Store(true)
-	same := func(i int) qopt { return qopt{t: listen.UDP, src: fmt.Sprintf("100.67.0.%d", i+1), validated: &no} }
+	same := func(i int) qopt {
+		return qopt{t: listen.UDP, src: fmt.Sprintf("100.67.0.%d", i+1), validated: &no, free: true}
+	}
 	wait = stallMisses(t, w, r, "same", 2, same)
 	n := r.n(oMissCap)
-	if rep := w.call(qopt{t: listen.UDP, src: "100.67.0.200", validated: &no}, "same-third.example.com", dns.TypeA); rcodeOf(rep) != "REFUSED" || r.n(oMissCap) != n+1 {
+	if rep := w.call(qopt{t: listen.UDP, src: "100.67.0.200", validated: &no, free: true}, "same-third.example.com", dns.TypeA); rcodeOf(rep) != "REFUSED" || r.n(oMissCap) != n+1 {
 		t.Fatalf("third miss of one prefix: %v counts %v", rcodeOf(rep), r.counts)
 	}
 	wait()

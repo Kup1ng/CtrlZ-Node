@@ -198,9 +198,24 @@ func TestRenderFreeIPRules(t *testing.T) {
 		}
 		// The drop is the last rule of the chain, after both accepts, so port 53 is never dropped.
 		in := s[strings.Index(s, "chain free_in {"):]
-		in = in[:strings.Index(in, "}")]
+		in = in[:strings.Index(in, "\n\t}")]
 		if strings.Index(in, "accept\n\t\t"+fam+" daddr "+free+" tcp dport 53 accept") < 0 || !strings.HasSuffix(strings.TrimSpace(in), fam+" daddr "+free+" drop") {
 			t.Errorf("free_in is not accept, accept, drop:\n%s", in)
+		}
+		// Before the drop: replies to the host's own connections (a FREE_IP that is its
+		// source address must not cut the node off, N-r1-7) and neighbour discovery and
+		// path-MTU signals (N-r1-8).
+		dropAt := strings.LastIndex(in, fam+" daddr "+free+" drop")
+		est := fam + " daddr " + free + " ct state established,related accept"
+		if i := strings.Index(in, est); i < 0 || i > dropAt {
+			t.Errorf("free %s: %q is not before the drop:\n%s", free, est, in)
+		}
+		icmp := "icmp type destination-unreachable ip daddr " + free + " accept"
+		if fam == "ip6" {
+			icmp = "icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, packet-too-big } ip6 daddr " + free + " accept"
+		}
+		if i := strings.Index(in, icmp); i < 0 || i > dropAt {
+			t.Errorf("free %s: %q is not before the drop:\n%s", free, icmp, in)
 		}
 	}
 	// A node with no free address has no such chain and no extra rule.
@@ -221,5 +236,21 @@ func TestFreeIPRefusesAnotherRolesAddress(t *testing.T) {
 		if _, err := Render(p); err == nil {
 			t.Errorf("FreeIP %s was rendered", bad)
 		}
+	}
+}
+
+// free_outgoing_interface equal to FREE_IP would have the table drop every reply the free
+// Unbound waits for; agent.conf cannot see a free_bind_ip that a NodeConfig sets later
+// (N-r1-3).
+func TestFreeOutgoingInterfaceIsNotFreeIP(t *testing.T) {
+	p := params()
+	p.FreeIP = netip.MustParseAddr("198.51.100.5")
+	p.FreeOutgoing = netip.MustParseAddr("198.51.100.5")
+	if _, err := Render(p); err == nil {
+		t.Fatal("a free_outgoing_interface equal to FREE_IP was rendered")
+	}
+	p.FreeOutgoing = netip.MustParseAddr("198.51.100.77")
+	if _, err := Render(p); err != nil {
+		t.Fatalf("another outgoing address was refused: %v", err)
 	}
 }

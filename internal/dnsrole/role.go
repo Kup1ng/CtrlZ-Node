@@ -11,6 +11,8 @@ import (
 
 	"github.com/miekg/dns"
 
+	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
+
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/cookie"
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/limits"
@@ -82,8 +84,7 @@ func Run(ctx context.Context, cfg Config) error {
 	// The role-check hold starts from the record on disk and the config dns serves, the
 	// same two things the agent decides it from, so no query is answered in the gap before
 	// the agent's first message (SC 5.2b, S-r2-4). A record that does not read holds.
-	rec, _ := rolehold.New(filepath.Join(cfg.Root, store.DirConfig), nil).Load()
-	env.SetHeld(rolehold.Held(rec, serving.Config))
+	env.SetHeld(startHeld(filepath.Join(cfg.Root, store.DirConfig), serving.Config))
 	switch serving.Source {
 	case nodecfg.PlainOnly:
 		// No valid NodeConfig on disk: Plain UDP and TCP on the address the install
@@ -149,6 +150,9 @@ func Run(ctx context.Context, cfg Config) error {
 
 	lcfg.Handler, lcfg.Verify = handler, verify
 	lcfg.Limits, lcfg.Exempt, lcfg.Cookies = set, exempt, jar
+	// rotateCookies is the only rotator of the jar: the FREE_IP servers are opened and
+	// moved at any time and would each start a ticker of their own (N-r1-2, N-r1-9).
+	lcfg.NoRotate = true
 	lcfg.GetCertificate = env.GetCertificate
 	srv, err := listen.Start(ctx, lcfg)
 	if err != nil {
@@ -247,6 +251,13 @@ func openImage(imagesDir, name string) (*image.Image, error) {
 		return nil, errors.New("dnsrole: not an image name")
 	}
 	return image.Open(filepath.Join(imagesDir, name))
+}
+
+// startHeld is the hold dns starts with: the stored record against the config it serves.
+// A record that does not read comes back as a hold, which is why its error is not used.
+func startHeld(configDir string, cfg *hubv1.NodeConfig) bool {
+	rec, _ := rolehold.New(configDir, nil).Load()
+	return rolehold.Held(rec, cfg)
 }
 
 func rotateCookies(ctx context.Context, j *cookie.Jar) {

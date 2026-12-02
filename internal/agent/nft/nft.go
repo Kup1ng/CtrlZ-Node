@@ -42,6 +42,11 @@ type Params struct {
 	// FreeIP is free_bind_ip (D82), the address of the free Plain listeners; invalid for a
 	// node with none. It may be of either family, whatever DNS_IP is.
 	FreeIP netip.Addr
+	// FreeOutgoing is agent.conf's free_outgoing_interface (T-561), invalid for none. The
+	// free Unbound sends from it, and free_in drops every new packet to FREE_IP, so the
+	// two must differ; a NodeConfig can set free_bind_ip later than agent.conf was read,
+	// which is why the table checks it too (N-r1-3).
+	FreeOutgoing netip.Addr
 	// PanelAddrs are the addresses of the panel host: the only place NTP and NTS-KE
 	// may go. The caller resolves the host (4.2 gives it as an address or a name).
 	PanelAddrs []netip.Addr
@@ -63,6 +68,9 @@ func (p Params) Validate() error {
 		}
 		// Two roles on one address would make the drop rule below judge DNS_IP's own
 		// packets, and the node tells the roles apart by address (SC 5.2b, Bind addresses).
+		if p.FreeOutgoing.IsValid() && p.FreeOutgoing.Unmap() == p.FreeIP.Unmap() {
+			return errors.New("nft: free_outgoing_interface is the FREE_IP address")
+		}
 		if p.FreeIP.Unmap() == p.DNSIP.Unmap() || p.Proxy != nil && p.FreeIP.Unmap() == p.Proxy.ProxyIP.Unmap() {
 			return errors.New("nft: FREE_IP is another role's address")
 		}
@@ -132,6 +140,17 @@ table inet {{.Table}} {
 		type filter hook input priority filter; policy accept;
 		{{.FFam}} daddr {{.FreeIP}} udp dport 53 accept
 		{{.FFam}} daddr {{.FreeIP}} tcp dport 53 accept
+		# Replies to connections the host itself opened (the hub stream, NTS-KE, probes,
+		# apt) come back to FREE_IP when it is the host's source address. Port 53 is
+		# notrack, so this refuses only new inbound connections (N-r1-7).
+		{{.FFam}} daddr {{.FreeIP}} ct state established,related accept
+		# Neighbour discovery and path-MTU signals are what FREE_IP needs to be reachable
+		# and to carry a large TCP answer (N-r1-8).
+{{- if eq .FFam "ip6"}}
+		icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, packet-too-big } ip6 daddr {{.FreeIP}} accept
+{{- else}}
+		icmp type destination-unreachable ip daddr {{.FreeIP}} accept
+{{- end}}
 		{{.FFam}} daddr {{.FreeIP}} drop
 	}
 {{- end}}

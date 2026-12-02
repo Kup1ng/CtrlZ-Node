@@ -28,6 +28,9 @@ type roleState struct {
 	mu  sync.Mutex
 	st  *rolehold.Store
 	rec *rolehold.Record // what is on disk, nil for nothing
+	// told is the hold last handed to dns. Only tests read it: it is how they see that dns
+	// and the agent agree after a race.
+	told bool
 	// pending is the newest clear that did not match the config the node had applied when
 	// it arrived. A clear is decided for the addresses of a config the hub has already
 	// put in a NodeConfig, and the two travel on separate queues, so the clear can win the
@@ -50,21 +53,19 @@ func (a *Agent) loadRoleHold() {
 	a.role.rec = rec
 }
 
-// roleHeld is whether the node holds its Plain listeners now. The caller holds role.mu.
-func (a *Agent) roleHeldLocked() bool { return rolehold.Held(a.role.rec, a.nodeCfg.Load()) }
-
-// roleHeld is roleHeldLocked for a caller that holds nothing.
-func (a *Agent) roleHeld() bool {
-	a.role.mu.Lock()
-	defer a.role.mu.Unlock()
-	return a.roleHeldLocked()
+// publishRoleFor tells dns whether the node holds while it serves cfg. The caller holds
+// role.mu, so two changes reach dns in the order they were written. cfg is explicit
+// because the hold of a config that is about to be applied must reach dns before the
+// config does, while a.nodeCfg still names the old one: reading a.nodeCfg there told dns
+// "not held" for a first config (red-1, red-2).
+func (a *Agent) publishRoleFor(cfg *hubv1.NodeConfig) {
+	held := rolehold.Held(a.role.rec, cfg)
+	a.role.told = held
+	a.publish("role_hold", &sock.Msg{Type: sock.TypeRoleHold, RoleHold: &sock.RoleHold{Held: held}})
 }
 
-// publishRoleLocked tells dns the hold. The caller holds role.mu, so two changes reach
-// dns in the order they were written.
-func (a *Agent) publishRoleLocked() {
-	a.publish("role_hold", &sock.Msg{Type: sock.TypeRoleHold, RoleHold: &sock.RoleHold{Held: a.roleHeldLocked()}})
-}
+// publishRoleLocked is publishRoleFor the applied config.
+func (a *Agent) publishRoleLocked() { a.publishRoleFor(a.nodeCfg.Load()) }
 
 func (a *Agent) publishRole() {
 	a.role.mu.Lock()
@@ -72,41 +73,49 @@ func (a *Agent) publishRole() {
 	a.publishRoleLocked()
 }
 
-// saveRoleLocked writes rec and keeps it. A record that cannot be written is not kept:
-// the caller must not go on as if the node held.
+// saveRoleLocked writes rec and keeps it. The two directions fail differently. A hold
+// that cannot be written is still kept in memory and still published: a failed hold
+// must hold, and after a restart the disk gives a hold anyway (nothing stored, or a
+// "not held" whose digest is not the config's; rolehold.Held). A clear that cannot be
+// written is refused, so the node stays held (N-r1-5).
 func (a *Agent) saveRoleLocked(rec rolehold.Record) bool {
 	if err := a.role.st.Save(rec); err != nil {
 		a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: "the role hold could not be stored"})
-		return false
+		if !rec.Held {
+			return false
+		}
 	}
 	a.role.rec = &rec
 	return true
 }
 
-// roleBeforeConfig runs before a NodeConfig is stored and handed to dns. It writes the
-// hold the new config calls for and tells dns, so by the time dns sees an address it may
-// open, the hold is already in force. It reports false when the hold could not be
-// stored, and then the config is not applied: a node must not take an address it cannot
-// hold.
-func (a *Agent) roleBeforeConfig(next *hubv1.NodeConfig) bool {
+// applyWithRole runs apply, which stores a NodeConfig and hands it to dns, inside the
+// hold the new addresses call for. The hold is written and told to dns first, so by the
+// time dns sees an address it may open, the hold is already in force; role.mu is kept
+// through apply, so a RoleHold that is handled meanwhile (the roleQ worker runs beside
+// the config worker) sees either the old config with the old record or the new config
+// with the new one, never a mix that would lift the hold dns was just given
+// (N-r1-1, N-r1-6). The hold is told to dns again after apply, from the config now
+// applied, so what dns holds is always what the agent holds. It reports whether apply
+// ran and succeeded.
+func (a *Agent) applyWithRole(next *hubv1.NodeConfig, apply func() bool) bool {
 	a.role.mu.Lock()
 	defer a.role.mu.Unlock()
-	prev := a.nodeCfg.Load()
-	rec, changed := rolehold.OnApply(a.role.rec, prev, next)
-	if changed && !a.saveRoleLocked(rec) {
+	rec, changed := rolehold.OnApply(a.role.rec, a.nodeCfg.Load(), next)
+	if changed {
+		a.saveRoleLocked(rec) // a hold that cannot be written is kept in memory
+	}
+	a.publishRoleFor(next)
+	if !apply() {
+		// The config was not taken: dns is told the hold for the config still applied.
+		a.publishRoleLocked()
 		return false
 	}
 	a.publishRoleLocked()
-	return true
-}
-
-// roleAfterConfig tries the clear that arrived before the config it was decided for.
-func (a *Agent) roleAfterConfig() {
-	a.role.mu.Lock()
-	defer a.role.mu.Unlock()
 	if m := a.role.pending.Load(); m != nil {
 		a.tryClearLocked(m)
 	}
+	return true
 }
 
 // tryClearLocked applies a clear when its digest is the applied config's. It keeps the

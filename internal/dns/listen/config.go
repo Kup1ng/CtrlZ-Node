@@ -63,6 +63,12 @@ type Config struct {
 	// cookies, which a node never does; tests may.
 	Cookies *cookie.Jar
 
+	// NoRotate says someone else rotates Cookies. A jar shared by several servers (the
+	// DNS_IP one and each FREE_IP one a node opens and moves) must change its secret
+	// from one place only: Jar keeps just the previous secret, so rotations at
+	// unrelated moments would end a cookie's hour early (SC 8a.3, 8a.11).
+	NoRotate bool
+
 	// GetCertificate gives the certificate for a TLS or QUIC handshake, by SNI.
 	// The agent hands the zone keys to the DNS process and the caller adapts
 	// them into this (W5b). A handshake that must be refused (R7: SNI is a
