@@ -157,6 +157,19 @@ func (a *Agent) restartDNSIfDue(ctx context.Context) {
 	}
 	if !a.dnsRestart.Load() { // a newer NodeConfig may have made it owed again meanwhile
 		_ = os.Remove(a.dnsOwedPath())
+		a.mu.Lock()
+		if !a.dnsRestart.Load() {
+			a.servedVersion.Store(a.lastApplied)
+		}
+		a.mu.Unlock()
+	}
+}
+
+// syncServedLocked moves the version the Heartbeat reports up to the applied one when no
+// dns restart is owed or under way. The caller holds a.mu.
+func (a *Agent) syncServedLocked() {
+	if !a.dnsRestart.Load() && !a.dnsRestarting.Load() {
+		a.servedVersion.Store(a.lastApplied)
 	}
 }
 

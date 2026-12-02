@@ -442,6 +442,8 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 			a.dnsKey = key
 			a.dnsRestart.Store(!a.cfg.NoSystem)
 		}
+		a.lastApplied = c.Version
+		a.syncServedLocked()
 		a.mu.Unlock()
 		if a.srv != nil {
 			if b, err := proto.Marshal(kept); err == nil {
@@ -580,13 +582,15 @@ func (a *Agent) heartbeat() *hubv1.Heartbeat {
 		pvb = nil
 	}
 	hb := &hubv1.Heartbeat{
-		NodeTime:          a.now().Unix(),
-		AppliedSeq:        a.app.AppliedSeq(),
-		NodeVersion:       a.cfg.Version,
-		BlobMajorMax:      uint32(blob.Major),
-		Quarantined:       a.quarantined.Load(),
-		PeerView:          pvb,
-		NodeConfigVersion: a.cfgVersion.Load(),
+		NodeTime:     a.now().Unix(),
+		AppliedSeq:   a.app.AppliedSeq(),
+		NodeVersion:  a.cfg.Version,
+		BlobMajorMax: uint32(blob.Major),
+		Quarantined:  a.quarantined.Load(),
+		PeerView:     pvb,
+		// The version dns runs on, not the version applied: the hub reads a change of it as
+		// "the restart is done" and only then judges the new bind addresses afresh (N-r2-1, N-r2-2).
+		NodeConfigVersion: a.servedVersion.Load(),
 	}
 	if v := a.unbVersion.Load(); v != nil {
 		hb.UnboundVersion = *v

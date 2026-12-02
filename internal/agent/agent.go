@@ -176,8 +176,14 @@ type Agent struct {
 	logWake     chan struct{}
 	quarantined atomic.Uint32
 	cfgVersion  atomic.Uint64
-	cfgTaken    atomic.Bool // the hub's resend of the stored version has been handed to the parts in this run (they need its Xray fragments)
-	role        roleState   // the role-check hold (rolehold.go)
+	// servedVersion is the NodeConfig version dns runs on, which is what the Heartbeat reports
+	// (N-r2-1, N-r2-2). It trails cfgVersion while a dns restart is owed, so the hub can tell
+	// when the node's new bind addresses are live and judge them. lastApplied is cfgVersion
+	// kept under mu, next to dnsRestart, so the two are never read in a mix.
+	servedVersion atomic.Uint64
+	lastApplied   uint64
+	cfgTaken      atomic.Bool // the hub's resend of the stored version has been handed to the parts in this run (they need its Xray fragments)
+	role          roleState   // the role-check hold (rolehold.go)
 	// freeBindFailed is the last state of the FREE_IP bind dns reported, so the alert is raised and ended once.
 	freeBindFailed atomic.Bool
 	unbVersion     atomic.Pointer[string]
@@ -313,6 +319,8 @@ func New(cfg Config) (*Agent, error) {
 	if _, err := os.Stat(a.dnsOwedPath()); err == nil {
 		// a restart of dns the last run owed and did not make (see dnsOwedPath)
 		a.dnsRestart.Store(true)
+		// dns may run on any older config: report none until the restart is made.
+		a.servedVersion.Store(0)
 	}
 
 	a.facts = freefacts.New()
@@ -408,6 +416,8 @@ func (a *Agent) loadServingConfig() {
 	if s.Config != nil {
 		a.nodeCfg.Store(s.Config)
 		a.cfgVersion.Store(s.Config.Version)
+		a.lastApplied = s.Config.Version
+		a.servedVersion.Store(s.Config.Version)
 		if s.Source != nodecfg.PlainOnly {
 			a.dnsKey = dnsKeyOf(s.Config)
 		}

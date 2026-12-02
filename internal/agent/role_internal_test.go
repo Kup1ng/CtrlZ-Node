@@ -308,3 +308,40 @@ func TestAHubHoldWithNoConfigHoldsTheFirstConfig(t *testing.T) {
 		t.Fatal("a clear for the first config did not lift it")
 	}
 }
+
+// N-r2-1, N-r2-2: the version the Heartbeat reports is the one dns runs on. It stays behind
+// the applied one while the restart is owed (or fails), and catches up when the restart is
+// made, which is the hub's cue to judge the new bind and say its verdict again.
+func TestTheReportedVersionFollowsTheDNSRestart(t *testing.T) {
+	c1 := roleCfg(1, 7)
+	held := rolehold.Hold(c1)
+	failing := true
+	a := restartAgent(t, c1, &held, &failing)
+	a.lastApplied = 1
+	a.servedVersion.Store(1)
+	a.mu.Lock()
+	a.lastApplied = 2 // a config with a new bind is applied
+	a.dnsRestart.Store(true)
+	a.syncServedLocked()
+	a.mu.Unlock()
+	if got := a.servedVersion.Load(); got != 1 {
+		t.Fatalf("served = %d while the restart is owed, want the version dns runs on (1)", got)
+	}
+	a.restartDNSIfDue(context.Background()) // fails
+	if got := a.servedVersion.Load(); got != 1 {
+		t.Fatalf("served = %d after a failed restart, want 1", got)
+	}
+	failing = false
+	a.restartDNSIfDue(context.Background())
+	if got := a.servedVersion.Load(); got != 2 {
+		t.Fatalf("served = %d after the restart, want 2", got)
+	}
+	// With nothing owed an apply moves it at once.
+	a.mu.Lock()
+	a.lastApplied = 3
+	a.syncServedLocked()
+	a.mu.Unlock()
+	if got := a.servedVersion.Load(); got != 3 {
+		t.Fatalf("served = %d after an apply that owes no restart, want 3", got)
+	}
+}

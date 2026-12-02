@@ -436,6 +436,12 @@ func (c *Client) dispatch(m *hubv1.HubMessage) {
 			c.ignored.Add(1)
 			return
 		}
+		// A RoleHold that came before this config was decided for the old addresses. The two
+		// have workers of their own, so without this wait the clear could be handled after the
+		// config and look like a clear for it (N-r1-3). The wait is bounded like the ServerTime's.
+		if c.cfg.CB.RoleHold != nil {
+			c.roleQ.waitIdle(roleSettleMax)
+		}
 		c.cfgQ.push(b.NodeConfig)
 	case *hubv1.HubMessage_CertBundle:
 		if b.CertBundle == nil {
@@ -448,6 +454,11 @@ func (c *Client) dispatch(m *hubv1.HubMessage) {
 		if wire.ValidateRoleHold(b.RoleHold) != nil {
 			c.ignored.Add(1)
 			return
+		}
+		// The other direction: a clear that follows its config on the wire is handled after
+		// that config is applied, not beside it, where it would be dropped as early.
+		if c.cfg.CB.NodeConfig != nil {
+			c.cfgQ.waitIdle(roleSettleMax)
 		}
 		c.roleQ.push(b.RoleHold)
 	case *hubv1.HubMessage_AcmeChallenge:

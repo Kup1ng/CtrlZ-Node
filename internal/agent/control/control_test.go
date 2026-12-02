@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -647,5 +648,35 @@ func TestAServerTimeWaitsForTheHoldBeforeIt(t *testing.T) {
 	eventually(t, "the ServerTime callback", sawTime.Load)
 	if !sawDone.Load() {
 		t.Fatal("the ServerTime callback ran before the hold sent ahead of it was applied")
+	}
+}
+
+// N-r1-3: the RoleHold and NodeConfig workers run beside each other, but a message that came
+// first on the wire is handled first, whichever way round the two arrive: a clear ahead of
+// its config must not be handled after that config was applied, and a clear behind it not
+// before.
+func TestARoleHoldAndANodeConfigAreHandledInWireOrder(t *testing.T) {
+	var mu sync.Mutex
+	var order []string
+	note := func(s string) { mu.Lock(); order = append(order, s); mu.Unlock() }
+	r := newRig(t, func(c *Config, r *rig) {
+		c.CB.RoleHold = func(context.Context, *hubv1.RoleHold) { time.Sleep(150 * time.Millisecond); note("hold") }
+		c.CB.NodeConfig = func(context.Context, *hubv1.NodeConfig) { time.Sleep(10 * time.Millisecond); note("config") }
+	})
+	r.start()
+	s, err := r.hub.NextSession(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold := &hubv1.HubMessage{Body: &hubv1.HubMessage_RoleHold{RoleHold: &hubv1.RoleHold{Held: true}}}
+	cfg := &hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: &hubv1.NodeConfig{Version: 1}}}
+	for _, m := range []*hubv1.HubMessage{hold, cfg, hold} {
+		_ = s.Send(m)
+	}
+	eventually(t, "all three handled", func() bool { mu.Lock(); defer mu.Unlock(); return len(order) == 3 })
+	mu.Lock()
+	defer mu.Unlock()
+	if got := strings.Join(order, ","); got != "hold,config,hold" {
+		t.Fatalf("handled in the order %s, want hold,config,hold", got)
 	}
 }
