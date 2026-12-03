@@ -385,6 +385,7 @@ func (a *Agent) sockHandlers() sock.Handlers {
 	return sock.Handlers{
 		ImageAck: func(name string) {
 			a.imageAcked.Store(&name)
+			a.markImageServed()
 			if seq, _, ok := image.ParseDirName(name); ok {
 				a.imageAckSeq.Store(seq)
 				select {
@@ -452,5 +453,50 @@ func (a *Agent) sockHandlers() sock.Handlers {
 			}
 			a.pokeTable()
 		},
+	}
+}
+
+// imageServedPath is the marker that says this node's dns has acknowledged an image at least once. It
+// holds nothing secret. It exists because the gate of the first image (catalogpart.go) must tell a
+// node that never served from one that did, across a restart: the stored catalogue set cannot say it
+// (a set Start cannot serve leaves an established node looking new, and a restart would then leave
+// every tenant without a filtered answer for up to FirstSetWait). A first image that was held was never
+// handed to dns, so it was never acknowledged, and a restart during the first fetch still holds it.
+func (a *Agent) imageServedPath() string {
+	return filepath.Join(a.root.Path(store.DirConfig), "image_served")
+}
+
+// loadImageServed reads the marker at start, before the applied state is looked at.
+func (a *Agent) loadImageServed() {
+	if _, err := os.Stat(a.imageServedPath()); err == nil {
+		a.imageServed.Store(true)
+		a.imageMarked.Store(true)
+	}
+}
+
+// markImageServed runs on the socket's reader at each ImageAck: it only flips flags and wakes the
+// writer, because that reader must not wait on the disk.
+func (a *Agent) markImageServed() {
+	a.imageServed.Store(true)
+	if a.imageMarked.CompareAndSwap(false, true) {
+		select {
+		case a.imageMark <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// imageMarkLoop writes the marker once. A failed write clears the flag so the next ack tries again;
+// until one succeeds, a restart behaves as it did before the marker (a first image may be held).
+func (a *Agent) imageMarkLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-a.imageMark:
+		}
+		if err := a.fsw.WriteFile(a.imageServedPath(), []byte("1\n"), 0o640); err != nil {
+			a.imageMarked.Store(false)
+		}
 	}
 }

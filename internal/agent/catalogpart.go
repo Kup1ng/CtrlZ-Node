@@ -83,7 +83,7 @@ const firstSetWait = catalog.FirstSetWait
 // imageGateOpen reports whether an image may be handed to dns. The first image of a node that has
 // never served one waits for the first set, when the log names one: with an image and no set, every
 // filter would match nothing and every Redirect would be Bypass for as long as the fetch takes. A
-// node that already serves an image is not held, because a revocation or a policy change must
+// node whose dns ever acknowledged an image (persisted, imageServedPath) is not held, because a revocation or a policy change must
 // reach it whatever the catalogue is doing. The wait ends at the first set served, or
 // FirstSetWait after the log first named a reference.
 func (a *Agent) imageGateOpen() bool {

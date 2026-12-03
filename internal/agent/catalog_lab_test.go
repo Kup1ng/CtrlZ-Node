@@ -142,3 +142,36 @@ func TestARestartWhileTheFirstImageIsHeldHoldsItAgain(t *testing.T) {
 		t.Fatalf("the image (%d) came before the set (%d)", i, c)
 	}
 }
+
+// A node whose dns acknowledged an image is established for good: when the stored set can no longer be
+// served after a restart (here the catalog directory is emptied) and the hub cannot give it back, the
+// image still reaches dns at once and is not held for FirstSetWait (N1-r3-1).
+func TestAnEstablishedNodeIsNeverHeldAfterARestartThatLostItsSet(t *testing.T) {
+	l := newLab(t, func(l *lab) { l.cfg.FirstSetWait = time.Hour })
+	w := catalogtest.New(t, 6, 1)
+	for h, b := range w.Files {
+		l.hub.SetBlob(h, b)
+	}
+	b1 := storetest.Blob(t, "a.example.com")
+	l.addEntry([][]byte{b1}, &policyv1.ConfigEntry{PutEndpoints: []*policyv1.EndpointRecord{storetest.Endpoint(1, b1)}, Catalog: w.Ref})
+	l.start()
+	l.attachDNS()
+	s := l.session()
+	_ = s.Send(serverTime())
+	_ = s.Send(headNotice(1))
+	l.waitDNS("the image at dns", func() bool { return l.lastDNS(sock.TypeImage) != nil })
+	marker := filepath.Join(l.cfg.Root, "config", "image_served")
+	eventually(t, "the marker of a served image", func() bool { _, err := os.Stat(marker); return err == nil })
+
+	l.stop()
+	if err := os.RemoveAll(filepath.Join(l.cfg.Root, "catalog")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(l.cfg.Root, "catalog"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	l.hub.Script(func(h *fakehub.Hub) { h.Blobs = map[[32]byte][]byte{} })
+	l.start()
+	l.attachDNS()
+	l.waitDNS("the image after a restart with no stored set", func() bool { return l.lastDNS(sock.TypeImage) != nil })
+}

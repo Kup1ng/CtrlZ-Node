@@ -203,12 +203,17 @@ type Agent struct {
 	// the first image runs from there and not from the start of the agent, because a node may wait
 	// a long time for its first entry.
 	catWantedAt atomic.Int64
-	// imageServed is set when an image was handed to dns in this run (an image on disk at start proves
-	// nothing: Apply writes it before the gate decides, so a held first image is on disk too; a node
-	// that did serve one and has a stored set opens the gate when Start serves that set),
-	// and imageHeld when the gate kept one back, so the gate releases only what it held.
+	// imageServed is set when this node has served an image: in this run when one was handed to dns, and
+	// across restarts through the marker file (imageServedPath) that the first ImageAck writes. An image
+	// on disk proves nothing (Apply writes it before the gate decides, so a held first image is on disk
+	// too), and neither does a stored set: a node whose stored set Start cannot serve (a table version
+	// its decoder refuses, a fault, a cleaned directory) is still an established node and is never held.
+	// imageHeld is set when the gate kept an image back, so the gate releases only what it held.
 	imageServed atomic.Bool
 	imageHeld   atomic.Bool
+	// imageMarked is set once the marker is on disk (or its write is queued), imageMark wakes the writer.
+	imageMarked atomic.Bool
+	imageMark   chan struct{}
 	// imageAckSeq is the applied_seq of the image dns last confirmed it opened and serves
 	// from (ImageAck). A revocation ends at this and nowhere earlier: AppliedSeq moves
 	// before the image swap, a swap can fail, and dns can fail to open a published image,
@@ -312,7 +317,7 @@ func New(cfg Config) (*Agent, error) {
 	if cfg.PeerCheck == nil {
 		return nil, errors.New("agent: a peer check for the agent socket is required")
 	}
-	a := &Agent{cfg: cfg, now: cfg.Now, al: cfg.Alert, logWake: make(chan struct{}, 1), tablePoke: make(chan struct{}, 1), revPoke: make(chan struct{}, 1), revSave: make(chan struct{}, 1), sysWakeCh: make(chan struct{}, 1),
+	a := &Agent{cfg: cfg, now: cfg.Now, al: cfg.Alert, logWake: make(chan struct{}, 1), tablePoke: make(chan struct{}, 1), revPoke: make(chan struct{}, 1), revSave: make(chan struct{}, 1), imageMark: make(chan struct{}, 1), sysWakeCh: make(chan struct{}, 1),
 		revs: map[revKey]*policyv1.Revocation{}, revUnsynced: map[revKey]struct{}{}, acmes: map[string]*hubv1.AcmeChallenge{}, acmeSeq: map[string]uint64{}, lastPub: map[string]string{}}
 	a.started = cfg.Now()
 	a.downSince.Store(a.started.UnixNano())
@@ -325,6 +330,7 @@ func New(cfg Config) (*Agent, error) {
 	}
 	a.root = root
 	a.fsw = w
+	a.loadImageServed()
 	a.ncs = nodecfg.New(root.Path(store.DirConfig), w)
 	// A certificate whose CN is no node id would leave self as sixteen zero bytes: the
 	// node would not know itself in the PairTable and would probe its own address as a
@@ -485,6 +491,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	start(func() { a.tableLoop(ctx) })
 	start(func() { a.sweepLoop(ctx) })
 	start(func() { a.revSaveLoop(ctx) })
+	start(func() { a.imageMarkLoop(ctx) })
 	start(func() { a.systemLoop(ctx) })
 	start(func() { a.renewLoop(ctx) })
 	start(func() { a.hubWatchLoop(ctx) })
