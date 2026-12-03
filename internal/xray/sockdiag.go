@@ -1,0 +1,238 @@
+package xray
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os/user"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
+)
+
+// KernelSockets is the SocketCounter of 5.5 rule 2 that asks the kernel. The count has to
+// see the byte counters of each socket, which /proc/net/tcp lacks, so it takes the
+// dump of NETLINK_SOCK_DIAG with the tcp_info extension. It is the only bound on the
+// sockets of a silent TLS or REALITY handshake, so a manager does not start a slot
+// without a counter (Options.Sockets).
+//
+// One value serves the manager's loop alone: Count is not called concurrently, and the
+// mutex is only there so a test may look at it from another goroutine.
+type KernelSockets struct {
+	// User is the account whose sockets are counted, ctrlz-xray (both slots share it).
+	User string
+	// Now is the clock; nil is time.Now.
+	Now func() time.Time
+
+	mu    sync.Mutex
+	uid   uint32
+	haveU bool
+	first map[uint32]time.Time // inode -> when the agent first saw the socket
+}
+
+// NewKernelSockets counts the sockets of the account that both Xray slots run as.
+func NewKernelSockets() *KernelSockets { return &KernelSockets{User: sock.UserXray} }
+
+// silentAge is how old a socket must be, as seen by the agent, to be silent: dial_hold
+// (90 s) and the 10 s of the exit leg that outlives its place (5.5 rule 2).
+const silentAge = 100 * time.Second
+
+// diagSock is the part of one inet_diag_msg and its tcp_info that the count reads.
+type diagSock struct {
+	uid, inode uint32
+	state      uint8
+	remote     netip.AddrPort
+	// recv is tcpi_bytes_received, and known is false when the kernel sent no tcp_info
+	// or one too short to hold it: such a socket is never called silent.
+	recv  uint64
+	known bool
+}
+
+// Count dumps the established TCP sockets of both families and tallies those of the account.
+func (k *KernelSockets) Count(ctx context.Context) (SockCounts, error) {
+	uid, err := k.lookupUID()
+	if err != nil {
+		return SockCounts{}, err
+	}
+	var all []diagSock
+	for _, fam := range []uint8{afInet, afInet6} {
+		if err := dumpTCP(ctx, fam, func(chunk []byte) error {
+			var perr error
+			all, perr = parseDiag(chunk, all)
+			return perr
+		}); err != nil {
+			return SockCounts{}, err
+		}
+	}
+	now := time.Now()
+	if k.Now != nil {
+		now = k.Now()
+	}
+	return k.tally(all, uid, now), nil
+}
+
+func (k *KernelSockets) lookupUID() (uint32, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.haveU {
+		return k.uid, nil
+	}
+	u, err := user.Lookup(k.User)
+	if err != nil {
+		return 0, fmt.Errorf("socket count: account %s: %w", k.User, err)
+	}
+	n, err := strconv.ParseUint(u.Uid, 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("socket count: uid of %s is not a number", k.User)
+	}
+	k.uid, k.haveU = uint32(n), true
+	return k.uid, nil
+}
+
+// tally is the count itself, apart from the kernel so a test can feed it dumps. A socket
+// is counted when it is ESTABLISHED, belongs to the uid and is not loopback (a dial to
+// a local port is no exit). Open is every such socket to a remote; Silent is those with
+// no byte ever received that the agent first saw at least silentAge ago. The age is the
+// agent's own clock on the inode, so a restart of the agent starts it again.
+func (k *KernelSockets) tally(all []diagSock, uid uint32, now time.Time) SockCounts {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	seen := make(map[uint32]time.Time, len(k.first))
+	c := SockCounts{Silent: map[string]int{}, Open: map[string]int{}}
+	for _, s := range all {
+		if s.uid != uid || s.state != tcpEstablished || !s.remote.IsValid() || s.remote.Addr().Unmap().IsLoopback() {
+			continue
+		}
+		at, ok := k.first[s.inode]
+		if !ok {
+			at = now
+		}
+		seen[s.inode] = at // a socket that left the dump is forgotten here
+		r := remoteKey(s.remote.Addr(), int(s.remote.Port()))
+		c.Open[r]++
+		if s.known && s.recv == 0 && now.Sub(at) >= silentAge {
+			c.Silent[r]++
+			c.AllSilent++
+		}
+	}
+	k.first = seen
+	return c
+}
+
+// ---- the netlink wire format (linux/sock_diag.h, linux/inet_diag.h, linux/tcp.h) ----
+// The layouts are kept here, off the Linux file, so a test on any host can feed them.
+
+const (
+	afInet         = 2
+	afInet6        = 10
+	tcpEstablished = 1
+
+	nlmsgError       = 2
+	nlmsgDone        = 3
+	sockDiagByFamily = 20
+
+	inetDiagInfo = 2 // INET_DIAG_INFO, the attribute that carries tcp_info
+
+	nlHdrLen   = 16
+	diagMsgLen = 72 // struct inet_diag_msg
+	// tcpiBytesReceived is the offset of tcpi_bytes_received in struct tcp_info (Linux
+	// 4.1 and later), checked against x/sys's TCPInfo by the Linux test.
+	tcpiBytesReceived = 128
+)
+
+var nativeEndian = binary.NativeEndian
+
+// parseDiag appends the sockets of one buffer of netlink messages to out. A message of
+// another type is skipped, a truncated one ends the buffer with an error, and an
+// NLMSG_ERROR is an error (the kernel refused the dump).
+func parseDiag(b []byte, out []diagSock) ([]diagSock, error) {
+	for len(b) >= nlHdrLen {
+		n := int(nativeEndian.Uint32(b[0:4]))
+		typ := nativeEndian.Uint16(b[4:6])
+		if n < nlHdrLen || n > len(b) {
+			return out, errors.New("socket count: truncated netlink message")
+		}
+		body := b[nlHdrLen:n]
+		switch typ {
+		case nlmsgDone:
+			return out, nil
+		case nlmsgError:
+			return out, errors.New("socket count: the kernel refused the dump")
+		case sockDiagByFamily:
+			s, ok := parseOne(body)
+			if !ok {
+				return out, errors.New("socket count: malformed inet_diag message")
+			}
+			out = append(out, s)
+		}
+		next := (n + 3) &^ 3
+		if next >= len(b) {
+			break
+		}
+		b = b[next:]
+	}
+	return out, nil
+}
+
+// parseOne reads one inet_diag_msg and its attributes.
+func parseOne(b []byte) (diagSock, bool) {
+	if len(b) < diagMsgLen {
+		return diagSock{}, false
+	}
+	var s diagSock
+	family := b[0]
+	s.state = b[1]
+	port := binary.BigEndian.Uint16(b[6:8]) // idiag_dport
+	switch family {
+	case afInet:
+		var a [4]byte
+		copy(a[:], b[24:28]) // idiag_dst, first word
+		s.remote = netip.AddrPortFrom(netip.AddrFrom4(a), port)
+	case afInet6:
+		var a [16]byte
+		copy(a[:], b[24:40])
+		s.remote = netip.AddrPortFrom(netip.AddrFrom16(a), port)
+	default:
+		return diagSock{}, false
+	}
+	s.uid = nativeEndian.Uint32(b[64:68])
+	s.inode = nativeEndian.Uint32(b[68:72])
+	for attrs := b[diagMsgLen:]; len(attrs) >= 4; {
+		l := int(nativeEndian.Uint16(attrs[0:2]))
+		t := nativeEndian.Uint16(attrs[2:4])
+		if l < 4 || l > len(attrs) {
+			return diagSock{}, false
+		}
+		if t == inetDiagInfo && l >= 4+tcpiBytesReceived+8 {
+			s.recv = nativeEndian.Uint64(attrs[4+tcpiBytesReceived:])
+			s.known = true
+		}
+		next := (l + 3) &^ 3
+		if next >= len(attrs) {
+			break
+		}
+		attrs = attrs[next:]
+	}
+	return s, true
+}
+
+// diagRequest is the dump request for the established sockets of one family, with the
+// tcp_info extension: nlmsghdr, then struct inet_diag_req_v2 with an empty socket id.
+func diagRequest(family uint8, seq uint32) []byte {
+	const total = nlHdrLen + 56
+	b := make([]byte, total)
+	nativeEndian.PutUint32(b[0:], total)
+	nativeEndian.PutUint16(b[4:], sockDiagByFamily)
+	nativeEndian.PutUint16(b[6:], 0x1|0x300) // NLM_F_REQUEST | NLM_F_DUMP
+	nativeEndian.PutUint32(b[8:], seq)
+	r := b[nlHdrLen:]
+	r[0] = family
+	r[1] = 6                                         // IPPROTO_TCP
+	r[2] = 1 << (inetDiagInfo - 1)                   // idiag_ext: the tcp_info attribute
+	nativeEndian.PutUint32(r[4:], 1<<tcpEstablished) // idiag_states
+	return b
+}
