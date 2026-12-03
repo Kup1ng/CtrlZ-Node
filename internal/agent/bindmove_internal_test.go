@@ -250,10 +250,20 @@ func TestLocalizeStagesAMoveOntoTheOtherRolesAddress(t *testing.T) {
 	if v.err != 0 || v.standIn || effective(out.DnsBindIp).String() != B {
 		t.Fatalf("after the proxy has left: %+v dns %v", v, out.DnsBindIp)
 	}
-	// a config that gives both roles one address is held whole
+	// A hub config that names one address for both roles is the hub's own: it is applied as sent
+	// (the lab and every node of that shape did before B10; nftables says what it cannot
+	// render), not held whole, which stopped every config of such a node.
 	b, _ := bindAgent(t, addrCfg(1, A, B), A, B, C)
-	if _, v := b.localize(addrCfg(3, C, C)); !v.whole {
-		t.Fatalf("one address for two roles: %+v", v)
+	if _, v := b.localize(addrCfg(3, C, C)); v.whole || v.standIn || v.err != 0 {
+		t.Fatalf("one address for two roles as the hub sent it: %+v", v)
+	}
+	// A collision that the stand-in makes is the node's to refuse: no proxy address in use,
+	// dns held on A for want of X, and the hub's proxy address is A.
+	first := addrCfg(1, A, B)
+	first.ProxyBindIp = nil
+	f, _ := bindAgent(t, first, A)
+	if _, v := f.localize(addrCfg(2, "10.0.0.9", A)); !v.whole {
+		t.Fatalf("a stand-in that makes one address for two roles: %+v", v)
 	}
 }
 
@@ -356,13 +366,105 @@ func TestAFirstProxyAddressThatIsNotLocalStaysReported(t *testing.T) {
 	a.setBindHeld(hub, v, 1)
 	a.mu.Unlock()
 	a.nodeCfg.Store(out) // applied as it is
-	if _, v := a.localize(hub); v.err != hubv1.BindError_BIND_ERROR_PROXY_NOT_LOCAL {
-		t.Fatalf("the report ended with the address still off the host: %+v", v)
+	_, v2 := a.localize(hub)
+	if v2.err != hubv1.BindError_BIND_ERROR_PROXY_NOT_LOCAL {
+		t.Fatalf("the report ended with the address still off the host: %+v", v2)
+	}
+	// B10N-r2-1: the address in use is the hub's own, so nothing stands in for it and the
+	// retry does not take the version served back to 0.
+	if v2.standIn {
+		t.Fatal("the retry took the hub's own address for a stand-in")
+	}
+	a.lastApplied = 2
+	a.servedVersion.Store(2)
+	a.noteBindHeldNow(hub, v2, 0)
+	if got := a.servedVersion.Load(); got != 2 {
+		t.Fatalf("served %d for a config that is served as sent", got)
 	}
 	a.cfg.LocalAddrs = func() ([]netip.Addr, error) {
 		return []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("10.0.1.9")}, nil
 	}
 	if _, v := a.localize(hub); v.err != 0 {
 		t.Fatalf("the address is local now: %+v", v)
+	}
+}
+
+// B10N-r2-2: a config held whole stores nothing, so the version served stays what it was.
+func TestAConfigHeldWholeKeepsTheServedVersion(t *testing.T) {
+	a, _ := bindAgent(t, bindCfg(2, 1, 1))
+	a.lastApplied = 2
+	a.servedVersion.Store(2)
+	a.noteBindHeldNow(bindCfg(3, 9, 1), bindVerdict{err: hubv1.BindError_BIND_ERROR_DNS_NOT_LOCAL, standIn: true, whole: true}, 0)
+	if got := a.servedVersion.Load(); got != 2 {
+		t.Fatalf("served %d while a config is held whole", got)
+	}
+	if a.bindError() != hubv1.BindError_BIND_ERROR_DNS_NOT_LOCAL {
+		t.Fatal("bind_error does not say why")
+	}
+}
+
+// B10N-r2-3: other content under the applied version is refused, held or not: the bind retry
+// must not apply it later.
+func TestOtherContentUnderTheAppliedVersionIsNeverHeldOrRetried(t *testing.T) {
+	const A, B = "10.0.0.1", "10.0.0.2"
+	applied := addrCfg(5, A, B)
+	a, _ := bindAgent(t, applied, A, B)
+	a.cfgVersion.Store(5)
+	other := addrCfg(5, "10.0.0.9", B) // not local
+	other.Zones = []string{"other.example.net"}
+	a.onNodeConfig(context.Background(), other)
+	a.bind.mu.Lock()
+	held := a.bind.held
+	a.bind.mu.Unlock()
+	if held != nil {
+		t.Fatal("the refused build was kept as the held config")
+	}
+	// A held config of the applied version that is other content is not applied by the retry.
+	a.bind.mu.Lock()
+	a.bind.held = other
+	a.bind.mu.Unlock()
+	a.retryBind(context.Background())
+	if cur := a.nodeCfg.Load(); cur != applied {
+		t.Fatal("the retry applied other content under the applied version")
+	}
+	// The same config whose address was not local is still held (the case the retry is for).
+	same := addrCfg(5, "10.0.0.9", B)
+	a.onNodeConfig(context.Background(), same)
+	a.bind.mu.Lock()
+	held = a.bind.held
+	a.bind.mu.Unlock()
+	if held == nil {
+		t.Fatal("the same config with a new address was not held")
+	}
+}
+
+// B10N-r2-5: a stand-in that would collide with a new free_bind_ip takes the free pair in use
+// with it, so the rest of the config is applied and not held whole.
+func TestAStandInThatCollidesWithTheNewFreePairTakesTheOldFreePair(t *testing.T) {
+	const A, B = "10.0.0.1", "10.0.0.2"
+	a, _ := bindAgent(t, addrCfg(1, A, B), A, B)
+	hub := addrCfg(2, "10.0.0.9", B) // dns moves to an address that is not on the host
+	hub.FreeBindIp, hub.FreeAdvertisedIp = netip.MustParseAddr(A).AsSlice(), []byte{7, 7, 7, 7}
+	if wire.ValidateNodeConfig(hub) != nil {
+		t.Fatal("the hub's own config must be valid")
+	}
+	out, v := a.localize(hub)
+	if v.whole || !v.standIn || effective(out.DnsBindIp).String() != A || len(out.FreeBindIp) != 0 || len(out.FreeAdvertisedIp) != 0 {
+		t.Fatalf("verdict %+v dns %v free %v/%v", v, out.DnsBindIp, out.FreeBindIp, out.FreeAdvertisedIp)
+	}
+	if len(hub.FreeBindIp) == 0 {
+		t.Fatal("localize edited the hub's config")
+	}
+}
+
+// B10N-r2-6: a second dns move after dns has already left the first old address keeps the
+// address dns serves on, not the one the first move began from.
+func TestASecondMoveAfterDNSLeftTheFirstOldAddress(t *testing.T) {
+	a, _ := bindAgent(t, bindCfg(1, 1, 1))
+	a.beginDNSMove(netip.MustParseAddr("10.0.0.1")) // 1 to 2
+	a.onProxyState(&sock.Msg{Type: sock.TypeProxyState, ProxyState: &sock.ProxyState{DNSBind: "10.0.0.2", Listening: true}})
+	a.beginDNSMove(netip.MustParseAddr("10.0.0.2")) // 2 to 3 before the first was confirmed
+	if o, _ := a.bindOld(); o != netip.MustParseAddr("10.0.0.2") {
+		t.Fatalf("old dns %v, dns serves on 10.0.0.2", o)
 	}
 }

@@ -427,14 +427,19 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 			a.applyBound(ctx, held, c, kept, bv)
 			return
 		}
+		// Compared before the once-per-run return: a hub that lost its record can build other
+		// content under the applied version at any time of the run, and it must see the refusal
+		// then too (N4-r2-3). Only an identical resend is silent. A refused build is not held
+		// either: the bind retry would apply it 30 s later and undo the refusal (B10N-r2-3).
+		if !proto.Equal(stored, kept) && !sameButBinds(stored, kept) {
+			a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: "a NodeConfig with other content under the applied version was refused"})
+			return
+		}
 		// Nothing is stored for this resend, but what is held and what bind_error says follow
 		// it. The version served before a stand-in is not known after a restart: none.
 		a.noteBindHeldNow(held, bv, 0)
-		// Compared before the once-per-run return: a hub that lost its record can build other
-		// content under the applied version at any time of the run, and it must see the refusal
-		// then too (N4-r2-3). Only an identical resend is silent.
 		if !proto.Equal(stored, kept) {
-			a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: "a NodeConfig with other content under the applied version was refused"})
+			// Only the bind addresses differ and they still wait: the same config as stored.
 			return
 		}
 		if a.cfgTaken.Load() {

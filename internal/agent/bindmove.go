@@ -190,20 +190,39 @@ func (a *Agent) localize(c *hubv1.NodeConfig) (*hubv1.NodeConfig, bindVerdict) {
 	if proxyStaged {
 		note(hubv1.BindError_BIND_ERROR_PROXY_FAILED)
 	}
-	if (dnsNL || dnsStaged) && dcur.IsValid() {
+	// An address equal to the one in use needs no stand-in: the config is the hub's as sent,
+	// and calling it a stand-in would make the retry hold the Heartbeat's version back for a
+	// config that is served in full (B10N-r2-1).
+	if (dnsNL || dnsStaged) && dcur.IsValid() && nd != dcur {
 		stand()
 		out.DnsBindIp = dcur.AsSlice()
 	}
-	if (proxyNL || proxyStaged) && pcur.IsValid() {
+	if (proxyNL || proxyStaged) && pcur.IsValid() && np != pcur {
 		stand()
 		out.ProxyBindIp = pcur.AsSlice()
 	}
-	// What would be stored must validate and must not give one address to two roles.
-	if d, p := effective(out.DnsBindIp), effective(out.ProxyBindIp); d.IsValid() && d == p {
-		v.whole = true
-		note(hubv1.BindError_BIND_ERROR_DNS_FAILED)
-	} else if v.standIn && wire.ValidateNodeConfig(out) != nil {
-		v.whole = true
+	if v.standIn {
+		// What would be stored must validate and must not give one address to two roles.
+		// Only a collision that the stand-in makes is the node's to refuse: a hub config that
+		// names one address for both roles, or a node already running so, is applied as it was
+		// before B10 (nftables reports what it cannot render, nft_failed). Holding those whole
+		// stopped every config of such a node, the lab's among them.
+		d, p := effective(out.DnsBindIp), effective(out.ProxyBindIp)
+		madeHere := d.IsValid() && d == p && nd != np && !(dcur.IsValid() && dcur == pcur)
+		if madeHere {
+			v.whole = true
+			note(hubv1.BindError_BIND_ERROR_DNS_FAILED)
+		} else if wire.ValidateNodeConfig(out) != nil {
+			// The usual cause: the stand-in keeps dns on the address a new free_bind_ip now
+			// takes. The free pair of the config in use goes in with it, so the rest of the
+			// config is applied and not held with it (B10N-r2-5).
+			if cur := a.nodeCfg.Load(); cur != nil {
+				out.FreeBindIp, out.FreeAdvertisedIp = cur.FreeBindIp, cur.FreeAdvertisedIp
+			}
+			if wire.ValidateNodeConfig(out) != nil {
+				v.whole = true
+			}
+		}
 	}
 	return out, v
 }
@@ -260,6 +279,9 @@ func (a *Agent) setBindHeld(held *hubv1.NodeConfig, v bindVerdict, prior uint64)
 	}
 	a.bind.held, a.bind.heldErr = held, v.err
 	switch {
+	case v.whole:
+		// Nothing of this config is stored, so what is stored (and whether it is a stand-in)
+		// stays as it was, and so does the version served (B10N-r2-2).
 	case !v.standIn:
 		a.bind.trailOn = false
 	case !a.bind.trailOn:
@@ -283,10 +305,12 @@ func (a *Agent) servedTrail() (uint64, bool) {
 	return a.bind.trail, a.bind.trailOn
 }
 
-// sameButBinds says whether two configs differ in their bind addresses alone.
+// sameButBinds says whether two configs differ in their bind addresses alone (and in the free
+// pair, which stands in with them when the two would collide, localize).
 func sameButBinds(x, y *hubv1.NodeConfig) bool {
 	cx, cy := proto.Clone(x).(*hubv1.NodeConfig), proto.Clone(y).(*hubv1.NodeConfig)
 	cx.DnsBindIp, cy.DnsBindIp, cx.ProxyBindIp, cy.ProxyBindIp = nil, nil, nil, nil
+	cx.FreeBindIp, cy.FreeBindIp, cx.FreeAdvertisedIp, cy.FreeAdvertisedIp = nil, nil, nil, nil
 	return proto.Equal(cx, cy)
 }
 
@@ -303,6 +327,13 @@ func (a *Agent) retryBind(ctx context.Context) {
 	// whole (nothing of it stored) is applied here as well.
 	if held == nil || held.Version < a.cfgVersion.Load() {
 		return
+	}
+	// Under the applied version only the same config with its bind addresses may go in; other
+	// content under it was refused (N4-r2-3) and a retry must not undo the refusal (B10N-r2-3).
+	if held.Version == a.cfgVersion.Load() {
+		if cur := a.nodeCfg.Load(); cur == nil || !sameButBinds(cur, nodecfg.Strip(held)) {
+			return
+		}
 	}
 	c, v := a.localize(held)
 	if v.whole {
@@ -332,6 +363,10 @@ func (a *Agent) beginDNSMove(prev netip.Addr) {
 	a.bind.mu.Lock()
 	if !a.bindRun.dnsMoving.Load() || !a.bind.dnsOld.IsValid() {
 		a.bind.dnsOld, a.bind.dnsSince = prev, a.now()
+	} else if b := a.bindRun.dnsBound.Load(); b != nil && b.IsValid() {
+		// dns has said where it serves: that is the address the table must keep. It is no
+		// longer the one the first move began from once dns has left it (B10N-r2-6).
+		a.bind.dnsOld = *b
 	}
 	a.bind.dnsGrace = time.Time{}
 	a.bind.mu.Unlock()
