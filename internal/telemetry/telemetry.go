@@ -221,15 +221,17 @@ func (r *Recorder) chargeRest(ep [16]byte, udp bool, at time.Time, extra int64) 
 	s.mu.Unlock()
 }
 
-// sealerFor returns the Sealer of the key in force, or nil with no usable key. A key that
-// changes (the hub rotated it) gets a new Sealer.
-func (r *Recorder) sealerFor() *spool.Sealer {
+var errNoSealer = errors.New("telemetry: no usable spool key")
+
+// sealerLocked returns the Sealer of the key in force, or nil with no usable key. A key that
+// changes (the hub rotated it) gets a new Sealer. The caller holds sealMu, and keeps it for the
+// seal itself: the log loop and the window loop run at once, and a rotation by one of them
+// must not close the encoder that the other is about to use.
+func (r *Recorder) sealerLocked() *spool.Sealer {
 	key := r.cfg.PublicKey()
 	if len(key) == 0 {
 		return nil
 	}
-	r.sealMu.Lock()
-	defer r.sealMu.Unlock()
 	if r.sealer != nil && r.sealKey == string(key) {
 		return r.sealer
 	}
@@ -244,17 +246,31 @@ func (r *Recorder) sealerFor() *spool.Sealer {
 	return s
 }
 
-// sealLogs and sealCounters take the seal lock, because the log loop and the window loop
-// run at once and a Sealer is one encoder.
-func (r *Recorder) sealLogs(s *spool.Sealer, id uint64, rows []*telemetryv1.LogRow) (*telemetryv1.LogBatch, error) {
+// hasKey says whether a usable spool key is in force, so a caller can drop rows or mark a
+// window lost before it does any work.
+func (r *Recorder) hasKey() bool {
 	r.sealMu.Lock()
 	defer r.sealMu.Unlock()
+	return r.sealerLocked() != nil
+}
+
+func (r *Recorder) sealLogs(id uint64, rows []*telemetryv1.LogRow) (*telemetryv1.LogBatch, error) {
+	r.sealMu.Lock()
+	defer r.sealMu.Unlock()
+	s := r.sealerLocked()
+	if s == nil {
+		return nil, errNoSealer
+	}
 	return s.SealLogs(id, rows)
 }
 
-func (r *Recorder) sealCounters(s *spool.Sealer, id uint64, start int64, window uint32, rows *telemetryv1.CounterRows) (*telemetryv1.CountersBatch, error) {
+func (r *Recorder) sealCounters(id uint64, start int64, window uint32, rows *telemetryv1.CounterRows) (*telemetryv1.CountersBatch, error) {
 	r.sealMu.Lock()
 	defer r.sealMu.Unlock()
+	s := r.sealerLocked()
+	if s == nil {
+		return nil, errNoSealer
+	}
 	return s.SealCounters(id, start, window, rows)
 }
 

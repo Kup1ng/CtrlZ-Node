@@ -87,6 +87,11 @@ type Env struct {
 	onMsg atomic.Pointer[func(*sock.Msg)]
 	// ctx ends with the role. The query path stops its own goroutines on it.
 	ctx context.Context
+	// served ends after the listeners have closed, not with ctx: what counts the last queries
+	// of a stop (the analytics recorder) must outlive the servers that are still answering
+	// while they drain, or those counts would fall into a window that is never written.
+	served    context.Context
+	endServed context.CancelFunc
 	// root is the state directory (/var/lib/ctrlz), set by Run.
 	root string
 	// bg counts the goroutines the role waits for when it ends (Background).
@@ -108,12 +113,18 @@ type keyCert struct {
 
 func newEnv() *Env {
 	e := &Env{acme: map[string]sock.Acme{}, acmeSeq: map[string]uint64{}, now: time.Now, ctx: context.Background()}
+	e.served, e.endServed = context.WithCancel(context.Background())
 	e.downSince.Store(e.now().UnixNano())
 	return e
 }
 
 // Context ends when the role stops.
 func (e *Env) Context() context.Context { return e.ctx }
+
+// ServedContext ends once the role has closed its listeners (or returned). A task that must
+// see the last answered query, and then flush, runs on it; the role waits for such a task in
+// waitBackground.
+func (e *Env) ServedContext() context.Context { return e.served }
 
 // OnApply registers the function called with the type of each message of the agent
 // (sock.TypeImage, TypeTable, TypeConfig, TypeRevocations, ...) once the Env holds

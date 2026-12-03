@@ -9,7 +9,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	telemetryv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/telemetry/v1"
-	"github.com/Kup1ng/CtrlZ-Shared/spool"
 	"github.com/Kup1ng/CtrlZ-Shared/wire"
 )
 
@@ -60,18 +59,35 @@ func (r *Recorder) windowLoop(done <-chan struct{}) {
 		case <-done:
 			// The window in progress goes out whole, under its own start: the hub sums two
 			// files of one bucket (p5-analytics 4.3, SIGTERM).
-			r.flushWindow(start, uint32(length))
+			s, l := labelOf(start, length, r.cfg.HubNow())
+			r.flushWindow(s, uint32(l))
 			return
 		case <-t.C:
 		}
 		now := r.cfg.HubNow()
 		r.retryLost(now)
-		if now.Unix() < start+length {
+		// A step of hub time to another window ends this one at once, forward or back
+		// (p5-analytics 4.7): the offset arrives after dns has started, or is corrected, and a
+		// window that waited for the old time to come round would hold its counts for hours.
+		if u := now.Unix(); u >= start && u < start+length {
 			continue
 		}
-		r.flushWindow(start, uint32(length))
+		s, l := labelOf(start, length, now)
+		r.flushWindow(s, uint32(l))
 		start, length = begin(now)
 	}
+}
+
+// labelOf is the bucket a window's counts are written under. Normally its own start. After a
+// step of hub time back the start is in the future, and the hub refuses a bucket that far
+// ahead (its MaxObservationSkew), which would turn the whole window into a loss. The counts
+// were made before now, so they go under the window of the same length that holds now; the hub
+// sums files of one bucket (the SIGTERM case of 4.3).
+func labelOf(start, length int64, now time.Time) (int64, int64) {
+	if now.Unix() >= start {
+		return start, length
+	}
+	return alignDown(now.Unix(), length), length
 }
 
 func (r *Recorder) waitingLost() int {
@@ -89,8 +105,7 @@ func (r *Recorder) flushWindow(start int64, window uint32) {
 	if len(cs)+len(gs) == 0 {
 		return
 	}
-	s := r.sealerFor()
-	if s == nil {
+	if !r.hasKey() {
 		r.markLost(start, window, now)
 		return
 	}
@@ -102,7 +117,7 @@ func (r *Recorder) flushWindow(start int64, window uint32) {
 		rows.Counters, cs = cs[:take], cs[take:]
 		take = min(len(gs), n-len(rows.Counters))
 		rows.Categories, gs = gs[:take], gs[take:]
-		if !r.writeCounters(s, start, window, &rows, now) {
+		if !r.writeCounters(start, window, &rows, now) {
 			ok = false
 		}
 	}
@@ -113,12 +128,12 @@ func (r *Recorder) flushWindow(start int64, window uint32) {
 	}
 }
 
-func (r *Recorder) writeCounters(s *spool.Sealer, start int64, window uint32, rows *telemetryv1.CounterRows, now time.Time) bool {
+func (r *Recorder) writeCounters(start int64, window uint32, rows *telemetryv1.CounterRows, now time.Time) bool {
 	if !r.disk.roomFor(false, now) {
 		return false
 	}
 	id := r.cfg.NewID()
-	b, err := r.sealCounters(s, id, start, window, rows)
+	b, err := r.sealCounters(id, start, window, rows)
 	if err != nil {
 		return false
 	}

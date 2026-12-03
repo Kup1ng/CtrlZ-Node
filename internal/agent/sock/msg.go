@@ -266,6 +266,10 @@ type Stats struct {
 	// FreeBindFailed says the FREE_IP listeners could not be opened (SC 5.2b): the
 	// address is not on the host or is taken. DNS_IP keeps serving; the agent alerts.
 	FreeBindFailed bool `json:"fbf,omitempty"`
+	// ActivityDropped is how many activity items dns dropped before the agent had them (its
+	// buffer was full, or the socket would not take them), since dns started. The agent
+	// turns a rise into dropped_more of the next ActivityBatch (p5-analytics 5.5).
+	ActivityDropped uint64 `json:"ad,omitempty"`
 }
 
 // Outbound is a NodeMessage the agent relays to the hub: a

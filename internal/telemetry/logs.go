@@ -31,16 +31,31 @@ type logEvent struct {
 	cbuf  []byte
 }
 
+// keptChain is how many names of a chain a row holds: the first 33, cut at the last whole name
+// inside MaxLogChainBytes. The queue copies no more than that, so an event in it is bounded by
+// the row's own limit and not by the 33 names of 255 bytes that a hostile zone could chain.
+func keptChain(chain [][]byte) int {
+	total := 0
+	for i, n := range chain {
+		if i >= wire.MaxCNAMEChain || total+len(n) > wire.MaxLogChainBytes {
+			return i
+		}
+		total += len(n)
+	}
+	return len(chain)
+}
+
 func (l *logEvent) fill(e *dns.Event) {
 	qn, chain, cbuf := l.qname[:0], l.chain[:0], l.cbuf[:0]
 	l.e = *e
 	qn = append(qn, e.QName...)
+	kept := e.Chain[:keptChain(e.Chain)]
 	// One backing array for the chain, so the copy is a single allocation that the pool keeps.
-	for _, n := range e.Chain {
+	for _, n := range kept {
 		cbuf = append(cbuf, n...)
 	}
 	off := 0
-	for _, n := range e.Chain {
+	for _, n := range kept {
 		chain = append(chain, cbuf[off:off+len(n):off+len(n)])
 		off += len(n)
 	}
@@ -84,14 +99,8 @@ func (r *Recorder) row(l *logEvent) *telemetryv1.LogRow {
 			row.AnswerCountry, row.Asn = country(g.Country(e.AnswerAddr)), g.ASN(e.AnswerAddr)
 		}
 	}
-	// The first 33 names, cut at the last whole name inside MaxLogChainBytes.
-	total := 0
-	for i, n := range e.Chain {
-		if i >= wire.MaxCNAMEChain || total+len(n) > wire.MaxLogChainBytes {
-			break
-		}
+	for _, n := range e.Chain[:keptChain(e.Chain)] {
 		row.CnameChain = append(row.CnameChain, append([]byte(nil), n...))
-		total += len(n)
 	}
 	return row
 }
@@ -178,8 +187,7 @@ func (r *Recorder) logLoop(done <-chan struct{}) {
 // writeLogBatch seals rows and writes the file. A row that cannot be sealed or written is
 // dropped and counted: the counters, which never wait on a disk, keep the exact total.
 func (r *Recorder) writeLogBatch(rows []*telemetryv1.LogRow) {
-	s := r.sealerFor()
-	if s == nil {
+	if !r.hasKey() {
 		r.noKeyRows.Add(uint64(len(rows)))
 		return
 	}
@@ -189,7 +197,7 @@ func (r *Recorder) writeLogBatch(rows []*telemetryv1.LogRow) {
 		return
 	}
 	id := r.cfg.NewID()
-	b, err := r.sealLogs(s, id, rows)
+	b, err := r.sealLogs(id, rows)
 	if err != nil {
 		// Too large for one batch: cut it in half and seal the halves. A single row is never
 		// over the bound (the loop checks), so the recursion ends.

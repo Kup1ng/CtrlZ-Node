@@ -44,9 +44,12 @@ var bannedTypeName = regexp.MustCompile(`(?i)(limiter|ratelimit|tokenbucket|buck
 // block page process (p4b-proxy 10.2, 12) keeps token buckets for page asks, leaf
 // mints and unblock forms: they bound a process that serves no DNS and has no
 // listener in the registry of L13, so the registry walk could not see them anyway.
-// Only the type-name rule is lifted for them: library limiters, and any use of the
-// engine and data types of this package, are still failures there.
-var typeNameExempt = map[string]bool{"internal/blockpage": true}
+// The analytics recorder (p5-analytics 4.3) keeps a token bucket for each Endpoint's log rows:
+// it bounds how many rows a tenant may queue for its log, serves no DNS and holds no listener,
+// so the registry walk has nothing to see in it. Only the type-name rule is lifted for these
+// packages: library limiters, and any use of the engine and data types of this package, are
+// still failures there.
+var typeNameExempt = map[string]bool{"internal/blockpage": true, "internal/telemetry": true}
 
 var ownTypes = map[string]bool{"Set": true, "Conn": true, "Pending": true, "Entry": true, "ListenerSettings": true, "Key": true, "Exemption": false}
 
@@ -151,6 +154,12 @@ type conn struct{ c *limits.Conn }`
 	// lifted there, and no other package gets the allowance.
 	if got := lintFile("internal/blockpage", "x.go", []byte(cases["a token bucket"])); len(got) != 0 {
 		t.Errorf("a bucket type of the block page process was flagged: %v", got)
+	}
+	if got := lintFile("internal/telemetry", "x.go", []byte(cases["a token bucket"])); len(got) != 0 {
+		t.Errorf("the log budget of the recorder was flagged: %v", got)
+	}
+	if got := lintFile("internal/telemetry", "x.go", []byte(cases["an x/time/rate import"])); len(got) == 0 {
+		t.Error("a library limiter passed in the recorder")
 	}
 	if got := lintFile("internal/blockpage", "x.go", []byte(cases["an x/time/rate import"])); len(got) == 0 {
 		t.Error("a library limiter passed in the block page process")

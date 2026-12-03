@@ -10,6 +10,7 @@ import (
 	telemetryv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/telemetry/v1"
 	"github.com/Kup1ng/CtrlZ-Shared/identity"
 	"github.com/Kup1ng/CtrlZ-Shared/names"
+	"github.com/Kup1ng/CtrlZ-Shared/wire"
 )
 
 // Limits of the activity heartbeat (p4-nodes 5.7, D31).
@@ -104,6 +105,14 @@ type Activity struct {
 	epKeys  int    // MaxKeysPerEndpoint, likewise
 	dropped uint64 // reports or entries dropped, counted with no name
 	invalid uint64
+	// lossEps holds the Endpoints that lost a key of activity since the last batch that went
+	// out, and lossMore says that a loss has no Endpoint to name: more than 20,000 of them, or a
+	// drop in dns before the agent (p5-analytics 5.5). The hub reads both to mark the Endpoints
+	// whose client cleanup would run on incomplete activity, and to leave the hour out of its
+	// coverage check. A label dropped at client_cap is no loss: it has no client row to clean.
+	lossEps  map[[16]byte]struct{}
+	lossMore bool
+	dnsDrops uint64 // the last count of dropped activity that dns reported
 }
 
 // epState is what intake knows of one Endpoint.
@@ -149,7 +158,43 @@ func NewActivity(rec Records, now func() time.Time, newID func() uint64) *Activi
 		newID = randomID
 	}
 	return &Activity{now: now, newID: newID, rec: rec, pending: map[key]span{}, sent: map[key]int64{}, accepted: map[[16]byte]map[string]int64{},
-		eps: map[[16]byte]*epState{}, maxKeys: MaxPendingKeys, epKeys: MaxKeysPerEndpoint}
+		eps: map[[16]byte]*epState{}, maxKeys: MaxPendingKeys, epKeys: MaxKeysPerEndpoint,
+		lossEps: map[[16]byte]struct{}{}}
+}
+
+// lossLocked records that Endpoint ep lost a key of activity. Caller holds a.mu.
+func (a *Activity) lossLocked(ep [16]byte) {
+	if _, ok := a.lossEps[ep]; ok {
+		return
+	}
+	if len(a.lossEps) >= wire.MaxDroppedEndpoints {
+		a.lossMore = true
+		return
+	}
+	a.lossEps[ep] = struct{}{}
+}
+
+// NoteDNSDrops takes the count of activity items that dns dropped before the agent saw them
+// (its buffer, or the socket), as dns reports it with its stats, since dns started. A count that
+// is higher than the last one, or a first count above zero, means a loss with no Endpoint to
+// name: the next batch carries dropped_more.
+func (a *Activity) NoteDNSDrops(n uint64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if n != a.dnsDrops && n > 0 {
+		a.lossMore = true
+	}
+	a.dnsDrops = n
+}
+
+// takeLossLocked moves the loss into batch b. Caller holds a.mu.
+func (a *Activity) takeLossLocked(b *telemetryv1.ActivityBatch) {
+	for ep := range a.lossEps {
+		id := ep
+		b.DroppedEndpoints = append(b.DroppedEndpoints, id[:])
+	}
+	clear(a.lossEps)
+	b.DroppedMore, a.lossMore = a.lossMore, false
 }
 
 // Add takes one report. It never blocks on anything but its own mutex.
@@ -187,6 +232,7 @@ func (a *Activity) Add(r Report) {
 	// junk labels must not be able to fill the bound and starve claim activity.
 	if st.keys >= a.epKeys && k.label != DefaultLabel {
 		a.dropped++
+		a.lossLocked(k.ep)
 		return
 	}
 	// client_cap at intake, not only at Flush: the map is shared by every tenant, so
@@ -207,6 +253,7 @@ func (a *Activity) Add(r Report) {
 	}
 	if len(a.pending) >= a.maxKeys && !a.evictFor(k.ep, st, k.label == DefaultLabel) {
 		a.dropped++
+		a.lossLocked(k.ep)
 		return
 	}
 	if !known && !admitted {
@@ -283,6 +330,7 @@ func (a *Activity) evict(k key, v *epState) {
 	delete(a.pending, k)
 	v.keys--
 	a.dropped++
+	a.lossLocked(k.ep)
 }
 
 // epStateFor returns the intake state of ep, creating it. Caller holds a.mu.
@@ -315,8 +363,15 @@ func (a *Activity) place(k key, s span) {
 func (a *Activity) Flush() *telemetryv1.ActivityBatch {
 	a.mu.Lock()
 	if len(a.pending) == 0 {
+		// A loss goes out on its own: whoever floods an Endpoint must not be able to keep
+		// the hub from hearing of it by making no new activity (p5-analytics 5.5).
+		var b *telemetryv1.ActivityBatch
+		if len(a.lossEps) > 0 || a.lossMore {
+			b = &telemetryv1.ActivityBatch{BatchId: a.newID()}
+			a.takeLossLocked(b)
+		}
 		a.mu.Unlock()
-		return nil
+		return b
 	}
 	take := a.pending
 	a.pending = map[key]span{}
@@ -414,8 +469,9 @@ func (a *Activity) Flush() *telemetryv1.ActivityBatch {
 	for k, last := range sentNow {
 		a.sent[k] = last
 	}
+	a.takeLossLocked(b)
 	a.mu.Unlock()
-	if len(b.Entries) == 0 {
+	if len(b.Entries) == 0 && len(b.DroppedEndpoints) == 0 && !b.DroppedMore {
 		return nil
 	}
 	return b
@@ -488,6 +544,15 @@ func (a *Activity) Dropped() (dropped, invalid uint64) {
 func (a *Activity) Requeue(b *telemetryv1.ActivityBatch) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	// The loss the batch carried was not heard: it goes out again with the next one.
+	for _, id := range b.GetDroppedEndpoints() {
+		if len(id) == 16 {
+			a.lossLocked([16]byte(id))
+		}
+	}
+	if b.GetDroppedMore() {
+		a.lossMore = true
+	}
 	for _, e := range b.GetEntries() {
 		if len(e.EndpointId) != 16 {
 			continue
@@ -505,6 +570,7 @@ func (a *Activity) Requeue(b *telemetryv1.ActivityBatch) {
 			// like a fresh one would (evictFor), every other key is dropped.
 			if k.label != DefaultLabel || !a.evictFor(k.ep, a.epStateFor(k.ep), true) {
 				a.dropped++
+				a.lossLocked(k.ep)
 				continue
 			}
 		}

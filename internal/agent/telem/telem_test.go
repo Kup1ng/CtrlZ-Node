@@ -1,6 +1,7 @@
 package telem
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 	"time"
@@ -220,6 +221,7 @@ func (r recs) Lookup(eps [][16]byte) map[[16]byte]EndpointInfo {
 }
 
 func ep(n byte) [16]byte { var e [16]byte; e[0] = n; return e }
+func epb(n byte) []byte  { e := ep(n); return e[:] }
 
 func hashes(labels ...string) map[[16]byte]struct{} {
 	m := map[[16]byte]struct{}{}
@@ -829,5 +831,93 @@ func TestActivityRequeuedDefaultClaimGetsRoom(t *testing.T) {
 	a.Requeue(sent)
 	if b := a.Flush(); !hasDefaultClaim(b, 2, claim) {
 		t.Fatalf("the requeued claim entry was dropped from a full map")
+	}
+}
+
+// A dropped activity key names its Endpoint, and the loss rides on every batch until one is
+// acknowledged (B1-r1-2, p5-analytics 5.5). A label dropped at client_cap is no loss.
+func TestActivityLossIsNamedAndSentUntilHeard(t *testing.T) {
+	c := newClock()
+	r := recs{ep(1): {Clients: hashes("laptop"), Cap: 1}, ep(2): {Clients: hashes(), Cap: 1}, ep(3): {Clients: hashes("laptop"), Cap: 1}}
+	a := NewActivity(r, c.now, seqIDs())
+	a.epKeys = 3
+	src := func(i int) []byte { h := make([]byte, 16); h[0] = byte(i + 1); return h }
+	add := func(e byte, label string, h []byte) {
+		a.Add(Report{EndpointID: ep(e), ClientLabel: label, SourceIPHash: h, Protocol: commonv1.Protocol_PROTOCOL_DOH, At: c.t})
+	}
+	for i := 0; i < 6; i++ {
+		add(1, "laptop", src(i)) // keys past the bound of one Endpoint: a loss
+	}
+	add(2, "one", nil)
+	add(2, "two", nil) // a label past client_cap: no loss
+	add(3, "laptop", nil)
+	b := a.Flush()
+	if b == nil || len(b.DroppedEndpoints) != 1 || !bytes.Equal(b.DroppedEndpoints[0], epb(1)) || b.DroppedMore {
+		t.Fatalf("loss %x more %v", b.GetDroppedEndpoints(), b.GetDroppedMore())
+	}
+	// The batch was not heard: it goes back, and the loss with it.
+	a.Requeue(b)
+	b2 := a.Flush()
+	if len(b2.GetDroppedEndpoints()) != 1 || !bytes.Equal(b2.DroppedEndpoints[0], epb(1)) {
+		t.Fatalf("a requeued loss was forgotten: %x", b2.GetDroppedEndpoints())
+	}
+	// Heard (no Requeue): the next batch carries none.
+	add(3, "laptop", nil)
+	c.adv(300 * time.Second)
+	add(3, "laptop", nil)
+	if b3 := a.Flush(); b3 == nil || len(b3.DroppedEndpoints) != 0 || b3.DroppedMore {
+		t.Fatalf("a loss that was acknowledged came again: %+v", b3)
+	}
+	// A loss alone makes a batch: with no new activity the hub still hears of it.
+	a.mu.Lock()
+	a.lossLocked(ep(7))
+	a.mu.Unlock()
+	if b4 := a.Flush(); b4 == nil || len(b4.Entries) != 0 || len(b4.DroppedEndpoints) != 1 || b4.BatchId == 0 {
+		t.Fatalf("no batch for a loss alone: %+v", b4)
+	}
+	if a.Flush() != nil {
+		t.Fatal("a batch with nothing in it")
+	}
+	// More than 20,000 Endpoints: the list is full and dropped_more says the rest.
+	a.mu.Lock()
+	for i := 0; i < wire.MaxDroppedEndpoints+1; i++ {
+		var id [16]byte
+		id[0], id[1], id[2] = byte(i), byte(i>>8), byte(i>>16)
+		id[15] = 1
+		a.lossLocked(id)
+	}
+	a.mu.Unlock()
+	b5 := a.Flush()
+	if len(b5.DroppedEndpoints) != wire.MaxDroppedEndpoints || !b5.DroppedMore {
+		t.Fatalf("%d ids, more %v", len(b5.DroppedEndpoints), b5.DroppedMore)
+	}
+	if err := wire.ValidateActivityBatch(b5, c.t.Unix()); err != nil {
+		t.Fatalf("the hub's door refuses it: %v", err)
+	}
+}
+
+// A rise in what dns dropped before the agent is a loss with no Endpoint to name.
+func TestActivityDNSDropsSetDroppedMore(t *testing.T) {
+	c := newClock()
+	a := NewActivity(recs{}, c.now, seqIDs())
+	a.NoteDNSDrops(0)
+	if a.Flush() != nil {
+		t.Fatal("no drops, yet a batch")
+	}
+	a.NoteDNSDrops(5)
+	if b := a.Flush(); b == nil || !b.DroppedMore {
+		t.Fatalf("a rise in dns drops: %+v", b)
+	}
+	a.NoteDNSDrops(5)
+	if a.Flush() != nil {
+		t.Fatal("the same count twice is one loss")
+	}
+	a.NoteDNSDrops(9)
+	if b := a.Flush(); b == nil || !b.DroppedMore {
+		t.Fatal("a further rise")
+	}
+	a.NoteDNSDrops(2) // dns restarted and dropped again
+	if b := a.Flush(); b == nil || !b.DroppedMore {
+		t.Fatal("a count that fell to a new nonzero value is a new loss")
 	}
 }

@@ -423,7 +423,9 @@ func modeOf(c *hubv1.NodeConfig) commonv1.ResolveMode {
 func canonFQDN(s string) string { return strings.TrimSuffix(strings.ToLower(s), ".") }
 
 // newRecorder builds the analytics recorder, or nil when it is off or cannot be built. The
-// recorder runs under the Env's Background, so the role waits for its final flush.
+// recorder runs under the Env's Background, so the role waits for its final flush. It ends on
+// the served context, after the listeners have closed, so the queries answered while they drain
+// are in the final window (B1-r1-9).
 func (j *Join) newRecorder() dns.Recorder {
 	if !j.opt.Analytics {
 		return nil
@@ -444,7 +446,7 @@ func (j *Join) newRecorder() dns.Recorder {
 		log.Printf("querypath: analytics is off: %v", err)
 		return nil
 	}
-	env.Background(func() { r.Run(env.Context()) })
+	env.Background(func() { r.Run(env.ServedContext()) })
 	j.rec = r
 	return r
 }

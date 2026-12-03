@@ -51,6 +51,9 @@ func writeSpoolFile(dir, name string, data []byte) error {
 func writeViaRename(dir, name string, data []byte) error {
 	tmp := filepath.Join(dir, "."+name+".tmp")
 	if err := os.WriteFile(tmp, data, 0o640); err != nil {
+		// A cut-short write (a full disk) leaves a hidden file that no cap counts; the agent
+		// also sweeps such files after a few minutes, for a dns that was killed here.
+		_ = os.Remove(tmp)
 		return fmt.Errorf("telemetry: write spool file: %w", err)
 	}
 	if err := os.Chmod(tmp, 0o640); err != nil {

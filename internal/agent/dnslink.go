@@ -411,6 +411,7 @@ func (a *Agent) sockHandlers() sock.Handlers {
 		Stats: func(s sock.Stats) {
 			a.dnsStats.Store(&statsAt{s: s, at: a.now()})
 			a.noteFreeBind(s.FreeBindFailed)
+			a.act.NoteDNSDrops(s.ActivityDropped)
 		},
 		Outbound: func(b []byte) {
 			if len(b) == 0 || len(b) > 64<<10 {

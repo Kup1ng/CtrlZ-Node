@@ -639,3 +639,92 @@ func TestFreeGateSplitsTheFactsAndIsOffWhileTheLinkIsDown(t *testing.T) {
 		t.Fatal("a gate open with the agent gone")
 	}
 }
+
+// A task on the served context sees the end of the listeners (B1-r1-9): the analytics
+// recorder flushes its last window only after the servers that were still answering have
+// closed, so no counted query falls after the final flush.
+func TestServedContextEndsAfterTheListenersClose(t *testing.T) {
+	root := t.TempDir()
+	conf := filepath.Join(root, "agent.conf")
+	_ = os.WriteFile(conf, []byte("hub=127.0.0.1\ndns_bind_ip=127.0.0.1\n"), 0o600)
+	p1, _, _ := freePorts(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ready := make(chan *listen.Server, 1)
+	done := make(chan error, 1)
+	type seen struct {
+		ctxDoneFirst bool
+		dialErr      error
+	}
+	res := make(chan seen, 1)
+	build := func(env *Env, sink *Sink) (listen.Handler, listen.VerifyHandler, error) {
+		env.Background(func() {
+			<-env.ServedContext().Done()
+			var s seen
+			s.ctxDoneFirst = env.Context().Err() != nil
+			c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p1)), time.Second)
+			if err == nil {
+				c.Close()
+			}
+			s.dialErr = err
+			res <- s
+		})
+		return RefuseHandler(env, sink)
+	}
+	go func() {
+		done <- Run(ctx, Config{Root: root, AgentConf: conf, SockPath: filepath.Join(root, "none.sock"), Build: build,
+			Ports: listen.Ports{DNS: uint16(p1), TLS: 1, HTTPS: 1}, OnReady: func(s *listen.Server) { ready <- s }})
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("Run: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("not ready")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	select {
+	case s := <-res:
+		if !s.ctxDoneFirst {
+			t.Error("the served context ended before the role's own")
+		}
+		if s.dialErr == nil {
+			t.Error("a listener was still open when the served context ended")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the served context never ended")
+	}
+}
+
+// Activity that dns drops before the agent (a full buffer, a socket that refuses) is counted
+// apart from the other drops and rides on the stats message, so the agent can set
+// dropped_more on its next ActivityBatch (B1-r1-2).
+func TestSinkCountsDroppedActivityForTheAgent(t *testing.T) {
+	var stats []*sock.Stats
+	up := true
+	s := newSink(func(m *sock.Msg) bool {
+		if m.Type == sock.TypeStats {
+			stats = append(stats, m.Stats)
+			return true
+		}
+		return up
+	})
+	s.SetStats(func() sock.Stats { return sock.Stats{} })
+	ep := [16]byte{1}
+	s.Activity(ep, "default", nil, nil, 1, time.Now())
+	up = false
+	s.flush() // the socket refuses: one item dropped
+	for i := 0; i < maxActivityBuffered+3; i++ {
+		s.Activity(ep, "default", nil, nil, 1, time.Now())
+	}
+	if got := s.actDropped; got != 4 {
+		t.Fatalf("%d dropped activity items counted, want 1 refused and 3 over the buffer", got)
+	}
+	s.sendStats()
+	if len(stats) != 1 || stats[0].ActivityDropped != 4 {
+		t.Fatalf("stats %+v", stats)
+	}
+}

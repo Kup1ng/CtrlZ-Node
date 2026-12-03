@@ -68,6 +68,24 @@ const (
 	paceBytes = 8 << 20
 	paceRows  = 40_000
 
+	// maxScanEntries bounds what one listing reads of a directory. dns writes there and a dns
+	// that was taken over could make millions of entries; the agent lists twice a second and
+	// must neither run out of memory nor spend its time there. Past it the rest is left for the
+	// next scan, which has fewer: what is read and does not belong is deleted. A real spool
+	// holds a few hundred files (a trickle for 30 days would be about 500,000, the very worst).
+	maxScanEntries = 100_000
+	scanChunk      = 4096
+
+	// hiddenAge is how long a dot file (a name dns is still making, on a filesystem with no
+	// O_TMPFILE) may exist. dns writes a file in milliseconds, so what is older is the leftover
+	// of a write that failed or of a dns that was killed. It is judged on the node's own clock,
+	// the one the file's time was set by, and a time in the far future counts as old too, so a
+	// dns that sets its own file times cannot keep a file for good.
+	hiddenAge = 5 * time.Minute
+
+	// badAlertEvery limits spool_bad_file: a hostile dns could otherwise raise it at every scan.
+	badAlertEvery = time.Minute
+
 	// markerBytes: a lost marker is about 25 bytes, and a sealed batch holds a 32-byte key and a
 	// 16-byte tag at the least.
 	markerBytes = 64
@@ -143,7 +161,13 @@ type Spool struct {
 		sec                int64
 		files, bytes, rows int64
 	}
-	badSeq atomic.Int64
+	// scanLimit is maxScanEntries; mark is writeMarker. Both are fields so that a test can
+	// make a listing small and a write fail.
+	scanLimit int
+	mark      func(start int64, window uint32) error
+
+	badSeq     atomic.Int64
+	badAlertAt atomic.Int64 // unix nanoseconds of the last spool_bad_file
 
 	dropped atomic.Uint64
 }
@@ -181,7 +205,8 @@ func New(cfg Config) (*Spool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("spooler: %w", err)
 	}
-	s := &Spool{cfg: cfg, root: root, inflight: map[uint64]*flight{}}
+	s := &Spool{cfg: cfg, root: root, inflight: map[uint64]*flight{}, scanLimit: maxScanEntries}
+	s.mark = s.writeMarker
 	s.gone = [2]map[string]bool{{}, {}}
 	return s, nil
 }
@@ -223,25 +248,61 @@ func (s *Spool) scanKind(k Kind, now time.Time) {
 	if err != nil {
 		return
 	}
-	ents, err := d.ReadDir(-1)
+	var ents []fs.DirEntry
+	failed := false
+	for {
+		chunk, err := d.ReadDir(scanChunk)
+		ents = append(ents, chunk...)
+		if len(ents) > s.scanLimit {
+			ents = ents[:s.scanLimit]
+			s.alertBad(now, "a spool directory holds more entries than the agent lists")
+			break
+		}
+		if err != nil {
+			failed = !errors.Is(err, io.EOF)
+			break
+		}
+	}
 	_ = d.Close()
-	if err != nil {
+	if failed {
 		return
 	}
 	var list []entry
 	var total int64
 	for _, de := range ents {
 		name := de.Name()
-		if name == "" || name[0] == '.' {
-			continue // a file dns is still naming (a filesystem with no O_TMPFILE)
+		if name == "" {
+			continue
+		}
+		if name[0] == '.' {
+			s.sweepHidden(k, de)
+			continue
+		}
+		// dns writes regular files and nothing else. Anything of another kind (a link, a pipe,
+		// a directory) is deleted where it lies: moving a directory needs rights that dns's
+		// own 0700 directory withholds, and a name that is never taken away is a name that is
+		// listed again and alerted again at every scan.
+		if !de.Type().IsRegular() {
+			s.discard(k, name, de.IsDir(), now)
+			continue
+		}
+		e, ok := parseName(k, name)
+		if !ok {
+			s.toBad(k, name, "a name the spool does not hold", now)
+			continue
 		}
 		fi, err := de.Info()
 		if err != nil {
 			continue
 		}
-		e, ok := parseName(k, name)
-		if !ok || !fi.Mode().IsRegular() {
-			s.toBad(k, name, "a name or a kind of file the spool does not hold")
+		if !fi.Mode().IsRegular() {
+			s.discard(k, name, false, now) // swapped for a link after the listing
+			continue
+		}
+		if fi.Size() == 0 {
+			// No batch is empty (a marker is about 25 bytes), and a file of no size is in no
+			// cap: a flood of them would stay for good.
+			s.toBad(k, name, "an empty file", now)
 			continue
 		}
 		e.size = fi.Size()
@@ -328,8 +389,9 @@ func (s *Spool) expire(k Kind, list []entry, total int64, now time.Time) ([]entr
 		case k == KindCnt && s.isMarker(e):
 			s.remove(k, e.name)
 			total -= e.size
+		case !s.dropFile(k, e):
+			out = append(out, e) // its marker could not be written: it stays, and is tried at the next scan
 		default:
-			s.dropFile(k, e)
 			total -= e.size
 		}
 	}
@@ -342,20 +404,16 @@ func (s *Spool) expire(k Kind, list []entry, total int64, now time.Time) ([]entr
 func (s *Spool) cap(k Kind, list []entry, total int64, now time.Time) ([]entry, int64) {
 	limit := s.limit(k)
 	over := false
-	for total > limit {
-		i := 0
-		for i < len(list) && k == KindCnt && s.isMarker(list[i]) {
-			i++
+	out := list[:0]
+	for _, e := range list {
+		if total > limit && !(k == KindCnt && s.isMarker(e)) && s.dropFile(k, e) {
+			total -= e.size
+			over = true
+			continue
 		}
-		if i == len(list) {
-			break
-		}
-		e := list[i]
-		list = append(list[:i:i], list[i+1:]...)
-		s.dropFile(k, e)
-		total -= e.size
-		over = true
+		out = append(out, e)
 	}
+	list = out
 	if over {
 		s.raiseFull(now)
 	}
@@ -392,18 +450,70 @@ func (s *Spool) raiseFull(now time.Time) {
 	s.cfg.Alert.Alert(alert.Alert{Code: alert.SpoolFull, Detail: "the analytics spool is over its cap and the oldest files were deleted"})
 }
 
-// dropFile deletes a file the node will not send. A log file's rows are counted, a counter
-// file is replaced by a lost marker of its window.
-func (s *Spool) dropFile(k Kind, e entry) {
-	s.remove(k, e.name)
+// dropFile deletes a file the node will not send and says whether it did. A log file's rows
+// are counted. A counter file is replaced by a lost marker of its window, and the marker is
+// written first: a crash or a full disk between the two steps would otherwise leave no trace of
+// the window, which the reader then shows as quiet. If the marker cannot be written the file
+// stays, and the next scan tries again.
+func (s *Spool) dropFile(k Kind, e entry) bool {
 	if k == KindLog {
+		s.remove(k, e.name)
 		s.dropped.Add(uint64(e.rows))
-		return
+		return true
 	}
-	_ = s.writeMarker(e.ts, e.win)
+	if err := s.mark(e.ts, e.win); err != nil {
+		return false
+	}
+	s.remove(k, e.name)
+	return true
 }
 
 func (s *Spool) remove(k Kind, name string) { _ = s.root.Remove(path.Join(k.dir(), name)) }
+
+// sweepHidden deletes a dot file that has outlived any write of dns (see hiddenAge). A dot
+// file is in no cap and no count, so without this a failed write on the rename path, or a
+// hostile dns, would fill the disk in a place nothing looks at.
+func (s *Spool) sweepHidden(k Kind, de fs.DirEntry) {
+	fi, err := de.Info()
+	if err != nil {
+		return
+	}
+	if age := time.Since(fi.ModTime()); age >= -hiddenAge && age < hiddenAge {
+		return
+	}
+	s.removeEntry(k, de.Name(), de.IsDir())
+}
+
+// discard deletes an entry that is not a file of the spool and says so, within the limit of the
+// alert.
+func (s *Spool) discard(k Kind, name string, isDir bool, now time.Time) {
+	s.alertBad(now, "an entry of a kind the spool does not hold")
+	s.removeEntry(k, name, isDir)
+}
+
+// removeEntry deletes an entry without following it. A directory that dns made is 0700 and its
+// own, so the agent can take it away only while it is empty; one that it cannot remove stays,
+// is one entry among the others, and is tried again at the next scan.
+func (s *Spool) removeEntry(k Kind, name string, isDir bool) {
+	p := path.Join(k.dir(), name)
+	if isDir {
+		_ = s.root.RemoveAll(p)
+		return
+	}
+	_ = s.root.Remove(p)
+}
+
+// alertBad raises spool_bad_file at most once a minute.
+func (s *Spool) alertBad(now time.Time, why string) {
+	last := s.badAlertAt.Load()
+	if last != 0 && now.UnixNano()-last < int64(badAlertEvery) && now.UnixNano() >= last {
+		return
+	}
+	if !s.badAlertAt.CompareAndSwap(last, now.UnixNano()) {
+		return
+	}
+	s.cfg.Alert.Alert(alert.Alert{Code: alert.SpoolBadFile, Detail: "a spool file was refused: " + why})
+}
 
 // writeMarker writes the lost marker of a window, named whole like every file.
 func (s *Spool) writeMarker(start int64, window uint32) error {
@@ -434,8 +544,8 @@ func (s *Spool) writeMarker(start int64, window uint32) error {
 // toBad moves a file that must not be sent to bad/, within the bound of 100 files: with the
 // directory full the file is deleted instead, so a hostile dns cannot fill the disk through
 // the one place that keeps what it wrote.
-func (s *Spool) toBad(k Kind, name, why string) {
-	s.cfg.Alert.Alert(alert.Alert{Code: alert.SpoolBadFile, Detail: "a spool file was refused: " + why})
+func (s *Spool) toBad(k Kind, name, why string, now time.Time) {
+	s.alertBad(now, why)
 	src := path.Join(k.dir(), name)
 	if n := s.countBad(); n >= maxBadFiles {
 		_ = s.root.Remove(src)
@@ -540,7 +650,7 @@ func (s *Spool) TakeLogs(n int) []*Item {
 				s.markGone(KindLog, e.name) // the cap or the age limit deleted it first
 				continue
 			}
-			s.toBad(KindLog, e.name, err.Error())
+			s.toBad(KindLog, e.name, err.Error(), s.cfg.Now())
 			s.markGone(KindLog, e.name)
 			continue
 		}
@@ -565,7 +675,7 @@ func (s *Spool) TakeCounter() *Item {
 				s.markGone(KindCnt, e.name)
 				continue
 			}
-			s.toBad(KindCnt, e.name, err.Error())
+			s.toBad(KindCnt, e.name, err.Error(), s.cfg.Now())
 			s.markGone(KindCnt, e.name)
 			continue
 		}
@@ -638,7 +748,7 @@ func (s *Spool) Ack(a *telemetryv1.Ack) bool {
 		s.remove(k, e.name)
 	case a.Refused == telemetryv1.AckRefusal_ACK_REFUSAL_INVALID:
 		s.gone[k][e.name] = true
-		s.toBad(k, e.name, "the hub refused the batch")
+		s.toBad(k, e.name, "the hub refused the batch", s.cfg.Now())
 	case a.Refused == telemetryv1.AckRefusal_ACK_REFUSAL_FULL:
 		s.hold[k] = s.cfg.Now().Add(holdFull)
 		s.pending[k] = append([]entry{e}, s.pending[k]...)

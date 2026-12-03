@@ -48,12 +48,31 @@ func (b *bucket) charge(t time.Time, n int64) {
 	b.dayUsed += n
 }
 
+// maxLag is how far behind its newest time a bucket still takes a late one for reordering.
+// Rows reach a bucket out of order in normal running: Record charges at the time the query
+// began, and the encoder charges the rest of the cost from its own goroutine, behind by the
+// queue's lag. Anything further back than this is a step of hub time (the agent corrected its
+// offset).
+const maxLag = 5 * time.Minute
+
+// advance moves the bucket to time t. A late time (inside maxLag) refills nothing and moves
+// nothing: the span it falls in was refilled already, and moving back would refill it a second
+// time at the next row, which a tenant with a slow upstream could use to log at the queue's
+// speed (p5-analytics 4.7, "a step back refills nothing"). A real step back moves the clock
+// of the bucket without a refill, so the bucket does not wait for the old time to come round.
 func (b *bucket) advance(t time.Time) {
 	ns := t.UnixNano()
-	if d := t.Unix() / 86400; d != b.day {
+	d := t.Unix() / 86400
+	if b.last != 0 && ns < b.last {
+		if b.last-ns > int64(maxLag) {
+			b.last, b.day = ns, d // the day count is kept: a step is no reason to forgive rows
+		}
+		return
+	}
+	if d > b.day {
 		b.day, b.dayUsed = d, 0
 	}
-	if b.last != 0 && ns > b.last {
+	if b.last != 0 {
 		b.tokens += float64(ns-b.last) / 1e9 * b.rate
 		if b.tokens > b.burst {
 			b.tokens = b.burst

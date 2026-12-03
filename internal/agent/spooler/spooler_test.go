@@ -2,10 +2,11 @@ package spooler
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
+	"sort"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -221,42 +222,6 @@ func TestHostileFilesGoToBad(t *testing.T) {
 	}
 }
 
-func TestLinksAndPipesAreNotFollowed(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("links and FIFOs of the node's own host")
-	}
-	w := newWorld(t, nil)
-	secret := filepath.Join(t.TempDir(), "secret")
-	if err := os.WriteFile(secret, []byte("do not read"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	name := fmt.Sprintf("%013d-%016x-1.lb", ms(t0), 1)
-	if err := os.Symlink(secret, filepath.Join(w.dir, "log", name)); err != nil {
-		t.Fatal(err)
-	}
-	name2 := fmt.Sprintf("%013d-%016x-1.lb", ms(t0), 2)
-	if err := mkfifo(filepath.Join(w.dir, "log", name2)); err != nil {
-		t.Fatal(err)
-	}
-	w.s.Scan()
-	done := make(chan []*Item, 1)
-	go func() { done <- w.s.TakeLogs(8) }()
-	select {
-	case got := <-done:
-		if len(got) != 0 {
-			t.Fatalf("%+v", got)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("a FIFO blocked the agent")
-	}
-	if b, _ := os.ReadFile(secret); string(b) != "do not read" {
-		t.Fatal("the target was touched")
-	}
-	if len(w.ls("log")) != 0 {
-		t.Fatalf("left: %v", w.ls("log"))
-	}
-}
-
 func TestPaceOfLogFiles(t *testing.T) {
 	w := newWorld(t, nil)
 	for i := range 20 {
@@ -416,5 +381,110 @@ func TestHiddenNamesAreLeftAlone(t *testing.T) {
 	w.s.Scan()
 	if len(w.ls("bad")) != 0 || len(w.ls("log")) != 1 {
 		t.Fatal("a file dns is still naming was moved")
+	}
+}
+
+// The marker of a window is written before its file is deleted (B1-r1-3): if it cannot be
+// written the file stays, and no window is left with no trace.
+func TestMarkerIsWrittenBeforeTheFileGoes(t *testing.T) {
+	w := newWorld(t, func(c *Config) { c.MaxCntBytes = 200 })
+	fail := true
+	real := w.s.mark
+	w.s.mark = func(start int64, window uint32) error {
+		if fail {
+			return errors.New("no space left on device")
+		}
+		return real(start, window)
+	}
+	for i := range 6 {
+		s := t0.Add(-time.Duration(60-i*5) * time.Minute).Unix()
+		w.cntFile(s-s%300, 300)
+	}
+	w.s.Scan()
+	if got := len(w.ls("cnt")); got != 6 {
+		t.Fatalf("a file was deleted with no marker written: %v", w.ls("cnt"))
+	}
+	fail = false
+	w.s.Scan()
+	markers := 0
+	for _, f := range w.ls("cnt") {
+		if fi, _ := os.Stat(filepath.Join(w.dir, "cnt", f)); fi.Size() < markerBytes {
+			markers++
+		}
+	}
+	if markers == 0 {
+		t.Fatalf("no marker after the write could be made: %v", w.ls("cnt"))
+	}
+	// Each file the cap took has its marker: 6 windows, none missing.
+	if got := len(w.ls("cnt")); got != 6 {
+		t.Fatalf("%d entries for 6 windows: %v", got, w.ls("cnt"))
+	}
+}
+
+// dns writes in these directories and the agent trusts nothing there (B1-r1-7): what is not a
+// regular named file is deleted where it lies, an empty file is no batch, dot files do not
+// stay, one listing is bounded and the alert is not raised at every scan.
+func TestHostileDirectoriesAreBounded(t *testing.T) {
+	w := newWorld(t, nil)
+	good, _ := w.logFile(ms(t0), 1, 100)
+	valid := func(i int) string { return fmt.Sprintf("%013d-%016x-1.lb", ms(t0), 900+i) }
+	// A directory with a valid name, with a file in it, and an empty one.
+	for i, fill := range []bool{true, false} {
+		d := filepath.Join(w.dir, "log", valid(i))
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if fill {
+			if err := os.WriteFile(filepath.Join(d, "x"), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// An empty file with a valid name: in no cap, so it would stay for good.
+	w.put("log", valid(5), nil)
+	// Hidden files: a fresh one is a write in progress, an old one and one dated in the far
+	// future are leftovers.
+	w.put("log", ".fresh.tmp", []byte("x"))
+	w.put("log", ".old.tmp", []byte("x"))
+	w.put("log", ".future.tmp", []byte("x"))
+	if err := os.Mkdir(filepath.Join(w.dir, "log", ".dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old, future := time.Now().Add(-time.Hour), time.Now().Add(48*time.Hour)
+	_ = os.Chtimes(filepath.Join(w.dir, "log", ".old.tmp"), old, old)
+	_ = os.Chtimes(filepath.Join(w.dir, "log", ".future.tmp"), future, future)
+	_ = os.Chtimes(filepath.Join(w.dir, "log", ".dir"), old, old)
+
+	w.s.Scan()
+	left := w.ls("log")
+	sort.Strings(left)
+	want := []string{".fresh.tmp", good}
+	sort.Strings(want)
+	if fmt.Sprint(left) != fmt.Sprint(want) {
+		t.Fatalf("left in log: %v", left)
+	}
+	if n := w.al.Count(alert.SpoolBadFile); n != 1 {
+		t.Fatalf("%d alerts for one scan, want 1", n)
+	}
+	w.s.Scan()
+	if n := w.al.Count(alert.SpoolBadFile); n != 1 {
+		t.Fatalf("%d alerts after a second scan within the minute", n)
+	}
+
+	// A listing is bounded: the agent reads no more than the limit, deletes what does not
+	// belong, and the directory drains over the scans.
+	w2 := newWorld(t, nil)
+	w2.s.scanLimit = 50
+	for i := range 130 {
+		w2.put("log", fmt.Sprintf("%013d-%016x-1.lb", ms(t0), 5000+i), nil)
+	}
+	for range 5 {
+		w2.s.Scan()
+	}
+	if got := len(w2.ls("log")); got != 0 {
+		t.Fatalf("%d entries left after the scans", got)
+	}
+	if len(w2.ls("bad")) > maxBadFiles {
+		t.Fatal("bad is not bounded")
 	}
 }

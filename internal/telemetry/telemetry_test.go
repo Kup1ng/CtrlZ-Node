@@ -502,6 +502,48 @@ func TestBucketRefillAndDay(t *testing.T) {
 	}
 }
 
+// A late time between two newer ones must not refill the span a second time (B1-r1-6): rows
+// reach a bucket out of order, and a refill per pair would let a slow upstream log at the
+// queue's speed.
+func TestBucketLateTimeRefillsNothing(t *testing.T) {
+	b := newBucket(100, 20_000, 750_000)
+	if !b.take(t0, 20_000) {
+		t.Fatal("burst")
+	}
+	now := t0
+	for range 50 {
+		now = now.Add(100 * time.Millisecond)
+		b.take(now, 1)                       // a fast query
+		b.charge(now.Add(-2*time.Second), 1) // the encoder, two seconds behind
+	}
+	// 5 seconds of hub time passed: at most 500 units came back, never the 10,000 that a
+	// refill per late row would give.
+	if b.tokens > 600 {
+		t.Fatalf("tokens %.0f after 5 s at 100 a second", b.tokens)
+	}
+	// The day does not reset twice when a row from before midnight arrives after one from
+	// after it.
+	d := newBucket(100, 20_000, 10)
+	mid := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	d.take(mid.Add(-time.Second), 6)
+	d.take(mid.Add(time.Second), 3)
+	d.take(mid.Add(-time.Second), 1) // late, from the old day
+	if d.take(mid.Add(2*time.Second), 7) {
+		t.Fatalf("the day count was forgiven: %d", d.dayUsed)
+	}
+	// A real step back (past maxLag) moves the clock of the bucket without a refill, so the
+	// bucket does not wait for the old time to come round.
+	s := newBucket(10, 100, 1_000_000)
+	s.take(t0, 100)
+	s.take(t0.Add(-time.Hour), 1)
+	if s.tokens != 0 {
+		t.Fatalf("a step back refilled %v", s.tokens)
+	}
+	if !s.take(t0.Add(-time.Hour+2*time.Second), 20) {
+		t.Fatal("the bucket stayed stuck behind the old time after a step back")
+	}
+}
+
 // A full queue drops the row and counts it, while the counter keeps the query (R37).
 func TestFullQueueDropsRowsNotCounts(t *testing.T) {
 	w := newWorld(t, func(c *Config) { c.QueueCap = 3 })
@@ -649,3 +691,106 @@ func TestWindowLengthFollowsTheSpool(t *testing.T) {
 }
 
 func epIDb(b byte) []byte { id := epID(b); return id[:] }
+
+// A step of hub time back ends the window in progress at once (B1-r1-1). The recorder starts
+// on a node clock two hours ahead (the agent's offset is not there yet), then the offset
+// arrives. The counts must go out under a bucket the hub accepts, not wait two hours under a
+// future one.
+func TestHubTimeStepBackEndsTheWindow(t *testing.T) {
+	w := newWorld(t, nil)
+	w.clk.set(t0.Add(2*time.Hour + 10*time.Second))
+	stop := w.run()
+	defer stop()
+	time.Sleep(50 * time.Millisecond)
+	w.rec.Record(w.event(lvlSome, 1, pDoT, aBlock))
+	w.clk.set(t0.Add(10 * time.Second))
+	var name string
+	waitFor(t, func() bool {
+		for _, f := range w.read().files {
+			if len(f) > 3 && f[:3] == "cnt" {
+				name = f
+				return true
+			}
+		}
+		return false
+	})
+	if want := fmt.Sprintf("cnt/%013d-0300", t0.Unix()); name[:len(want)] != want {
+		t.Fatalf("%s, want a bucket of %s", name, want)
+	}
+	if got := w.read().counters; len(got) != 1 {
+		t.Fatalf("%d counters", len(got))
+	}
+}
+
+// The hub rotates the spool key while both loops seal (B1-r1-5). A Sealer that one loop closes
+// at the rotation must never be the one the other loop is about to use, so no seal may fail.
+func TestKeyRotationWhileSealing(t *testing.T) {
+	w := newWorld(t, nil)
+	k2, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubs := [2][]byte{*w.pub.Load(), k2.PublicKey().Bytes()}
+	var stopRot atomic.Bool
+	rotated := make(chan struct{})
+	go func() {
+		defer close(rotated)
+		for i := 0; !stopRot.Load(); i++ {
+			p := pubs[i%2]
+			w.pub.Store(&p)
+			time.Sleep(50 * time.Microsecond)
+		}
+	}()
+	logRow := func() *telemetryv1.LogRow {
+		l := &logEvent{}
+		l.fill(w.event(lvlFull, 1, pDoT, aBlock))
+		return w.rec.row(l)
+	}
+	errs := make(chan error, 2)
+	var done atomic.Int32
+	seal := func(f func() error) {
+		for i := 0; i < 300; i++ {
+			if err := f(); err != nil {
+				errs <- err
+				break
+			}
+		}
+		done.Add(1)
+	}
+	go seal(func() error { _, err := w.rec.sealLogs(1, []*telemetryv1.LogRow{logRow()}); return err })
+	go seal(func() error {
+		_, err := w.rec.sealCounters(2, t0.Unix(), 300, &telemetryv1.CounterRows{Counters: []*telemetryv1.Counter{{EndpointId: epIDb(1), Protocol: pDoT, Action: commonv1.Action_ACTION_BLOCK, Count: 1}}})
+		return err
+	})
+	waitFor(t, func() bool { return done.Load() == 2 })
+	stopRot.Store(true)
+	<-rotated
+	select {
+	case err := <-errs:
+		t.Fatalf("a seal failed during a rotation: %v", err)
+	default:
+	}
+}
+
+// A queued event holds only the chain names the row keeps (B1-r1-8), not the 33 names of 255
+// bytes that a hostile zone could chain: the queue's memory is bounded by the row's own limit.
+func TestQueuedEventCopiesOnlyTheKeptChain(t *testing.T) {
+	w := newWorld(t, nil)
+	e := w.event(lvlFull, 3, pDoT, aBlock)
+	long := names.MustString("a" + string(bytes.Repeat([]byte("b"), 59)) + "." + string(bytes.Repeat([]byte("c"), 60)) + "." + string(bytes.Repeat([]byte("d"), 60)) + ".example.com")
+	for range 33 {
+		e.Chain = append(e.Chain, append([]byte(nil), long.Wire()...))
+	}
+	l := &logEvent{}
+	l.fill(e)
+	held := 0
+	for _, n := range l.chain {
+		held += len(n)
+	}
+	if held > wire.MaxLogChainBytes || len(l.cbuf) > wire.MaxLogChainBytes {
+		t.Fatalf("the queue holds %d bytes of chain in %d names", len(l.cbuf), len(l.chain))
+	}
+	if len(l.chain) == 0 || len(w.rec.row(l).CnameChain) != len(l.chain) {
+		t.Fatalf("the row keeps %d of %d names", len(w.rec.row(l).CnameChain), len(l.chain))
+	}
+}

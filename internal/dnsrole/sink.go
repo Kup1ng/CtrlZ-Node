@@ -29,6 +29,8 @@ type Sink struct {
 	activity []sock.ActivityItem
 	stats    func() sock.Stats
 	dropped  uint64
+	// actDropped is the part of dropped that was activity, which the agent must hear of as a loss.
+	actDropped uint64
 	// freeBind is the state of the FREE_IP listeners: freeBindSeen once the role has
 	// reported it at all, freeBindFailed while the bind fails (SC 5.2b). It rides on the
 	// stats message, which is the one way dns has to tell the agent a condition.
@@ -63,6 +65,7 @@ func (s *Sink) Activity(endpoint [16]byte, label string, claim, sourceIPHash []b
 	defer s.mu.Unlock()
 	if len(s.activity) >= maxActivityBuffered {
 		s.dropped++
+		s.actDropped++
 		return
 	}
 	s.activity = append(s.activity, sock.ActivityItem{Endpoint: endpoint[:], Label: label, Claim: claim, SourceIPHash: sourceIPHash, Proto: int32(p), At: at.Unix()})
@@ -123,19 +126,27 @@ func (s *Sink) run(ctx context.Context) {
 		}
 		s.flush()
 		if n++; n%5 == 0 {
-			s.mu.Lock()
-			f, seen, failed := s.stats, s.freeBindSeen, s.freeBindFailed
-			s.mu.Unlock()
-			if f != nil || seen {
-				var st sock.Stats
-				if f != nil {
-					st = f()
-				}
-				st.FreeBindFailed = failed
-				s.send(&sock.Msg{Type: sock.TypeStats, Stats: &st})
-			}
+			s.sendStats()
 		}
 	}
+}
+
+// sendStats sends the stats message: the Heartbeat numbers only dns knows, the state of the free
+// listeners, and the count of activity items dropped before the agent.
+func (s *Sink) sendStats() {
+	s.mu.Lock()
+	f, seen, failed, lost := s.stats, s.freeBindSeen, s.freeBindFailed, s.actDropped
+	s.mu.Unlock()
+	if f == nil && !seen && lost == 0 {
+		return
+	}
+	var st sock.Stats
+	if f != nil {
+		st = f()
+	}
+	st.FreeBindFailed = failed
+	st.ActivityDropped = lost
+	s.send(&sock.Msg{Type: sock.TypeStats, Stats: &st})
 }
 
 func (s *Sink) flush() {
@@ -159,6 +170,7 @@ func (s *Sink) flush() {
 		if !s.send(&sock.Msg{Type: sock.TypeActivity, Activity: &sock.Activity{Items: act[:n]}}) {
 			s.mu.Lock()
 			s.dropped += uint64(len(act))
+			s.actDropped += uint64(len(act))
 			s.mu.Unlock()
 			return
 		}

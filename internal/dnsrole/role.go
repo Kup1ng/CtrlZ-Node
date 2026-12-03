@@ -74,6 +74,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	env := newEnv()
 	env.ctx = ctx
+	defer env.endServed() // an early return must not leave a task that waits on it
 	env.root = cfg.Root
 	imagesDir := filepath.Join(cfg.Root, store.DirImage)
 
@@ -173,6 +174,7 @@ func Run(ctx context.Context, cfg Config) error {
 		f.Close()
 	}
 	srv.Close()
+	env.endServed() // only now: queries answered while the servers drained are counted
 	env.waitBackground(5 * time.Second)
 	return nil
 }
