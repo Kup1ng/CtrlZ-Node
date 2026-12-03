@@ -409,11 +409,18 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 		// fragments after a restart of the agent that their own files could not give
 		// back, so they get the build once per run, when it is the content that is
 		// stored. It is the same version, which is why Part.Config must be idempotent.
-		if a.cfgTaken.Load() || a.nodeCfg.Load() == nil {
+		stored := a.nodeCfg.Load()
+		if stored == nil {
 			return
 		}
-		if !proto.Equal(a.nodeCfg.Load(), kept) {
+		// Compared before the once-per-run return: a hub that lost its record can build other
+		// content under the applied version at any time of the run, and it must see the refusal
+		// then too (N4-r2-3). Only an identical resend is silent.
+		if !proto.Equal(stored, kept) {
 			a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: "a NodeConfig with other content under the applied version was refused"})
+			return
+		}
+		if a.cfgTaken.Load() {
 			return
 		}
 		a.cfgTaken.Store(true)
@@ -421,10 +428,25 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 		return
 	}
 	a.cfgTaken.Store(true)
+	applied := a.storeNodeConfig(ctx, c, kept)
+	if !applied {
+		return
+	}
+	a.partsConfig(c, kept)
+	a.afterConfigCerts()
+	a.afterConfig(ctx)
+}
+
+// storeNodeConfig marks the owed restart, stores the config and makes it the applied one. It is a
+// function of its own so owedMu is released by defer: the control queue recovers a panicking
+// callback, and a lock left held would stall systemLoop (restart, nft, host checks) and every
+// later NodeConfig with no alert (N4-r2-2).
+func (a *Agent) storeNodeConfig(ctx context.Context, c, kept *hubv1.NodeConfig) bool {
 	// owedMu is held from the marker to the moment the config is the applied one, so
 	// restartDNSIfDue, which clears the marker, never sees the marker written and the flag not
 	// yet set (N4-r1-7).
 	a.owedMu.Lock()
+	defer a.owedMu.Unlock()
 	// The restart dns is owed is written down before the config is stored: if the
 	// agent dies after the store, the next run must not take the stored config for
 	// the one dns was started with (that is what dnsKey is computed from at start).
@@ -440,7 +462,7 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 	// is stored or handed on, and the role lock is kept until the config is the applied
 	// one: a node must never open an address it is not holding for, and a clear for the
 	// old addresses must not land between the two (SC 5.2b, S-r2-4, N-r1-1).
-	applied := a.applyWithRole(kept, func() bool {
+	return a.applyWithRole(kept, func() bool {
 		if err := a.ncs.Save(c); err != nil {
 			a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: "a NodeConfig could not be stored"})
 			return false
@@ -467,13 +489,6 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 		}
 		return true
 	})
-	a.owedMu.Unlock()
-	if !applied {
-		return
-	}
-	a.partsConfig(c, kept)
-	a.afterConfigCerts()
-	a.afterConfig(ctx)
 }
 
 // onCertBundle takes a CertBundle. The names of a bundle are checked against the

@@ -86,6 +86,7 @@ func TestAnAgentThatStartsWithAnOwedRestartReportsVersionZero(t *testing.T) {
 		return nil, nil
 	}
 	l.start()
+	l.attachDNS()
 	s := l.session()
 	_ = s.Send(serverTime())
 	_ = s.Send(configMsg(freeNodeConfig(3, 7)))
@@ -147,6 +148,7 @@ func TestARestartThatEndsDuringAnApplyKeepsTheMarkerOfThatApply(t *testing.T) {
 		}
 	})
 	l.start()
+	l.attachDNS()
 	s := l.session()
 	_ = s.Send(serverTime())
 	armed.Store(false)

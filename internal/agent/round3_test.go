@@ -263,3 +263,28 @@ func TestFreePathStaysOnWhileABatchIsApplied(t *testing.T) {
 	close(hold)
 	eventually(t, "entry 3 applied once the blob is released", func() bool { return lastHB(s).AppliedSeq == 3 })
 }
+
+// N4-r2-3: the refusal is visible after the first config of the run as well. A hub that lost
+// its version record (its clock stepped back) can build other content under the applied
+// version on any stream.
+func TestOtherContentUnderTheAppliedVersionIsRefusedWithAnAlertAfterTheFirstConfig(t *testing.T) {
+	l := newLab(t)
+	l.start()
+	l.attachDNS()
+	s := l.session()
+	_ = s.Send(serverTime())
+	_ = s.Send(nodeConfigMsg(5))
+	eventually(t, "config 5", func() bool { return lastHB(s).NodeConfigVersion == 5 })
+	before := l.alerts.Count(alert.ConfigFallback)
+
+	// The same content again is the hub's resend: silent.
+	_ = s.Send(nodeConfigMsg(5))
+	time.Sleep(200 * time.Millisecond)
+	if n := l.alerts.Count(alert.ConfigFallback); n != before {
+		t.Fatalf("an identical resend raised %d alert(s)", n-before)
+	}
+	c := testNodeConfig(5)
+	c.Zones = []string{"other.example.net"}
+	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: c}})
+	eventually(t, "the refusal alert", func() bool { return l.alerts.Count(alert.ConfigFallback) > before })
+}

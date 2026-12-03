@@ -144,7 +144,8 @@ func (a *Agent) restartDNSIfDue(ctx context.Context) {
 	}
 	// Set before the owed flag is cleared, so a reader of both never sees a restart that
 	// is neither owed nor under way while it is (rolehold: a clear is dropped until dns runs
-	// on the new bind).
+	// on the new bind). It is cleared in finishDNSRestart, under the locks that move
+	// servedVersion; this deferred clear is the backstop of a failed or panicking run.
 	a.dnsRestarting.Store(true)
 	defer a.dnsRestarting.Store(false)
 	if !a.dnsRestart.Swap(false) {
@@ -155,18 +156,28 @@ func (a *Agent) restartDNSIfDue(ctx context.Context) {
 		a.al.Alert(alert.Alert{Code: alert.DNSRestartFailed, Detail: "ctrlz-dns could not be restarted onto the new NodeConfig"})
 		return
 	}
-	// A newer NodeConfig may have made it owed again meanwhile. owedMu orders this against
-	// onNodeConfig, which writes the marker and sets the flag under it: the marker of a config
-	// that is being applied is never removed here, or a crash would let the next run take the
-	// stored config for the one dns runs on (N4-r1-7).
+	a.finishDNSRestart()
+}
+
+// finishDNSRestart is the tail of a restart that succeeded. A newer NodeConfig may have made
+// it owed again meanwhile. owedMu orders this against onNodeConfig, which writes the marker and
+// sets the flag under it: the marker of a config that is being applied is never removed here,
+// or a crash would let the next run take the stored config for the one dns runs on (N4-r1-7).
+// dnsRestarting is cleared in the same critical section as the servedVersion store, so a
+// NodeConfig of the same bind that waited on owedMu either runs after the clear and syncs
+// itself, or ran before and is covered by the store here (N4-r2-1).
+func (a *Agent) finishDNSRestart() {
 	a.owedMu.Lock()
 	defer a.owedMu.Unlock()
 	if !a.dnsRestart.Load() {
 		_ = os.Remove(a.dnsOwedPath())
-		a.mu.Lock()
-		a.servedVersion.Store(a.lastApplied)
-		a.mu.Unlock()
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.dnsRestart.Load() {
+		a.servedVersion.Store(a.lastApplied)
+	}
+	a.dnsRestarting.Store(false)
 }
 
 // syncServedLocked moves the version the Heartbeat reports up to the applied one when no
