@@ -181,6 +181,10 @@ func TestAnEstablishedNodeIsNeverHeldAfterARestartThatLostItsSet(t *testing.T) {
 	s := l.session()
 	_ = s.Send(serverTime())
 	_ = s.Send(headNotice(1))
+	// The first image is released by dns's ack of the set (N1C-r2-5), which this fake dns sends only
+	// when told; without it the image is held for FirstSetWait (an hour here) and the marker is never written.
+	l.waitDNS("the set at dns", func() bool { return l.lastDNS(sock.TypeCatalog) != nil })
+	l.dnsCl.Send(&sock.Msg{Type: sock.TypeCatalogAck, CatalogAck: &sock.CatalogAck{Version: 6}})
 	l.waitDNS("the image at dns", func() bool { return l.lastDNS(sock.TypeImage) != nil })
 	marker := filepath.Join(l.cfg.Root, "config", "image_served")
 	eventually(t, "the marker of a served image", func() bool { _, err := os.Stat(marker); return err == nil })
