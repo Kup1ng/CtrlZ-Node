@@ -148,6 +148,11 @@ func TestOtherContentUnderTheStoredVersionIsNotTaken(t *testing.T) {
 	_ = s3.Send(serverTime())
 	_ = s3.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: c}})
 	time.Sleep(300 * time.Millisecond)
+	// The refusal is visible (N4-r1-5): a hub that lost its version floor would otherwise
+	// be refused for good with nothing to see.
+	if l.alerts.Count(alert.ConfigFallback) == 0 {
+		t.Error("the refusal of another content under the stored version raised no alert")
+	}
 	m := l.lastDNS(sock.TypeConfig)
 	if m == nil {
 		return

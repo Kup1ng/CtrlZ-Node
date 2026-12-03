@@ -155,12 +155,16 @@ func (a *Agent) restartDNSIfDue(ctx context.Context) {
 		a.al.Alert(alert.Alert{Code: alert.DNSRestartFailed, Detail: "ctrlz-dns could not be restarted onto the new NodeConfig"})
 		return
 	}
-	if !a.dnsRestart.Load() { // a newer NodeConfig may have made it owed again meanwhile
+	// A newer NodeConfig may have made it owed again meanwhile. owedMu orders this against
+	// onNodeConfig, which writes the marker and sets the flag under it: the marker of a config
+	// that is being applied is never removed here, or a crash would let the next run take the
+	// stored config for the one dns runs on (N4-r1-7).
+	a.owedMu.Lock()
+	defer a.owedMu.Unlock()
+	if !a.dnsRestart.Load() {
 		_ = os.Remove(a.dnsOwedPath())
 		a.mu.Lock()
-		if !a.dnsRestart.Load() {
-			a.servedVersion.Store(a.lastApplied)
-		}
+		a.servedVersion.Store(a.lastApplied)
 		a.mu.Unlock()
 	}
 }

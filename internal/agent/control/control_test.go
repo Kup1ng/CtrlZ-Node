@@ -680,3 +680,62 @@ func TestARoleHoldAndANodeConfigAreHandledInWireOrder(t *testing.T) {
 		t.Fatalf("handled in the order %s, want hold,config,hold", got)
 	}
 }
+
+// N4-r1-2: the other direction of the order. A config that is still being applied holds back
+// a clear that follows it on the wire, even when the RoleHold worker is idle, so the clear
+// is handled after the apply and not beside it.
+func TestARoleHoldWaitsForTheNodeConfigBeforeIt(t *testing.T) {
+	var mu sync.Mutex
+	var order []string
+	note := func(s string) { mu.Lock(); order = append(order, s); mu.Unlock() }
+	r := newRig(t, func(c *Config, r *rig) {
+		c.CB.RoleHold = func(context.Context, *hubv1.RoleHold) { note("hold") }
+		c.CB.NodeConfig = func(context.Context, *hubv1.NodeConfig) { time.Sleep(150 * time.Millisecond); note("config") }
+	})
+	r.start()
+	s, err := r.hub.NextSession(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: &hubv1.NodeConfig{Version: 1}}})
+	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_RoleHold{RoleHold: &hubv1.RoleHold{Held: true}}})
+	eventually(t, "both handled", func() bool { mu.Lock(); defer mu.Unlock(); return len(order) == 2 })
+	mu.Lock()
+	defer mu.Unlock()
+	if got := strings.Join(order, ","); got != "config,hold" {
+		t.Fatalf("handled in the order %s, want config,hold", got)
+	}
+}
+
+// N4-r1-6: a callback is told the receive number of its message, which grows in wire order
+// whichever worker is quicker, so the agent can tell a clear that came before its config
+// from one that came after it.
+func TestTheCallbacksGetTheReceiveNumbersInWireOrder(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	note := func(k string, ctx context.Context) {
+		mu.Lock()
+		got = append(got, fmt.Sprintf("%s%d", k, SeqOf(ctx)))
+		mu.Unlock()
+	}
+	r := newRig(t, func(c *Config, r *rig) {
+		c.CB.RoleHold = func(ctx context.Context, _ *hubv1.RoleHold) { note("h", ctx) }
+		c.CB.NodeConfig = func(ctx context.Context, _ *hubv1.NodeConfig) { note("c", ctx) }
+	})
+	r.start()
+	s, err := r.hub.NextSession(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold := &hubv1.HubMessage{Body: &hubv1.HubMessage_RoleHold{RoleHold: &hubv1.RoleHold{Held: true}}}
+	cfg := &hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: &hubv1.NodeConfig{Version: 1}}}
+	for _, m := range []*hubv1.HubMessage{hold, cfg, hold} {
+		_ = s.Send(m)
+	}
+	eventually(t, "all three handled", func() bool { mu.Lock(); defer mu.Unlock(); return len(got) == 3 })
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(got, ",") != "h1,c2,h3" {
+		t.Fatalf("receive numbers %v, want h1,c2,h3", got)
+	}
+}

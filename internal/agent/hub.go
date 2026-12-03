@@ -16,6 +16,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Shared/wire"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/alert"
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/control"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/zonekeys"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/nodecfg"
@@ -394,6 +395,11 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 	kept := nodecfg.Strip(c)
 	cur := a.cfgVersion.Load()
 	if c.Version < cur {
+		// Never silent: the hub's version floor is its own record of what it sent (and the
+		// version the Heartbeat reports trails the applied one while a dns restart is owed),
+		// so a hub whose record was lost (its clock stepped back) sends configs this node
+		// will keep refusing, and the owner must see it (N4-r1-5).
+		a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: "a NodeConfig below the applied version was refused"})
 		return
 	}
 	if c.Version == cur {
@@ -403,7 +409,11 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 		// fragments after a restart of the agent that their own files could not give
 		// back, so they get the build once per run, when it is the content that is
 		// stored. It is the same version, which is why Part.Config must be idempotent.
-		if a.cfgTaken.Load() || a.nodeCfg.Load() == nil || !proto.Equal(a.nodeCfg.Load(), kept) {
+		if a.cfgTaken.Load() || a.nodeCfg.Load() == nil {
+			return
+		}
+		if !proto.Equal(a.nodeCfg.Load(), kept) {
+			a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: "a NodeConfig with other content under the applied version was refused"})
 			return
 		}
 		a.cfgTaken.Store(true)
@@ -411,6 +421,10 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 		return
 	}
 	a.cfgTaken.Store(true)
+	// owedMu is held from the marker to the moment the config is the applied one, so
+	// restartDNSIfDue, which clears the marker, never sees the marker written and the flag not
+	// yet set (N4-r1-7).
+	a.owedMu.Lock()
 	// The restart dns is owed is written down before the config is stored: if the
 	// agent dies after the store, the next run must not take the stored config for
 	// the one dns was started with (that is what dnsKey is computed from at start).
@@ -426,13 +440,14 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 	// is stored or handed on, and the role lock is kept until the config is the applied
 	// one: a node must never open an address it is not holding for, and a clear for the
 	// old addresses must not land between the two (SC 5.2b, S-r2-4, N-r1-1).
-	if !a.applyWithRole(kept, func() bool {
+	applied := a.applyWithRole(kept, func() bool {
 		if err := a.ncs.Save(c); err != nil {
 			a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: "a NodeConfig could not be stored"})
 			return false
 		}
 		a.cfgVersion.Store(c.Version)
 		a.nodeCfg.Store(kept)
+		a.role.cfgSeq = control.SeqOf(ctx) // under role.mu, with the config
 		// dns binds its listeners once, at its start, from the NodeConfig on disk: a
 		// first config ends its Plain-only fallback, and a new bind address moves it. The
 		// restart is owed from the moment the config is the applied one, inside the role
@@ -451,7 +466,9 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 			}
 		}
 		return true
-	}) {
+	})
+	a.owedMu.Unlock()
+	if !applied {
 		return
 	}
 	a.partsConfig(c, kept)

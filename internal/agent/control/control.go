@@ -100,11 +100,14 @@ type Client struct {
 
 	pushQ *queue[*signv1.Envelope]
 	revQ  *queue[*policyv1.Revocation]
-	cfgQ  *queue[*hubv1.NodeConfig]
+	cfgQ  *queue[stamped[*hubv1.NodeConfig]]
 	certQ *queue[*hubv1.CertBundle]
 	acmeQ *queue[*hubv1.AcmeChallenge]
-	roleQ *queue[*hubv1.RoleHold]
+	roleQ *queue[stamped[*hubv1.RoleHold]]
 
+	// recvSeq numbers the NodeConfigs and RoleHolds in the order the receive loop saw
+	// them, across streams (SeqOf).
+	recvSeq  atomic.Uint64
 	lastST   atomic.Int64 // unix nanos of the last ServerTime of this stream, 0 before one
 	streams  atomic.Uint64
 	ignored  atomic.Uint64
@@ -132,11 +135,11 @@ func New(cfg Config) *Client {
 		snd:   newSender(cfg.Now),
 		pushQ: newQueue[*signv1.Envelope](4, true),
 		revQ:  newRevQueue(),
-		cfgQ:  newQueue[*hubv1.NodeConfig](1, true),
+		cfgQ:  newQueue[stamped[*hubv1.NodeConfig]](1, true),
 		certQ: newQueue[*hubv1.CertBundle](16, true),
 		acmeQ: newQueue[*hubv1.AcmeChallenge](64, true),
 		// Only the newest verdict matters: a later one replaces what it overtook.
-		roleQ: newQueue[*hubv1.RoleHold](2, true),
+		roleQ: newQueue[stamped[*hubv1.RoleHold]](2, true),
 	}
 }
 
@@ -191,7 +194,7 @@ func (c *Client) Run(ctx context.Context) {
 		start(func() { c.revQ.run(ctx, f) })
 	}
 	if f := c.cfg.CB.NodeConfig; f != nil {
-		start(func() { c.cfgQ.run(ctx, f) })
+		start(func() { c.cfgQ.run(ctx, runStamped(f)) })
 	}
 	if f := c.cfg.CB.CertBundle; f != nil {
 		start(func() { c.certQ.run(ctx, f) })
@@ -200,7 +203,7 @@ func (c *Client) Run(ctx context.Context) {
 		start(func() { c.acmeQ.run(ctx, f) })
 	}
 	if f := c.cfg.CB.RoleHold; f != nil {
-		start(func() { c.roleQ.run(ctx, f) })
+		start(func() { c.roleQ.run(ctx, runStamped(f)) })
 	}
 	defer wg.Wait()
 
@@ -376,7 +379,41 @@ func validServerTime(now int64) bool { return now > 1_600_000_000 && now < 4_000
 // roleSettleMax bounds how long a ServerTime waits for a queued RoleHold.
 const roleSettleMax = 500 * time.Millisecond
 
-// dispatch handles one HubMessage on the receive loop. Nothing in it waits.
+// stamped is a queued message with its place in the order the receive loop saw it.
+type stamped[T any] struct {
+	v   T
+	seq uint64
+}
+
+func stampOf[T any](c *Client, v T) stamped[T] { return stamped[T]{v: v, seq: c.recvSeq.Add(1)} }
+
+type seqKey struct{}
+
+// runStamped hands a worker its message with the message's receive number in the context.
+func runStamped[T any](f func(context.Context, T)) func(context.Context, stamped[T]) {
+	return func(ctx context.Context, s stamped[T]) { f(WithSeq(ctx, s.seq), s.v) }
+}
+
+// WithSeq is the context a callback gets for a message with the receive number n. Tests of
+// the callbacks use it to say which of two messages came first.
+func WithSeq(ctx context.Context, n uint64) context.Context {
+	return context.WithValue(ctx, seqKey{}, n)
+}
+
+// SeqOf is the receive number of the NodeConfig or RoleHold a callback is handling: it grows
+// in the order the receive loop saw the messages, across streams, and is 0 outside a
+// callback. The NodeConfig and RoleHold workers run beside each other, so only this number
+// says which of the two came first on the wire (N4-r1-6).
+func SeqOf(ctx context.Context) uint64 {
+	n, _ := ctx.Value(seqKey{}).(uint64)
+	return n
+}
+
+// dispatch handles one HubMessage on the receive loop. The only waits in it are the
+// bounded ones for the RoleHold and NodeConfig workers (roleSettleMax): they keep the two
+// kinds in wire order in the common case, and the bound keeps a worker stuck on a slow
+// apply from stalling the loop. What the agent relies on for the order is SeqOf, not these
+// waits, so a wait that times out costs promptness, never the truth of the order.
 func (c *Client) dispatch(m *hubv1.HubMessage) {
 	// A callback that panics costs the message, never the loop.
 	defer func() {
@@ -442,7 +479,7 @@ func (c *Client) dispatch(m *hubv1.HubMessage) {
 		if c.cfg.CB.RoleHold != nil {
 			c.roleQ.waitIdle(roleSettleMax)
 		}
-		c.cfgQ.push(b.NodeConfig)
+		c.cfgQ.push(stampOf(c, b.NodeConfig))
 	case *hubv1.HubMessage_CertBundle:
 		if b.CertBundle == nil {
 			c.ignored.Add(1)
@@ -460,7 +497,7 @@ func (c *Client) dispatch(m *hubv1.HubMessage) {
 		if c.cfg.CB.NodeConfig != nil {
 			c.cfgQ.waitIdle(roleSettleMax)
 		}
-		c.roleQ.push(b.RoleHold)
+		c.roleQ.push(stampOf(c, b.RoleHold))
 	case *hubv1.HubMessage_AcmeChallenge:
 		if b.AcmeChallenge == nil {
 			c.ignored.Add(1)

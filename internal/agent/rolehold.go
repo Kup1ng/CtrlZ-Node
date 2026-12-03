@@ -8,6 +8,7 @@ import (
 	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/alert"
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/control"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/rolehold"
@@ -31,6 +32,10 @@ type roleState struct {
 	// told is the hold last handed to dns. Only tests read it: it is how they see that dns
 	// and the agent agree after a race.
 	told bool
+	// cfgSeq is the receive number (control.SeqOf) of the NodeConfig applied last, 0 when it
+	// is not known (the stored one at start, a test). A clear numbered below it was received
+	// before that config on the wire and was decided for older addresses (N4-r1-6).
+	cfgSeq uint64
 }
 
 // loadRoleHold reads the record at start. A record that does not read is a hold, with
@@ -131,8 +136,14 @@ func (a *Agent) dnsRestartOwed() bool { return a.dnsRestart.Load() || a.dnsResta
 // (N-r1-3). SC 5.2b counts a clear only when it is received on a stream after its config
 // was applied, so the node stays held until the hub says a verdict again for that config
 // (the Panel half is in the round's notes).
-func (a *Agent) tryClearLocked(m *hubv1.RoleHold) {
+func (a *Agent) tryClearLocked(m *hubv1.RoleHold, seq uint64) {
 	if a.dnsRestartOwed() {
+		return
+	}
+	// The two workers run beside each other, so the clear can be handled after a config that
+	// came after it on the wire. The receive numbers say which came first, however the
+	// workers were scheduled (the bounded waits in the receive loop are only for promptness).
+	if seq < a.role.cfgSeq {
 		return
 	}
 	rec, ok := rolehold.Clear(m, a.nodeCfg.Load())
@@ -150,7 +161,7 @@ func (a *Agent) tryClearLocked(m *hubv1.RoleHold) {
 // onRoleHold takes the hub's RoleHold. A hold applies at once. A clear applies when its
 // digest is the applied config's and dns runs on it, and is dropped otherwise
 // (tryClearLocked).
-func (a *Agent) onRoleHold(_ context.Context, m *hubv1.RoleHold) {
+func (a *Agent) onRoleHold(ctx context.Context, m *hubv1.RoleHold) {
 	a.role.mu.Lock()
 	defer a.role.mu.Unlock()
 	if m.GetHeld() {
@@ -170,5 +181,5 @@ func (a *Agent) onRoleHold(_ context.Context, m *hubv1.RoleHold) {
 		}
 		return
 	}
-	a.tryClearLocked(m)
+	a.tryClearLocked(m, control.SeqOf(ctx))
 }

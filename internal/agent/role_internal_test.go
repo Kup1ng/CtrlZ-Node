@@ -12,6 +12,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Shared/wire"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/alert"
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/control"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sysx/fake"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/fsx"
@@ -343,5 +344,22 @@ func TestTheReportedVersionFollowsTheDNSRestart(t *testing.T) {
 	a.mu.Unlock()
 	if got := a.servedVersion.Load(); got != 3 {
 		t.Fatalf("served = %d after an apply that owes no restart, want 3", got)
+	}
+}
+
+// N4-r1-6: a clear that came before the applied config on the wire is dropped by its receive
+// number, however the two workers were scheduled; one that came after it lifts the hold.
+func TestAClearReceivedBeforeTheAppliedConfigIsDroppedBySequence(t *testing.T) {
+	c1 := roleCfg(1, 7)
+	held := rolehold.Hold(c1)
+	a := roleAgent(t.TempDir(), c1, &held)
+	a.role.cfgSeq = 5 // the config was received fifth
+	a.onRoleHold(control.WithSeq(context.Background(), 4), clearMsg(c1))
+	if !a.roleHeldNow() {
+		t.Fatal("a clear received before the applied config lifted the hold")
+	}
+	a.onRoleHold(control.WithSeq(context.Background(), 6), clearMsg(c1))
+	if a.roleHeldNow() {
+		t.Fatal("a clear received after the applied config did not lift the hold")
 	}
 }

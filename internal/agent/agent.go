@@ -242,6 +242,9 @@ type Agent struct {
 	// dnsRestarting is true while restartDNSIfDue runs systemctl: dnsRestart is already
 	// false then, but dns has not come up on the new bind yet.
 	dnsRestarting atomic.Bool
+	// owedMu orders the owed-restart marker and the owed flag of a NodeConfig being applied
+	// against the removal of the marker after a restart (onNodeConfig, restartDNSIfDue).
+	owedMu sync.Mutex
 }
 
 // heldBundle is a CertBundle that was refused only because no NodeConfig names its
