@@ -1179,6 +1179,10 @@ func (x *PairTable) GetPairs() []*Pair {
 //
 // slot, 1 to 4, is nodes.slot and names the node's name server ns<slot>
 // (contract 8a.3).
+//
+// free_ip is the node's free_advertised_ip (D82, contract 5.2b), served for free
+// Plain DNS only, and empty when the node has none. Its bind address never enters
+// the table, as for the other two.
 type NodeEntry struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	NodeId        []byte                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
@@ -1188,6 +1192,7 @@ type NodeEntry struct {
 	ProxyBlocked  bool                   `protobuf:"varint,5,opt,name=proxy_blocked,json=proxyBlocked,proto3" json:"proxy_blocked,omitempty"`
 	DnsWithdrawn  bool                   `protobuf:"varint,6,opt,name=dns_withdrawn,json=dnsWithdrawn,proto3" json:"dns_withdrawn,omitempty"`
 	Slot          uint32                 `protobuf:"varint,7,opt,name=slot,proto3" json:"slot,omitempty"`
+	FreeIp        []byte                 `protobuf:"bytes,8,opt,name=free_ip,json=freeIp,proto3" json:"free_ip,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1269,6 +1274,13 @@ func (x *NodeEntry) GetSlot() uint32 {
 		return x.Slot
 	}
 	return 0
+}
+
+func (x *NodeEntry) GetFreeIp() []byte {
+	if x != nil {
+		return x.FreeIp
+	}
+	return nil
 }
 
 // primary is the address advertised to hostname clients. fallback is advertised
@@ -1830,7 +1842,7 @@ const file_ctrlz_policy_v1_policy_proto_rawDesc = "" +
 	"expires_at\x18\x02 \x01(\x03R\texpiresAt\x12$\n" +
 	"\x0eglobal_pair_id\x18\x03 \x01(\fR\fglobalPairId\x120\n" +
 	"\x05nodes\x18\x04 \x03(\v2\x1a.ctrlz.policy.v1.NodeEntryR\x05nodes\x12+\n" +
-	"\x05pairs\x18\x05 \x03(\v2\x15.ctrlz.policy.v1.PairR\x05pairs\"\xd5\x01\n" +
+	"\x05pairs\x18\x05 \x03(\v2\x15.ctrlz.policy.v1.PairR\x05pairs\"\xee\x01\n" +
 	"\tNodeEntry\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\fR\x06nodeId\x12\x15\n" +
 	"\x06dns_ip\x18\x02 \x01(\fR\x05dnsIp\x12\x19\n" +
@@ -1839,7 +1851,8 @@ const file_ctrlz_policy_v1_policy_proto_rawDesc = "" +
 	"spkiSha256\x12#\n" +
 	"\rproxy_blocked\x18\x05 \x01(\bR\fproxyBlocked\x12#\n" +
 	"\rdns_withdrawn\x18\x06 \x01(\bR\fdnsWithdrawn\x12\x12\n" +
-	"\x04slot\x18\a \x01(\rR\x04slot\"~\n" +
+	"\x04slot\x18\a \x01(\rR\x04slot\x12\x17\n" +
+	"\afree_ip\x18\b \x01(\fR\x06freeIp\"~\n" +
 	"\x04Pair\x12\x17\n" +
 	"\apair_id\x18\x01 \x01(\fR\x06pairId\x12\x18\n" +
 	"\aprimary\x18\x02 \x01(\fR\aprimary\x12\x1a\n" +

@@ -292,15 +292,15 @@ func headNotice(seq uint64) *hubv1.HubMessage {
 	return &hubv1.HubMessage{Body: &hubv1.HubMessage_HeadNotice{HeadNotice: &hubv1.HeadNotice{Seq: seq, Class: commonv1.EntryClass_ENTRY_CLASS_POLICY}}}
 }
 
-func nodeConfigMsg(version uint64, proofKey []byte) *hubv1.HubMessage {
-	return &hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: testNodeConfig(version, proofKey)}}
+func nodeConfigMsg(version uint64) *hubv1.HubMessage {
+	return &hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: testNodeConfig(version)}}
 }
 
-func testNodeConfig(version uint64, proofKey []byte) *hubv1.NodeConfig {
+func testNodeConfig(version uint64) *hubv1.NodeConfig {
 	return &hubv1.NodeConfig{
 		Version: version, DnsBindIp: []byte{10, 0, 0, 5}, DnsAdvertisedIp: []byte{8, 8, 8, 8}, ProxyBindIp: []byte{10, 0, 0, 5}, ProxyAdvertisedIp: []byte{8, 8, 8, 8},
 		Zones: []string{"dns.example.net"}, PanelHostnames: []string{"panel.example.net"},
-		Mode: commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE, ProofKey: proofKey,
+		Mode: commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE,
 	}
 }
 

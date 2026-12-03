@@ -1005,3 +1005,41 @@ func TestTheCertificateNamesTheNodeOfTheAnswer(t *testing.T) {
 		}
 	}
 }
+
+// D82: the third address goes to the hub with the other four, both or neither, and the
+// node refuses before it spends its token what the hub would refuse (one without the other,
+// the same address as another role).
+func TestRequestCarriesTheFreePairOrNone(t *testing.T) {
+	base := Config{Hostname: "node1", OSRelease: "Ubuntu 24.04", NodeVersion: "1.11.0",
+		DNSBind: netip.MustParseAddr("10.0.0.5"), DNSAdvertised: netip.MustParseAddr("203.0.113.5"),
+		ProxyBind: netip.MustParseAddr("10.0.0.6"), ProxyAdvertised: netip.MustParseAddr("203.0.113.6")}
+
+	r, err := base.baseRequest()
+	if err != nil || len(r.FreeBindIp) != 0 || len(r.FreeAdvertisedIp) != 0 {
+		t.Fatalf("no free pair: %v %+v", err, r)
+	}
+
+	withFree := base
+	withFree.FreeBind, withFree.FreeAdvertised = netip.MustParseAddr("10.0.0.7"), netip.MustParseAddr("203.0.113.7")
+	r, err = withFree.baseRequest()
+	if err != nil || !bytes.Equal(r.FreeBindIp, []byte{10, 0, 0, 7}) || !bytes.Equal(r.FreeAdvertisedIp, []byte{203, 0, 113, 7}) {
+		t.Fatalf("free pair: %v %+v", err, r)
+	}
+
+	for name, mut := range map[string]func(*Config){
+		"bind only":          func(c *Config) { c.FreeAdvertised = netip.Addr{} },
+		"advertised only":    func(c *Config) { c.FreeBind = netip.Addr{} },
+		"bind is dns bind":   func(c *Config) { c.FreeBind = c.DNSBind },
+		"adv is proxy adv":   func(c *Config) { c.FreeAdvertised = c.ProxyAdvertised },
+		"unspecified bind":   func(c *Config) { c.FreeBind = netip.MustParseAddr("0.0.0.0") },
+		"multicast adv":      func(c *Config) { c.FreeAdvertised = netip.MustParseAddr("224.0.0.1") },
+		"adv is dns adv":     func(c *Config) { c.FreeAdvertised = c.DNSAdvertised },
+		"bind is proxy bind": func(c *Config) { c.FreeBind = c.ProxyBind },
+	} {
+		c := withFree
+		mut(&c)
+		if _, err := c.baseRequest(); err == nil {
+			t.Errorf("%s: the request was built", name)
+		}
+	}
+}

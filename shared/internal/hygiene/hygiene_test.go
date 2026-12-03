@@ -111,6 +111,7 @@ func TestNoPackageLevelMutableState(t *testing.T) {
 		"policy.defaultEffective": true, // computed once from empty options
 		"policy.flagNames":        true, // fixed names
 		"sysnames.table":          true, // the compiled system-names table
+		"ctrlzshared.version":     true, // go:embed
 		"vectors.files":           true, // go:embed
 		"wire.urlAuthority":       true, // a regexp compiled once, only read
 	}

@@ -38,16 +38,12 @@ import (
 // FreeEnv is what the free path reads of the agent's run.
 type FreeEnv interface {
 	// Gate gives (a) and (c) of SC 5.2a: on is a free_dns value in force that is
-	// enabled and at or above the off floor, caughtUp is the three facts of the
-	// agent's current run. Both are false while the agent cannot be read, so a dns
-	// cut off from a crashed agent does not serve on facts nothing refreshes.
-	//
-	// imageSeq is the seq of the image that told this query's source from a tenant's
-	// device: the Handler's own Serving, not anything the Env holds. The Env stores a
-	// new image before the query path has swapped to it, and a swap that fails leaves
-	// the Handler on the old one for good, so (c) is judged against the image that
-	// actually identified the query (p4n-MD-r3-1).
-	Gate(imageSeq uint64) (on, caughtUp bool)
+	// enabled and at or above the off floor, caughtUp is that a Control stream of the
+	// agent's current run has delivered its first ServerTime (SC 5.2b: no claim is
+	// read on FREE_IP, so the image plays no part). Both are false while the agent
+	// cannot be read, so a dns cut off from a crashed agent does not serve on facts
+	// nothing refreshes.
+	Gate() (on, caughtUp bool)
 	// QPS is the qps of the value in force: the node-wide budget.
 	QPS() uint32
 	// Isolated says that no resolve path is healthy (SC 5.2a point 7).
@@ -126,9 +122,9 @@ func (f *FreeServer) Hop(req *listen.Request) {
 // MyIP counts a myip query from a source of identity case 3 that (b) did not drop:
 // the caller answers REFUSED, since myip answers only an identified Endpoint, and
 // the counter says why the free path would not have taken the source either.
-func (f *FreeServer) MyIP(req *listen.Request, imageSeq uint64) {
+func (f *FreeServer) MyIP(req *listen.Request) {
 	o := telemetryv1.FreeOutcome_FREE_OUTCOME_MYIP
-	if on, caught := f.cfg.Env.Gate(imageSeq); !on {
+	if on, caught := f.cfg.Env.Gate(); !on {
 		o = telemetryv1.FreeOutcome_FREE_OUTCOME_OFF
 	} else if !caught {
 		o = telemetryv1.FreeOutcome_FREE_OUTCOME_NOT_CAUGHT_UP
@@ -174,7 +170,7 @@ func (f *FreeServer) Serve(ctx context.Context, req *listen.Request, q FreeQuery
 	}
 
 	// Point 1: (a) and (c). (b) was judged by the Handler.
-	if on, caught := f.cfg.Env.Gate(q.ImageSeq); !on {
+	if on, caught := f.cfg.Env.Gate(); !on {
 		return refused(telemetryv1.FreeOutcome_FREE_OUTCOME_OFF, false)
 	} else if !caught {
 		return refused(telemetryv1.FreeOutcome_FREE_OUTCOME_NOT_CAUGHT_UP, false)
@@ -248,7 +244,7 @@ func (f *FreeServer) Serve(ctx context.Context, req *listen.Request, q FreeQuery
 	// DNS must stop within seconds of the admin's switch and while the agent cannot be
 	// read (SC 5.2a), so a miss that started before either is not answered (p4n-W9-r2-1).
 	// Its lookup was done and is cached; only the answer is withheld.
-	if on, caught := f.cfg.Env.Gate(q.ImageSeq); !on {
+	if on, caught := f.cfg.Env.Gate(); !on {
 		return refused(telemetryv1.FreeOutcome_FREE_OUTCOME_OFF, false)
 	} else if !caught {
 		return refused(telemetryv1.FreeOutcome_FREE_OUTCOME_NOT_CAUGHT_UP, false)

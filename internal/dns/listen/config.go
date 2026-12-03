@@ -63,6 +63,12 @@ type Config struct {
 	// cookies, which a node never does; tests may.
 	Cookies *cookie.Jar
 
+	// NoRotate says someone else rotates Cookies. A jar shared by several servers (the
+	// DNS_IP one and each FREE_IP one a node opens and moves) must change its secret
+	// from one place only: Jar keeps just the previous secret, so rotations at
+	// unrelated moments would end a cookie's hour early (SC 8a.3, 8a.11).
+	NoRotate bool
+
 	// GetCertificate gives the certificate for a TLS or QUIC handshake, by SNI.
 	// The agent hands the zone keys to the DNS process and the caller adapts
 	// them into this (W5b). A handshake that must be refused (R7: SNI is a
@@ -85,6 +91,13 @@ type Config struct {
 
 	// Observer receives counts. Optional.
 	Observer Observer
+
+	// Free marks the server of FREE_IP (SC 5.2b): every Request it hands the Handler
+	// carries Free, which is how the query path tells a free query from an identified
+	// one. The decision is the socket the packet arrived on, never a header or the
+	// destination read from a shared socket, so a server of this kind binds one
+	// address and only Plain UDP and TCP (validate refuses anything else).
+	Free bool
 
 	// ForceRetry makes QUIC ask every source for a Retry, whatever the load. It
 	// is for tests of the Retry path; production leaves it false and Retry
@@ -132,6 +145,9 @@ func (c *Config) validate() error {
 	for _, t := range c.transports() {
 		if !t.Valid() {
 			return errors.New("listen: bad transport")
+		}
+		if c.Free && t != UDP && t != TCP {
+			return errors.New("listen: FREE_IP serves Plain UDP and TCP only")
 		}
 		if t != UDP && t != TCP && c.GetCertificate == nil {
 			return fmt.Errorf("listen: %s needs a certificate provider", t)

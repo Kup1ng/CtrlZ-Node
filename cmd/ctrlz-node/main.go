@@ -16,6 +16,8 @@ import (
 	"os/signal"
 	"syscall"
 
+	shared "github.com/Kup1ng/CtrlZ-Shared"
+
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent"
 	"github.com/Kup1ng/CtrlZ-Node/internal/blockpage"
 	"github.com/Kup1ng/CtrlZ-Node/internal/config"
@@ -27,8 +29,31 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/xrayrun"
 )
 
-// version is stamped at release time with -ldflags "-X main.version=...".
+// version is stamped at release time with -ldflags "-X main.version=...". An unstamped build reports the version of the
+// shared contract it was built with once this tree holds the free listener (reportedVersion), so a plain go build of a
+// tree that has the feature can still let free DNS be switched on (S-r1-2). A release stamps its own semantic version,
+// which must not be below the contract version of its shared module.
 var version = "dev"
+
+// freeListenerBuilt says whether this tree serves the third address (the free listener, RoleHold handling) and not only
+// parses it. The hub refuses to switch free DNS on while a node reports less than wire.MinFreeIPNodeVersion, and the
+// contract version of the shared module says only what the node was built against: a tree that merely synced shared
+// 1.11.0 would otherwise report 1.11.0 and pass a gate that exists to keep free users off DNS_IP, where a claim can
+// identify them (S-r2-3, S-r2-4). Lane N of D82 sets this to true in the commit that lands the listener, and
+// not before. A stamped release says what it contains by its own number and is not read through this.
+const freeListenerBuilt = true
+
+// reportedVersion is what the node tells the hub in Heartbeat and EnrollRequest and prints for "version". An unstamped
+// build says "dev", which fails the gate closed, until the tree has the feature the gate stands for.
+func reportedVersion() string {
+	if version != "dev" {
+		return version
+	}
+	if freeListenerBuilt {
+		return shared.ContractVersion()
+	}
+	return version
+}
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -40,7 +65,7 @@ func run(args []string) int {
 		return 2
 	}
 	if args[0] == "version" {
-		fmt.Println(version)
+		fmt.Println(reportedVersion())
 		return 0
 	}
 	// upgrade is the root one-shot of 7.1. It handles HUP, INT and TERM itself, so that
@@ -70,7 +95,7 @@ func run(args []string) int {
 	case "agent":
 		// The parts that live in packages importing agent (the Xray manager) are built
 		// by the tune hook, because boot cannot import them without a cycle.
-		err = runAgent(ctx, version, agent.MainWith)
+		err = runAgent(ctx, reportedVersion(), agent.MainWith)
 	case "block":
 		// The branded block page process (p4b-proxy 10): unit ctrlz-block, no capability.
 		err = blockpage.Run(ctx, blockpage.Config{})

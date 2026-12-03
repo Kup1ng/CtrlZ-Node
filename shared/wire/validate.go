@@ -373,6 +373,9 @@ func ValidateNodeConfig(c *hubv1.NodeConfig) error {
 			return bad(reason.BadSection, w, "address length")
 		}
 	}
+	if err := ValidateFreeAddrs(w, c.FreeBindIp, c.FreeAdvertisedIp, c.DnsBindIp, c.DnsAdvertisedIp, c.ProxyBindIp, c.ProxyAdvertisedIp); err != nil {
+		return err
+	}
 	if len(c.Zones) == 0 || len(c.Zones) > 2 {
 		return bad(reason.BadSection, w, "%d zones, want one or two", len(c.Zones))
 	}
@@ -386,9 +389,6 @@ func ValidateNodeConfig(c *hubv1.NodeConfig) error {
 	}
 	if err := validateNodeConfigP4b(c); err != nil {
 		return err
-	}
-	if len(c.ProofKey) < 16 {
-		return bad(reason.BadSection, w, "proof_key shorter than 16 bytes")
 	}
 	ups := map[string]bool{}
 	for _, u := range c.Upstreams {

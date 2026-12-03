@@ -139,6 +139,15 @@ const DNSUnit = "ctrlz-dns.service"
 // NodeConfig yet) would otherwise stay Plain-only. A failed restart is tried again
 // on the next host tick.
 func (a *Agent) restartDNSIfDue(ctx context.Context) {
+	if !a.dnsRestart.Load() {
+		return
+	}
+	// Set before the owed flag is cleared, so a reader of both never sees a restart that
+	// is neither owed nor under way while it is (rolehold: a clear is dropped until dns runs
+	// on the new bind). It is cleared in finishDNSRestart, under the locks that move
+	// servedVersion; this deferred clear is the backstop of a failed or panicking run.
+	a.dnsRestarting.Store(true)
+	defer a.dnsRestarting.Store(false)
 	if !a.dnsRestart.Swap(false) {
 		return
 	}
@@ -147,8 +156,35 @@ func (a *Agent) restartDNSIfDue(ctx context.Context) {
 		a.al.Alert(alert.Alert{Code: alert.DNSRestartFailed, Detail: "ctrlz-dns could not be restarted onto the new NodeConfig"})
 		return
 	}
-	if !a.dnsRestart.Load() { // a newer NodeConfig may have made it owed again meanwhile
+	a.finishDNSRestart()
+}
+
+// finishDNSRestart is the tail of a restart that succeeded. A newer NodeConfig may have made
+// it owed again meanwhile. owedMu orders this against onNodeConfig, which writes the marker and
+// sets the flag under it: the marker of a config that is being applied is never removed here,
+// or a crash would let the next run take the stored config for the one dns runs on (N4-r1-7).
+// dnsRestarting is cleared in the same critical section as the servedVersion store, so a
+// NodeConfig of the same bind that waited on owedMu either runs after the clear and syncs
+// itself, or ran before and is covered by the store here (N4-r2-1).
+func (a *Agent) finishDNSRestart() {
+	a.owedMu.Lock()
+	defer a.owedMu.Unlock()
+	if !a.dnsRestart.Load() {
 		_ = os.Remove(a.dnsOwedPath())
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.dnsRestart.Load() {
+		a.servedVersion.Store(a.lastApplied)
+	}
+	a.dnsRestarting.Store(false)
+}
+
+// syncServedLocked moves the version the Heartbeat reports up to the applied one when no
+// dns restart is owed or under way. The caller holds a.mu.
+func (a *Agent) syncServedLocked() {
+	if !a.dnsRestart.Load() && !a.dnsRestarting.Load() {
+		a.servedVersion.Store(a.lastApplied)
 	}
 }
 
@@ -191,6 +227,7 @@ func runHostChecks(ctx context.Context, cfg Config, al alert.Alerter, nodeAddrs 
 
 // applyNft applies the agent's table when DNS_IP or the panel addresses changed.
 func (a *Agent) applyNft(ctx context.Context) {
+	a.nftTable.free = a.freeIP()
 	a.nftTable.applyWith(ctx, a.cfg, a.al, a.dnsIP(), a.proxyNft())
 }
 
@@ -211,6 +248,9 @@ type nftApplier struct {
 	lookupWait time.Duration
 	// g, when set, applies the table and keeps the read-back of 5.5 (nftpart.go).
 	g *nft.Guard
+	// free is free_bind_ip for the table's FREE_IP rules (D82); invalid for none. The
+	// loop that applies sets it before each apply, and nothing else reads it.
+	free netip.Addr
 }
 
 func (n *nftApplier) apply(ctx context.Context, cfg Config, al alert.Alerter, dnsIP netip.Addr) {
@@ -272,7 +312,7 @@ func (n *nftApplier) applyWith(ctx context.Context, cfg Config, al alert.Alerter
 		n.g.Reject()
 		return
 	}
-	p := nft.Params{DNSIP: dnsIP, PanelAddrs: cfg.Conf.Panel(), FreePortLo: unbound.FreePortLo, FreePortHi: unbound.FreePortHi, Proxy: px}
+	p := nft.Params{DNSIP: dnsIP, FreeIP: n.free, FreeOutgoing: cfg.Conf.FreeOutgoingInterface, PanelAddrs: cfg.Conf.Panel(), FreePortLo: unbound.FreePortLo, FreePortHi: unbound.FreePortHi, Proxy: px}
 	if len(p.PanelAddrs) == 0 {
 		// The hub is a name: resolve it once, here, because nftables needs addresses.
 		p.PanelAddrs = n.resolvePanel(ctx, cfg)

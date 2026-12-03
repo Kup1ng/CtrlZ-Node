@@ -192,7 +192,7 @@ func (s *Server) Connected() bool {
 // same slot replaces the old.
 func keyOf(m *Msg) (string, bool) {
 	switch m.Type {
-	case TypeImage, TypeTable, TypeFacts, TypeConfig, TypeRevocations, TypeLocations:
+	case TypeImage, TypeTable, TypeFacts, TypeConfig, TypeRevocations, TypeLocations, TypeRoleHold:
 		return m.Type, true
 	case TypeZoneKey:
 		if m.ZoneKey == nil {
@@ -212,7 +212,8 @@ func keyOf(m *Msg) (string, bool) {
 
 // order of the snapshot sent on connect: the config and keys first, so that by
 // the time dns hears of the image it can already answer.
-var snapshotOrder = []string{TypeConfig, "zonekey:", TypeImage, TypeTable, TypeRevocations, "acme:", TypeFacts}
+// The hold goes first: dns must know it before it opens a listener from the config.
+var snapshotOrder = []string{TypeRoleHold, TypeConfig, "zonekey:", TypeImage, TypeTable, TypeRevocations, "acme:", TypeFacts}
 
 func snapRank(k string) int {
 	for i, p := range snapshotOrder {

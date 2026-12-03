@@ -24,8 +24,7 @@ import (
 // Part is one of those parts, as the agent runs it.
 //
 // Run is started with the agent and ends with its context. Config gets each
-// applied NodeConfig, a copy of its own that the part may keep and change (it has no
-// proof_key). The
+// applied NodeConfig, a copy of its own that the part may keep and change. The
 // fragments (the credentials of the exits, 7.5) are in it only for a part that
 // says so with FragmentPart: the agent stores and hands dns a stripped copy, and
 // every other part gets one too, so a fragment reaches the one part that runs Xray
@@ -211,9 +210,7 @@ func (a *Agent) PartPanics() uint64 { return a.partPanics.Load() }
 // partsConfig hands an applied NodeConfig on to every part, each its own copy:
 // kept is the config without fragments, c the whole one. A part that edits or keeps
 // its copy changes nothing for the agent or for another part. Only a FragmentPart
-// holds the credentials, and no part gets the proof_key: only dns uses it, and it is
-// the one secret that P4 keeps off disk, which a part that stores its copy would
-// break.
+// holds the credentials.
 func (a *Agent) partsConfig(c, kept *hubv1.NodeConfig) {
 	for _, p := range a.cfg.Parts {
 		// Fragments() is part-supplied code, so it runs inside a recover too: a
@@ -225,7 +222,6 @@ func (a *Agent) partsConfig(c, kept *hubv1.NodeConfig) {
 			src = c
 		}
 		nc := proto.Clone(src).(*hubv1.NodeConfig)
-		nc.ProofKey = nil
 		func() {
 			defer func() {
 				if recover() != nil {

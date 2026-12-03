@@ -228,7 +228,7 @@ func TestNodeConfigRefusesTheReservedUpstreamID(t *testing.T) {
 	}
 	c := &hubv1.NodeConfig{
 		DnsBindIp: []byte{198, 51, 100, 1}, DnsAdvertisedIp: []byte{198, 51, 100, 1}, ProxyBindIp: []byte{198, 51, 100, 2}, ProxyAdvertisedIp: []byte{198, 51, 100, 2},
-		Zones: []string{"dns.example.com"}, Mode: commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM, ProofKey: b(32, 1),
+		Zones: []string{"dns.example.com"}, Mode: commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM,
 		Upstreams: []*hubv1.Upstream{{Id: b(16, 1), Kind: commonv1.UpstreamKind_UPSTREAM_KIND_UDP, Address: "192.0.2.1:53", TimeoutMs: 1000}},
 	}
 	if err := ValidateNodeConfig(c); err != nil {
@@ -317,7 +317,11 @@ func FuzzPairTablePush(f *testing.F) {
 	pt := goodTable()
 	pt.Version = 5
 	pt.Nodes[0].DnsWithdrawn = true
-	for _, p := range []*policyv1.PairTable{pt, goodTable(), {}} {
+	// D82: a table whose nodes carry a free_ip.
+	withFree := goodTable()
+	withFree.Nodes[0].FreeIp = []byte{5, 160, 0, 3}
+	withFree.Nodes[1].FreeIp = []byte{0x2a, 0, 0x14, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	for _, p := range []*policyv1.PairTable{pt, goodTable(), withFree, {}} {
 		raw, err := proto.Marshal(p)
 		if err != nil {
 			f.Fatal(err)

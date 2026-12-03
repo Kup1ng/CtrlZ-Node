@@ -5,10 +5,12 @@ package listen
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +18,8 @@ import (
 	"github.com/miekg/dns"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
+
+	"github.com/Kup1ng/CtrlZ-Node/internal/dns/limits"
 )
 
 type panicVerify struct{}
@@ -196,3 +200,42 @@ func TestOptionsStarMeetsTheBodyDeadline(t *testing.T) {
 type bytesBuf struct{ b []byte }
 
 func (b *bytesBuf) Write(p []byte) (int, error) { b.b = append(b.b, p...); return len(p), nil }
+
+// SC 5.2b: a server marked Free serves Plain UDP and TCP only, and says so on every
+// request it hands the Handler. Any other transport is refused before a socket opens.
+func TestFreeServerIsPlainOnlyAndMarksItsRequests(t *testing.T) {
+	cfg := Config{Bind: netip.MustParseAddr("127.0.0.1"), Handler: HandlerFunc(func(context.Context, *Request) Reply { return Reply{} }), Free: true}
+	set, err := limits.NewSet(limits.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Limits = set
+	cfg.Ports = Ports{DNS: 53, TLS: 853, HTTPS: 443}
+	for _, tr := range [][]Transport{nil, {DoT}, {UDP, DoH}, {DoQ}, {DoH3}} {
+		cfg.Transports = tr
+		if err := cfg.validate(); err == nil {
+			t.Errorf("a Free server with transports %v was accepted", tr)
+		}
+	}
+	cfg.Transports = []Transport{UDP, TCP}
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	// core.call stamps the request with the server's role, whatever the handler sees.
+	var seen bool
+	cfg.Handler = HandlerFunc(func(_ context.Context, r *Request) Reply { seen = r.Free; return Reply{Drop: true} })
+	c, err := newCore(context.Background(), &cfg, UDP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.call(&Request{Msg: new(dns.Msg), Transport: UDP})
+	if !seen {
+		t.Fatal("a request to a Free server was not marked Free")
+	}
+	cfg.Free = false
+	c, _ = newCore(context.Background(), &cfg, UDP)
+	c.call(&Request{Msg: new(dns.Msg), Transport: UDP, Free: true}) // a forged mark is overwritten
+	if seen {
+		t.Fatal("a request to the DNS_IP server was marked Free")
+	}
+}

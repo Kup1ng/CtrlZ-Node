@@ -176,11 +176,20 @@ type Agent struct {
 	logWake     chan struct{}
 	quarantined atomic.Uint32
 	cfgVersion  atomic.Uint64
-	cfgTaken    atomic.Bool // a NodeConfig from the hub has been taken in this run (its proof_key is the real one)
-	unbVersion  atomic.Pointer[string]
-	dnsStats    atomic.Pointer[statsAt]
-	imageAcked  atomic.Pointer[string]
-	freeValue   atomic.Pointer[policyv1.FreeDns]
+	// servedVersion is the NodeConfig version dns runs on, which is what the Heartbeat reports
+	// (N-r2-1, N-r2-2). It trails cfgVersion while a dns restart is owed, so the hub can tell
+	// when the node's new bind addresses are live and judge them. lastApplied is cfgVersion
+	// kept under mu, next to dnsRestart, so the two are never read in a mix.
+	servedVersion atomic.Uint64
+	lastApplied   uint64
+	cfgTaken      atomic.Bool // the hub's resend of the stored version has been handed to the parts in this run (they need its Xray fragments)
+	role          roleState   // the role-check hold (rolehold.go)
+	// freeBindFailed is the last state of the FREE_IP bind dns reported, so the alert is raised and ended once.
+	freeBindFailed atomic.Bool
+	unbVersion     atomic.Pointer[string]
+	dnsStats       atomic.Pointer[statsAt]
+	imageAcked     atomic.Pointer[string]
+	freeValue      atomic.Pointer[policyv1.FreeDns]
 	// imageAckSeq is the applied_seq of the image dns last confirmed it opened and serves
 	// from (ImageAck). A revocation ends at this and nowhere earlier: AppliedSeq moves
 	// before the image swap, a swap can fail, and dns can fail to open a published image,
@@ -191,7 +200,7 @@ type Agent struct {
 	revSave     chan struct{} // wakes the writer of the revocation file
 	tablePoke   chan struct{}
 
-	nodeCfg atomic.Pointer[hubv1.NodeConfig] // the latest, with its real proof_key; memory only
+	nodeCfg atomic.Pointer[hubv1.NodeConfig] // the latest, without its Xray fragments (nodecfg.Strip)
 
 	mu   sync.Mutex
 	revs map[revKey]*policyv1.Revocation
@@ -230,6 +239,12 @@ type Agent struct {
 	// it, dns is restarted (it binds its listeners once, at start).
 	dnsKey     string
 	dnsRestart atomic.Bool
+	// dnsRestarting is true while restartDNSIfDue runs systemctl: dnsRestart is already
+	// false then, but dns has not come up on the new bind yet.
+	dnsRestarting atomic.Bool
+	// owedMu orders the owed-restart marker and the owed flag of a NodeConfig being applied
+	// against the removal of the marker after a restart (onNodeConfig, restartDNSIfDue).
+	owedMu sync.Mutex
 }
 
 // heldBundle is a CertBundle that was refused only because no NodeConfig names its
@@ -302,13 +317,16 @@ func New(cfg Config) (*Agent, error) {
 	}
 	copy(a.self[:], id)
 	a.loadServingConfig()
+	a.loadRoleHold()
 	a.loadRevocations()
 	if _, err := os.Stat(a.dnsOwedPath()); err == nil {
 		// a restart of dns the last run owed and did not make (see dnsOwedPath)
 		a.dnsRestart.Store(true)
+		// dns may run on any older config: report none until the restart is made.
+		a.servedVersion.Store(0)
 	}
 
-	a.facts = freefacts.New(cfg.Now)
+	a.facts = freefacts.New()
 	a.free = telem.NewFreeCounters(cfg.Now, nil)
 	a.act = telem.NewActivity(&recordLookup{a: a}, cfg.Now, nil)
 
@@ -355,7 +373,7 @@ func New(cfg Config) (*Agent, error) {
 		HubFn: a.ctlPool.Client, Redial: a.ctlPool.Reset, Heartbeat: a.heartbeat, Now: cfg.Now,
 		HeartbeatEvery: cfg.HeartbeatEvery, ServerTimeTimeout: cfg.ServerTimeTimeout, Trace: cfg.ControlTrace,
 		CB: control.Callbacks{
-			ServerTime: a.onServerTime, HeadNotice: a.onHeadNotice, FreeDNSOff: a.onFreeOff, StreamState: a.onStream,
+			ServerTime: a.onServerTime, HeadNotice: a.onHeadNotice, FreeDNSOff: a.onFreeOff, StreamState: a.onStream, RoleHold: a.onRoleHold,
 			Push: a.onPush, Revocation: a.onRevocation, NodeConfig: a.onNodeConfig, CertBundle: a.onCertBundle, Acme: a.onAcme,
 		},
 	})
@@ -388,8 +406,7 @@ func unboundParams(cfg Config, k unbound.Kind) unbound.Params {
 	return p
 }
 
-// loadServingConfig makes the NodeConfig of the start the one in memory (its
-// proof_key is zero: the real one comes only from the hub, 7.2).
+// loadServingConfig makes the NodeConfig of the start the one in memory.
 func (a *Agent) loadServingConfig() {
 	s, err := a.ncs.LoadServing(a.cfg.ConfPath)
 	if err != nil {
@@ -402,6 +419,8 @@ func (a *Agent) loadServingConfig() {
 	if s.Config != nil {
 		a.nodeCfg.Store(s.Config)
 		a.cfgVersion.Store(s.Config.Version)
+		a.lastApplied = s.Config.Version
+		a.servedVersion.Store(s.Config.Version)
 		if s.Source != nodecfg.PlainOnly {
 			a.dnsKey = dnsKeyOf(s.Config)
 		}

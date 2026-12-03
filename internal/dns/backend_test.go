@@ -21,15 +21,8 @@ import (
 // recorder is a Reporter that keeps what it is told.
 type recorder struct {
 	mu      sync.Mutex
-	proofs  []*hubv1.ProofObservation
 	learned []*hubv1.LearnedIP
 	acts    []*telemetryv1.ActivityEntry
-}
-
-func (r *recorder) Proof(p *hubv1.ProofObservation) {
-	r.mu.Lock()
-	r.proofs = append(r.proofs, p)
-	r.mu.Unlock()
 }
 
 func (r *recorder) LearnedIP(l *hubv1.LearnedIP) {
@@ -44,15 +37,16 @@ func (r *recorder) Activity(a *telemetryv1.ActivityEntry) {
 	r.mu.Unlock()
 }
 
-func (r *recorder) counts() (proofs, learned, acts int) {
+// counts is the learned addresses and activity entries reported so far.
+func (r *recorder) counts() (learned, acts int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.proofs), len(r.learned), len(r.acts)
+	return len(r.learned), len(r.acts)
 }
 
 func (r *recorder) reset() {
 	r.mu.Lock()
-	r.proofs, r.learned, r.acts = nil, nil, nil
+	r.learned, r.acts = nil, nil
 	r.mu.Unlock()
 }
 

@@ -1,7 +1,7 @@
 package querypath_test
 
 // The joins of merge B that the main end-to-end flow does not reach: the verify names
-// and GET /v, the proof_key the hub delivered, the zone names and the DNS-01 TXT of
+// and GET /v, the zone names and the DNS-01 TXT of
 // the zone state, what the reporter hands to the hub, a NodeConfig that changes
 // nothing the resolver uses, and the Isolated flag. Each assertion fails when its
 // join is cut (p4n-MB-r1-3, -6 and -1). Host ports 5300 to 5349, as the flow.
@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +20,6 @@ import (
 
 	commonv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/common/v1"
 	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
-	"github.com/Kup1ng/CtrlZ-Shared/identity"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/fakehub"
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/listen"
@@ -69,21 +67,13 @@ func hasTXT(r *dns.Msg, v string) bool {
 	return false
 }
 
-func (n *node) proofObserved(s *fakehub.Session, label string) *hubv1.ProofObservation {
-	for _, m := range s.Messages() {
-		if p := m.GetProofObservation(); p != nil && p.Label == label {
-			return p
-		}
-	}
-	return nil
-}
-
 // wiringChecks runs the subtests and returns the identified Unbound's stand-in in
 // use afterwards (it is stopped and started again by the Isolated subtest).
 func wiringChecks(t *testing.T, n *node, s *fakehub.Session, c *clients, fu *fakeUnbound, proofKey []byte,
 	byName map[string]asker, resolve func(asker, byte, string) (*dns.Msg, error)) *fakeUnbound {
 
-	// The verify names (step 4a) and the proof_key of the NodeConfig the hub delivered.
+	// The verify names (step 4a). Since D82 a TXT query gets no code and nothing is
+	// reported to the hub.
 	t.Run("verify names", func(t *testing.T) {
 		l1, l2 := verifyLabel(0), verifyLabel(1)
 		src := "127.0.0.9"
@@ -91,12 +81,10 @@ func wiringChecks(t *testing.T, n *node, s *fakehub.Session, c *clients, fu *fak
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := identity.ProofCode(proofKey, l1, netip.MustParseAddr(src))
-		if !hasTXT(r, want) {
-			t.Fatalf("the proof code is not the one of the hub's proof_key: %v", r.Answer)
+		if len(r.Answer) != 0 {
+			t.Fatalf("a TXT answer to a verify name: %v", r.Answer)
 		}
-		// An identified DoT query leaves a label that GET /v reports as seen, and the
-		// hub receives the observation with the resolver identity's hash.
+		// An identified DoT query leaves a label that GET /v reports as seen.
 		r, err = c.dot(rid(1)+"."+zoneName, q(l2+".verify."+zoneName, dns.TypeA))
 		if err != nil || !hasA(r, "8.8.8.8") {
 			t.Fatalf("verify name over DoT: %v %v", r, err)
@@ -108,14 +96,6 @@ func wiringChecks(t *testing.T, n *node, s *fakehub.Session, c *clients, fu *fak
 		if seen, err := c.getVerify(verifyLabel(2)); err != nil || seen {
 			t.Fatalf("GET /v of a label nobody asked: seen %v, %v", seen, err)
 		}
-		eventually(t, 20*time.Second, "the proof observations at the hub", func() bool {
-			p1, p2 := n.proofObserved(s, l1), n.proofObserved(s, l2)
-			if p1 == nil || p2 == nil {
-				return false
-			}
-			rh := identity.RIDHash(rid(1))
-			return len(p1.RidHash) == 0 && bytes.Equal(p2.RidHash, rh[:])
-		})
 	})
 
 	// The zone state: the table the agent holds answers resolver hostnames and the
@@ -187,7 +167,7 @@ func wiringChecks(t *testing.T, n *node, s *fakehub.Session, c *clients, fu *fak
 			t.Fatalf("warm-up: %v %v", r, err)
 		}
 		builtBefore, askedBefore := n.join.Switched(), fu.asked(warm)
-		cfg := nodeConfig(2, proofKey, commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE)
+		cfg := nodeConfig(2, commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE)
 		cfg.PanelHostnames = []string{panel2Name}
 		cfg.Zones = append(cfg.Zones, addedZone)
 		_ = s.Send(nodeConfigMsg(cfg))

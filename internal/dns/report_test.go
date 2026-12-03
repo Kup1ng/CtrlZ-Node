@@ -88,8 +88,8 @@ func TestNoActivityForRefusedOrUnidentified(t *testing.T) {
 	w := newWorld(t)
 	check := func(what string) {
 		t.Helper()
-		if p, l, a := w.rep.counts(); a != 0 {
-			t.Fatalf("%s: %d activity (%d proofs, %d learned)", what, a, p, l)
+		if l, a := w.rep.counts(); a != 0 {
+			t.Fatalf("%s: %d activity (%d learned)", what, a, l)
 		}
 	}
 	w.dot(epC, "www.example.com", dns.TypeA) // hard_disabled
@@ -126,7 +126,7 @@ func TestActivityForVerifyAndSystemAndSoftDisabled(t *testing.T) {
 		w.rep.reset()
 		w.advance(5 * time.Minute) // a bucket of its own, or the once-per-bucket rule hides it
 		w.dot(q.ep, q.n, dns.TypeA)
-		if _, _, a := w.rep.counts(); a != 1 {
+		if _, a := w.rep.counts(); a != 1 {
 			t.Errorf("%s: %d activity entries", q.name, a)
 		}
 	}
@@ -140,18 +140,18 @@ func TestActivityIsOncePerKeyAndBucket(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		w.dot(epB, "www.example.com", dns.TypeA)
 	}
-	if _, _, a := w.rep.counts(); a != 1 {
+	if _, a := w.rep.counts(); a != 1 {
 		t.Fatalf("%d entries for five queries", a)
 	}
 	w.dot(epA, "www.example.com", dns.TypeA) // another Endpoint
 	w.doq(epB, "www.example.com", dns.TypeA) // another protocol
 	w.call(qopt{t: listen.DoT, sni: rid(epB) + "-pc." + testZone}, "www.example.com", dns.TypeA)
-	if _, _, a := w.rep.counts(); a != 4 {
+	if _, a := w.rep.counts(); a != 4 {
 		t.Fatalf("%d entries", a)
 	}
 	w.advance(5 * time.Minute)
 	w.dot(epB, "www.example.com", dns.TypeA)
-	if _, _, a := w.rep.counts(); a != 5 {
+	if _, a := w.rep.counts(); a != 5 {
 		t.Fatalf("%d entries after the bucket changed", a)
 	}
 }
@@ -161,7 +161,7 @@ func TestActivityIsOncePerKeyAndBucket(t *testing.T) {
 // revocation refuses it, never for DoT, DoQ or Plain DNS.
 func TestLearnedIPConditions(t *testing.T) {
 	w := newWorld(t)
-	learned := func() int { _, l, _ := w.rep.counts(); return l }
+	learned := func() int { l, _ := w.rep.counts(); return l }
 
 	// A has Authorize Secure DNS and no list: a DoH query from anywhere is learned.
 	w.call(qopt{t: listen.DoH, src: "198.51.100.5", http: dohInfo("/"+tok(epA), rid(epA)+"."+testZone)}, "www.example.com", dns.TypeA)

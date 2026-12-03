@@ -93,6 +93,8 @@ type PairNode struct {
 	DNSIP     string `json:"dns_ip"`
 	DNSIPHex  string `json:"dns_ip_hex"`
 	ProxyIP   string `json:"proxy_ip"`
+	FreeIP    string `json:"free_ip"`
+	FreeIPHex string `json:"free_ip_hex"`
 	Slot      uint32 `json:"slot"`
 	Spki      *int   `json:"spki"`
 	Withdrawn bool   `json:"withdrawn"`
@@ -155,6 +157,13 @@ func (in *PairInput) table() (*policyv1.PairTable, error) {
 			return nil, err
 		}
 		if ne.ProxyIp, err = addrBytes(n.ProxyIP); err != nil {
+			return nil, err
+		}
+		if n.FreeIPHex != "" {
+			if ne.FreeIp, err = hex.DecodeString(n.FreeIPHex); err != nil {
+				return nil, err
+			}
+		} else if ne.FreeIp, err = addrBytes(n.FreeIP); err != nil {
 			return nil, err
 		}
 		spki := 32

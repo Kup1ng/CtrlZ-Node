@@ -23,8 +23,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/base64"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
@@ -38,7 +36,6 @@ import (
 	"github.com/miekg/dns"
 	"github.com/quic-go/quic-go"
 	"google.golang.org/protobuf/encoding/prototext"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/Kup1ng/CtrlZ-Shared/names"
 
@@ -101,13 +98,8 @@ func TestN7NoTraceOfCanariesOnEveryTransport(t *testing.T) {
 		})
 	})
 
-	// A proof key of random bytes, so it is its own canary.
-	proof := make([]byte, 32)
-	for i := range proof {
-		proof[i] = byte(0xA0 + i*7)
-	}
 	zones := []names.Name{names.MustString(testZone)}
-	e.h.SetSettings(NewSettings(zones, e.settings.panel, e.settings.selfIP, proof, false))
+	e.h.SetSettings(NewSettings(zones, e.settings.panel, e.settings.selfIP, false))
 
 	// u dials from the source of queries that identify no one, on every transport.
 	u := e.from(canarySrc)
@@ -136,6 +128,14 @@ func TestN7NoTraceOfCanariesOnEveryTransport(t *testing.T) {
 	attempt(func() { _, _ = e.udp("127.0.0.2", q("n7-ident-udp.canary-net.example", dns.TypeA)) })
 	attempt(func() { _, _ = e.tcp(canarySrc, q(name("tcp"), dns.TypeA)) })
 	attempt(func() { _, _ = e.tcp("127.0.0.2", q("n7-ident-tcp.canary-net.example", dns.TypeA)) })
+	// The same two clients on FREE_IP, a verify name and the role name included (SC 5.2b, No
+	// trace): nothing of them may reach a sink either.
+	fe := e.free()
+	attempt(func() { _, _ = fe.udp(canarySrc, q(name("udp-free"), dns.TypeA)) })
+	attempt(func() { _, _ = fe.tcp(canarySrc, q(name("tcp-free"), dns.TypeA)) })
+	attempt(func() { _, _ = fe.udp(canarySrc, q(name("verify-free")+".verify."+testZone, dns.TypeA)) })
+	attempt(func() { _, _ = fe.tcp(canarySrc, q("role.verify."+testZone, dns.TypeTXT)) })
+	attempt(func() { _, _ = e.udp(canarySrc, q(name("verify-dns")+".verify."+testZone, dns.TypeA)) })
 	attempt(func() { _, _ = u.dot(unidSNI, q(name("dot"), dns.TypeA)) })
 	attempt(func() { _, _ = e.dot(sniB, q("n7-ident-dot.canary-net.example", dns.TypeA)) })
 	attempt(func() { _, _ = u.doq(unidSNI, q(name("doq"), dns.TypeA)) })
@@ -155,15 +155,15 @@ func TestN7NoTraceOfCanariesOnEveryTransport(t *testing.T) {
 	// 1b. The free path with those names: a miss, the same name again (a hit of the
 	// Free segment) and a burst from one source until the response limit refuses.
 	hit := name("free-hit")
-	attempt(func() { _, _ = e.udpCookie(canarySrc, q(hit, dns.TypeA)) })
-	attempt(func() { _, _ = e.udpCookie(canarySrc, q(hit, dns.TypeA)) })
+	attempt(func() { _, _ = fe.udpCookie(canarySrc, q(hit, dns.TypeA)) })
+	attempt(func() { _, _ = fe.udpCookie(canarySrc, q(hit, dns.TypeA)) })
 	for i := 0; i < 60; i++ {
 		n := name(fmt.Sprintf("free-burst-%d", i))
 		// Plain UDP, which the response limit of point 3 judges; every third one over TCP.
 		if i%3 == 2 {
-			attempt(func() { _, _ = e.tcp(canarySrc, q(n, dns.TypeA)) })
+			attempt(func() { _, _ = fe.tcp(canarySrc, q(n, dns.TypeA)) })
 		} else {
-			attempt(func() { _, _ = e.udp(canarySrc, q(n, dns.TypeA)) })
+			attempt(func() { _, _ = fe.udp(canarySrc, q(n, dns.TypeA)) })
 		}
 	}
 	if free.n(oAnswered) == 0 || free.n(oRate) == 0 || free.back.total.Load() == 0 {
@@ -266,7 +266,7 @@ func TestN7NoTraceOfCanariesOnEveryTransport(t *testing.T) {
 		u.rawDoH(c.tr, c.h2, unknownRID+"."+testZone, "POST", "/"+idTok, "", "application/dns-message", packed)
 		u.rawDoH(c.tr, c.h2, x, "DELETE", "/"+idTok+"/"+canaryLabel, testZone, "", nil)
 	}
-	// The proof key's own route.
+	// The verify route.
 	attempt(func() {
 		e.rawDoH(listen.DoH, true, "x."+testZone, "GET", "/v", "n7-verify-"+canaryLabel+".verify."+testZone, "", nil)
 	})
@@ -275,9 +275,7 @@ func TestN7NoTraceOfCanariesOnEveryTransport(t *testing.T) {
 	sinks.Stop()
 
 	// What each sink must not hold.
-	common := [][]byte{[]byte(canarySrc), []byte(idRID), []byte(idTok), []byte(unknownRID), []byte(unknownTok), proof,
-		[]byte(hex.EncodeToString(proof)), []byte(base64.StdEncoding.EncodeToString(proof)), []byte(base64.RawURLEncoding.EncodeToString(proof)),
-		[]byte(base64.URLEncoding.EncodeToString(proof))}
+	common := [][]byte{[]byte(canarySrc), []byte(idRID), []byte(idTok), []byte(unknownRID), []byte(unknownTok)}
 	for _, n := range unidentified {
 		common = append(common, []byte(n), []byte(dns.Fqdn(n)))
 	}
@@ -319,7 +317,7 @@ func TestN7NoTraceOfCanariesOnEveryTransport(t *testing.T) {
 	// What goes to the hub. An identified query's report carries its own client label
 	// and the ids of its Endpoint by design, so the label is not looked for there; what
 	// no report may carry is the name of any query, the address of an unidentified
-	// source, the token, the rid or the proof key.
+	// source, the token or the rid.
 	e.rep.mu.Lock()
 	var rep []byte
 	for _, m := range e.rep.acts {
@@ -327,11 +325,6 @@ func TestN7NoTraceOfCanariesOnEveryTransport(t *testing.T) {
 	}
 	for _, m := range e.rep.learned {
 		rep = append(rep, prototext.Format(m)...)
-	}
-	for _, m := range e.rep.proofs {
-		rep = append(rep, prototext.Format(m)...)
-		b, _ := proto.Marshal(m)
-		rep = append(rep, b...)
 	}
 	e.rep.mu.Unlock()
 	check("the report to the hub", rep, append(append([][]byte(nil), common...), []byte("n7-ident-"), []byte("n7-panic")))

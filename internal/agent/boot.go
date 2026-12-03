@@ -204,6 +204,7 @@ func enrolNode(ctx context.Context, env bootEnv, ac conf.Agent, keys string, ser
 		KeysDir: keys, Hub: ac.HubAddr(), HubHost: ac.HubHost(), Pin: pin, NodeCAPEM: caPEM,
 		DNSBind: ac.DNSBindIP, DNSAdvertised: ac.DNSAdvertisedIP,
 		ProxyBind: ac.ProxyBindIP, ProxyAdvertised: ac.ProxyAdvertisedIP,
+		FreeBind: ac.FreeBindIP, FreeAdvertised: ac.FreeAdvertisedIP,
 		Hostname: host, OSRelease: enroll.OSRelease(osRel), NodeVersion: env.Version,
 		Out: out,
 	}

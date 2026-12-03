@@ -86,10 +86,14 @@ message NodeMessage {
     RevocationAck revocation_ack = 4;
     AcmeAck acme_ack = 5;
     LearnedIP learned_ip = 6;
-    ProofObservation proof_observation = 7;
     BlockUnblockRequest block_unblock_request = 8;
     BlockKeyRequest block_key_request = 9;
   }
+  // D82 (contract 5.2b, 3.5): the claim link replaced the proof code, so a node
+  // reports no proof observation. The number and name stay reserved so no later
+  // field can be read by an old node as one.
+  reserved 7;
+  reserved "proof_observation";
 }
 
 message Heartbeat {
@@ -242,17 +246,6 @@ message LearnedIP {
   int64 observed_at = 4;
 }
 
-message ProofObservation {
-  string label = 1;
-  bytes source_ip = 2;
-  ctrlz.common.v1.Protocol protocol = 3;
-  int64 observed_at = 4;
-  // identity.RIDHash of the resolver identity the query arrived on: 16 bytes
-  // for an encrypted transport, empty for udp and tcp. The hub stores it so an
-  // encrypted proof counts only for the Endpoint it was made on (P3 1.1).
-  bytes rid_hash = 5;
-}
-
 message BlockUnblockRequest {
   bytes endpoint_id = 1;
   bytes qname_wire = 2;
@@ -283,6 +276,10 @@ message HubMessage {
     // Raises the node's free DNS off floor (contract 5.2a, Turning it off fast).
     // The one HubMessage that may come before a stream's first ServerTime.
     FreeDnsOff free_dns_off = 8;
+    // D82 (contract 5.2b, Role check): holds or releases the node's Plain
+    // listeners after the hub's role probe. Like FreeDnsOff it may come before a
+    // stream's first ServerTime.
+    RoleHold role_hold = 9;
   }
 }
 
@@ -291,6 +288,31 @@ message HubMessage {
 // a version of 0.
 message FreeDnsOff {
   uint64 version = 1;
+}
+
+// held true: the Plain listeners answer only the role TXT of step 4a and
+// REFUSED to everything else. The node keeps the last value on disk. With none
+// stored it starts held only when its applied NodeConfig carries a
+// free_bind_ip: a node with no third address has no second role to cross, and
+// a hub from before D82 never sends RoleHold, so holding such a node would
+// refuse all Plain DNS until the hub is upgraded (contract 5.2b, Role check).
+//
+// A stored held=false was decided for the four addresses of the NodeConfig
+// that was applied when it arrived. When the node applies a NodeConfig that
+// changes any of dns_bind_ip, dns_advertised_ip, free_bind_ip or
+// free_advertised_ip (wire.RoleAddrsChanged), it sets held=true on its own, at
+// once and on disk, and clears it only by a RoleHold{held:false} that arrives on
+// a stream after that config was applied. It never waits for the hub's
+// RoleHold{true}, which may be lost with the stream (S-r2-4).
+//
+// role_addrs_sha256 ties a decision to the addresses it was made for
+// (wire.RoleAddrsDigest of the NodeConfig the hub decided on). A held=false
+// carries it and the node clears its hold only when it equals the digest of the
+// NodeConfig it has applied, so a clear that was decided before an address edit
+// and arrives after it lifts nothing (S-r1-4). A held=true may leave it empty.
+message RoleHold {
+  bool held = 1;
+  bytes role_addrs_sha256 = 2;
 }
 
 message HeadNotice {
@@ -340,7 +362,13 @@ message NodeConfig {
   repeated Upstream upstreams = 9;
   repeated UpstreamGroup groups = 10;
   repeated ResolverRule rules = 11;
-  bytes proof_key = 12;
+  // D82: the proof code is withdrawn (contract 3.5), so no node holds a key.
+  // A node from before D82 refuses every NodeConfig without it (its validator
+  // wants 16 bytes), so it keeps its last policy until it is upgraded
+  // (contract 5.2b, Mixed versions). A D82 node drops any unknown field before
+  // it stores a config, so a key sent by an older hub never reaches a file.
+  reserved 12;
+  reserved "proof_key";
   bytes spool_public_key = 13;
   string xray_schema_version = 14;
   repeated XrayConfig xray_configs = 15;
@@ -349,6 +377,10 @@ message NodeConfig {
   repeated string probe_urls = 17; // 0 to 2
   string xray_fetch_version = 18;
   bytes block_root_epoch = 19; // empty or 8 bytes
+  // D82 (contract 5.2b): the node's third address, free Plain DNS only. Both
+  // empty when the node has none, both set otherwise.
+  bytes free_bind_ip = 20;
+  bytes free_advertised_ip = 21;
 }
 
 enum GrantWidth {

@@ -29,6 +29,9 @@ message EnrollRequest {
   bytes proxy_advertised_ip = 7;
   string os_release = 8;
   string node_version = 9;
+  // D82 (contract 5.2b): both empty or both set.
+  bytes free_bind_ip = 10;
+  bytes free_advertised_ip = 11;
 }
 
 message EnrollResponse {

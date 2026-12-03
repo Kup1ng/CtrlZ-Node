@@ -17,10 +17,6 @@ import (
 // (it runs on the query's goroutine). None of the messages holds a query name.
 type reporter struct{ sink *dnsrole.Sink }
 
-func (r reporter) Proof(p *hubv1.ProofObservation) {
-	r.sink.Outbound(&hubv1.NodeMessage{Body: &hubv1.NodeMessage_ProofObservation{ProofObservation: p}})
-}
-
 func (r reporter) LearnedIP(l *hubv1.LearnedIP) {
 	r.sink.Outbound(&hubv1.NodeMessage{Body: &hubv1.NodeMessage_LearnedIp{LearnedIp: l}})
 }

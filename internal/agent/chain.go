@@ -66,8 +66,7 @@ func (a *Agent) appliedHash() (h [32]byte) {
 
 // learnHead returns the latest verified head, asking the hub for a fresh one when
 // there is none yet or a HeadNotice named a seq above it. The notice is not trusted:
-// it only says that it is worth asking. Only the first head of a run feeds the
-// free-path facts, as before (SC 5.2a (c)).
+// it only says that it is worth asking.
 func (a *Agent) learnHead(ctx context.Context) (signedHead, error) {
 	if h := a.vhead; a.headLearned() && a.highHead.Load() <= h.seq {
 		return h, nil
@@ -77,7 +76,6 @@ func (a *Agent) learnHead(ctx context.Context) (signedHead, error) {
 		return signedHead{}, err
 	}
 	if !a.headLearned() {
-		a.facts.LearnHead(seq)
 		a.raiseHead(seq)
 		a.markHeadLearned()
 	}

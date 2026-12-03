@@ -4,10 +4,10 @@
 // The agent holds the hub link and the state; dns serves queries. Over this
 // socket the agent hands dns each new serving image, the zone table in use, the
 // facts that decide the free path (SC 5.2a (c)), the opened zone certificate keys
-// and the NodeConfig with its real proof_key, which lives in these two processes'
-// memory only. In the other direction dns sends its counters, its activity, its
-// resolve health and the three kinds of message an outside party can cause
-// (ProofObservation, LearnedIP, BlockUnblockRequest) for the agent to relay.
+// and the NodeConfig (without its Xray fragments), and the role-check hold (SC 5.2b). In
+// the other direction dns sends its counters, its activity, its resolve health and the
+// two kinds of message an outside party can cause (LearnedIP, BlockUnblockRequest) for
+// the agent to relay.
 //
 // Why a socket of our own rather than gRPC: the peer is another process of the
 // same binary, one reader and one writer, with a few kinds of message, and the
@@ -51,6 +51,7 @@ const (
 	TypeConfig      = "config"
 	TypeRevocations = "revocations"
 	TypeAcme        = "acme"
+	TypeRoleHold    = "role_hold"
 
 	TypeImageAck   = "image_ack"
 	TypeFreeCounts = "free_counts"
@@ -71,6 +72,7 @@ type Msg struct {
 	Config      *Config      `json:"config,omitempty"`
 	Revocations *Revocations `json:"revocations,omitempty"`
 	Acme        *Acme        `json:"acme,omitempty"`
+	RoleHold    *RoleHold    `json:"role_hold,omitempty"`
 
 	ImageAck   *ImageAck   `json:"image_ack,omitempty"`
 	FreeCounts *FreeCounts `json:"free_counts,omitempty"`
@@ -131,27 +133,26 @@ type Table struct {
 	DrainSince int64 `json:"drain_since,omitempty"`
 }
 
+// RoleHold is the state of the role check (SC 5.2b, Role check): while Held is true
+// both Plain listeners answer only the role TXT and REFUSED. The agent decides it
+// (the hub's RoleHold and its own rule for a NodeConfig that changes an address) and
+// writes it to disk before it tells dns, so a dns that restarts reads the same value.
+type RoleHold struct {
+	Held bool `json:"held"`
+}
+
 // Facts are the facts of the agent's run and the free DNS value in force. dns
 // decides the free path from them (SC 5.2a): (a) FreeSet && FreeEnabled &&
-// FreeVersion >= OffFloor, and (c) ServerTimeSeen && CaughtUpOnce && LagOK.
+// FreeVersion >= OffFloor, and (c) ServerTimeSeen. D82 removed caught_up_once and
+// the lag rule from (c): they kept the free path off until the node held current
+// claims, and the free path reads no claim now.
 type Facts struct {
 	ServerTimeSeen bool   `json:"st"`
-	CaughtUpOnce   bool   `json:"cu"`
-	LagOK          bool   `json:"lag"`
 	OffFloor       uint64 `json:"floor"`
 	FreeSet        bool   `json:"fset"`
 	FreeEnabled    bool   `json:"fon"`
 	FreeQPS        uint32 `json:"fqps"`
 	FreeVersion    uint64 `json:"fver"`
-	// AppliedSeq is the applied seq the facts above were judged at: it moves after the
-	// images of an Apply reached dns, not at each commit inside a batch, so a batch in
-	// progress does not turn the free path off. The agent commits it before the image
-	// swap, and the swap or dns's open of the image can fail, so
-	// dns serves from an image with a seq below it until the next one arrives. dns
-	// therefore counts the node as caught up only while the image it serves has at
-	// least this seq (SC 5.2a (c)); an image from a lost state has a higher seq and
-	// passes.
-	AppliedSeq uint64 `json:"applied,omitempty"`
 	// HubOffset is the seconds to add to the node's clock to get the hub's (8a.4
 	// Clock). Every expires_at the agent hands dns (revocations, ACME challenges) is
 	// in hub time, so dns must judge it with its own clock plus this, never with its
@@ -166,8 +167,10 @@ func (f Facts) FreeOn() bool {
 	return f.FreeSet && f.FreeEnabled && f.FreeVersion >= f.OffFloor
 }
 
-// FreeCaughtUp is (c): the three facts of the agent's run.
-func (f Facts) FreeCaughtUp() bool { return f.ServerTimeSeen && f.CaughtUpOnce && f.LagOK }
+// FreeCaughtUp is (c): a Control stream of the agent's run has delivered its first
+// ServerTime, so the off floor that (a) reads is current. The name stays because the
+// counter outcome not_caught_up means that this fact failed (SC 5.2b).
+func (f Facts) FreeCaughtUp() bool { return f.ServerTimeSeen }
 
 // FreeOK is the whole decision of (a) and (c) from one message.
 func (f Facts) FreeOK() bool { return f.FreeOn() && f.FreeCaughtUp() }
@@ -181,7 +184,7 @@ type ZoneKey struct {
 	NotAfter int64    `json:"na"`
 }
 
-// Config is the latest NodeConfig, marshalled, with its real proof_key.
+// Config is the latest NodeConfig, marshalled, without its Xray fragments.
 type Config struct {
 	NodeConfig []byte `json:"nc"`
 }
@@ -260,9 +263,12 @@ type Stats struct {
 	CacheHitPermille uint32   `json:"hit"`
 	Isolated         bool     `json:"iso"`
 	Upstreams        []Health `json:"up,omitempty"`
+	// FreeBindFailed says the FREE_IP listeners could not be opened (SC 5.2b): the
+	// address is not on the host or is taken. DNS_IP keeps serving; the agent alerts.
+	FreeBindFailed bool `json:"fbf,omitempty"`
 }
 
-// Outbound is a NodeMessage the agent relays to the hub: a ProofObservation, a
+// Outbound is a NodeMessage the agent relays to the hub: a
 // LearnedIP or a BlockUnblockRequest, marshalled as hubv1.NodeMessage. The agent
 // validates it again, so dns is not trusted to have.
 type Outbound struct {

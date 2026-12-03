@@ -144,6 +144,8 @@ DNS_BIND=
 DNS_ADV=
 PROXY_BIND=
 PROXY_ADV=
+FREE_BIND=
+FREE_ADV=
 FREE_OUT=
 PANEL_ADDRS=
 
@@ -161,6 +163,8 @@ while [ $# -gt 0 ]; do
 	--dns-advertised-ip) DNS_ADV=$2 ;;
 	--proxy-bind-ip) PROXY_BIND=$2 ;;
 	--proxy-advertised-ip) PROXY_ADV=$2 ;;
+	--free-bind-ip) FREE_BIND=$2 ;;
+	--free-advertised-ip) FREE_ADV=$2 ;;
 	--free-outgoing-ip) FREE_OUT=$2 ;;
 	--panel-addrs) PANEL_ADDRS=$2 ;;
 	*) die "unknown option" ;;
@@ -194,6 +198,7 @@ check_addrs() {
 	_v=$1
 	shift
 	set -- "$DNS_BIND" "$DNS_ADV" "$PROXY_BIND" "$PROXY_ADV"
+	[ -z "$FREE_BIND" ] || set -- "$@" "$FREE_BIND" "$FREE_ADV"
 	[ -z "$FREE_OUT" ] || set -- "$@" "$FREE_OUT"
 	if [ -n "$PANEL_ADDRS" ]; then
 		_ifs=$IFS
@@ -203,7 +208,7 @@ check_addrs() {
 		set -- "$@" $PANEL_ADDRS
 		IFS=$_ifs
 	fi
-	"$_v" addr "$@" || die 'an address is not one the node can run with (--dns-bind-ip, --dns-advertised-ip, --proxy-bind-ip, --proxy-advertised-ip, --free-outgoing-ip, --panel-addrs)'
+	"$_v" addr "$@" || die 'an address is not one the node can run with (--dns-bind-ip, --dns-advertised-ip, --proxy-bind-ip, --proxy-advertised-ip, --free-bind-ip, --free-advertised-ip, --free-outgoing-ip, --panel-addrs)'
 }
 
 if [ "$MODE" = install ]; then
@@ -217,6 +222,13 @@ if [ "$MODE" = install ]; then
 	for a in "$DNS_BIND" "$DNS_ADV" "$PROXY_BIND" "$PROXY_ADV"; do
 		is_ip "$a" || die 'the four addresses must be IP addresses'
 	done
+	# D82: the third address is both or neither, and no other role's address (see node.sh).
+	if [ -n "$FREE_BIND" ] || [ -n "$FREE_ADV" ]; then
+		[ -n "$FREE_BIND" ] && [ -n "$FREE_ADV" ] || die '--free-bind-ip and --free-advertised-ip are given together or not at all'
+		is_ip "$FREE_BIND" && is_ip "$FREE_ADV" || die 'the free addresses must be IP addresses'
+		[ "$FREE_BIND" != "$DNS_BIND" ] && [ "$FREE_BIND" != "$PROXY_BIND" ] && [ "$FREE_ADV" != "$DNS_ADV" ] && [ "$FREE_ADV" != "$PROXY_ADV" ] || die 'a free address equals a dns or proxy address'
+		[ "$FREE_OUT" != "$FREE_BIND" ] && [ "$FREE_OUT" != "$FREE_ADV" ] || die '--free-outgoing-ip is a free address'
+	fi
 	[ -z "$FREE_OUT" ] || is_ip "$FREE_OUT" || die 'bad --free-outgoing-ip'
 	case $PANEL_ADDRS in *[!0-9a-fA-F:.,]*) die 'bad --panel-addrs' ;; esac
 	# The staged verifier is the one node.sh checked against the manifest and its stamped
@@ -554,6 +566,7 @@ dns_advertised_ip=$DNS_ADV
 proxy_bind_ip=$PROXY_BIND
 proxy_advertised_ip=$PROXY_ADV
 EOF
+	[ -z "$FREE_BIND" ] || printf 'free_bind_ip=%s\nfree_advertised_ip=%s\n' "$FREE_BIND" "$FREE_ADV" >>/etc/ctrlz/agent.conf.new
 	[ -z "$FREE_OUT" ] || printf 'free_outgoing_interface=%s\n' "$FREE_OUT" >>/etc/ctrlz/agent.conf.new
 	[ -z "$PANEL_ADDRS" ] || printf 'panel_addrs=%s\n' "$PANEL_ADDRS" >>/etc/ctrlz/agent.conf.new
 	chmod 0644 /etc/ctrlz/agent.conf.new

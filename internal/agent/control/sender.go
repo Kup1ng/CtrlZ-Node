@@ -10,16 +10,15 @@ import (
 // Outbound limits (p4-nodes 5.7, SC 8a.11 L10, D31).
 const (
 	// OutsideQueueMax is the queue of messages an outside party can cause:
-	// ProofObservation, LearnedIP and BlockUnblockRequest.
+	// LearnedIP and BlockUnblockRequest.
 	OutsideQueueMax = 256
 	// OutsideMinGap paces them to at most 20 a second.
 	OutsideMinGap = 50 * time.Millisecond
 	// OutsideDedupe is the window in which a repeat of the same (label or
 	// endpoint, source, protocol) is dropped.
 	OutsideDedupe = 60 * time.Second
-	// OutsideMaxAge is how long a queued outside message may wait. A proof
-	// challenge lives ten minutes and the hub refuses an observation older than an
-	// hour, so a message that waited out a long outage is of no use.
+	// OutsideMaxAge is how long a queued outside message may wait: a message that waited
+	// out a long outage is of no use.
 	OutsideMaxAge = 5 * time.Minute
 	// ReportQueueMax is the queue of the node's own answers to the hub
 	// (ApplyResult, QuarantineReport, RevocationAck, AcmeAck).
@@ -78,9 +77,6 @@ func (s *sender) Report(m *hubv1.NodeMessage) {
 // outsideKey names what makes two messages "the same" for the 60 s rule.
 func outsideKey(m *hubv1.NodeMessage) string {
 	switch b := m.Body.(type) {
-	case *hubv1.NodeMessage_ProofObservation:
-		p := b.ProofObservation
-		return "p|" + p.Label + "|" + string(p.SourceIp) + "|" + p.Protocol.String()
 	case *hubv1.NodeMessage_LearnedIp:
 		l := b.LearnedIp
 		return "l|" + string(l.EndpointId) + "|" + string(l.SourceIp) + "|" + l.Protocol.String()

@@ -46,7 +46,6 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/fsx"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/image"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/nodecfg"
-	"github.com/Kup1ng/CtrlZ-Node/internal/store/storetest"
 )
 
 type freeCountKey struct {
@@ -70,10 +69,10 @@ func (l *joinLab) counted(k freeCountKey) uint64 {
 	return l.counts[k]
 }
 
-// freeFacts is what the agent says while the free path is on at applied seq seq.
-func freeFacts(seq uint64) *sock.Facts {
-	return &sock.Facts{ServerTimeSeen: true, CaughtUpOnce: true, LagOK: true, FreeSet: true, FreeEnabled: true,
-		FreeQPS: 100000, FreeVersion: 1, AppliedSeq: seq}
+// freeFacts is what the agent says while the free path is on.
+func freeFacts() *sock.Facts {
+	return &sock.Facts{ServerTimeSeen: true, FreeSet: true, FreeEnabled: true,
+		FreeQPS: 100000, FreeVersion: 1}
 }
 
 // startJoinLab starts the role with the query path joined. base is the first
@@ -119,7 +118,9 @@ func startJoinLab(t *testing.T, firstPort int, localUnbound string, free querypa
 	go l.srv.Serve(ctx)
 	l.publishConfig(base)
 	_ = l.srv.Publish(&sock.Msg{Type: sock.TypeImage, Image: &sock.Image{Name: name}})
-	_ = l.srv.Publish(&sock.Msg{Type: sock.TypeFacts, Facts: freeFacts(1)})
+	_ = l.srv.Publish(&sock.Msg{Type: sock.TypeFacts, Facts: freeFacts()})
+	// A config with a free_bind_ip starts held; the lab has no hub, so it says "not held".
+	_ = l.srv.Publish(&sock.Msg{Type: sock.TypeRoleHold, RoleHold: &sock.RoleHold{}})
 
 	ready := make(chan struct{})
 	done := make(chan error, 1)
@@ -148,11 +149,11 @@ func (l *joinLab) publishConfig(c *hubv1.NodeConfig) {
 	_ = l.srv.Publish(&sock.Msg{Type: sock.TypeConfig, Config: &sock.Config{NodeConfig: b}})
 }
 
-// ask is a free query over Plain TCP from the source 127.0.0.9, which no claim and no
-// node address covers.
+// ask is a free query over Plain TCP to FREE_IP from the source 127.0.0.9, which no claim
+// and no node address covers.
 func (l *joinLab) ask(name string, rd bool) (*dns.Msg, error) {
 	d := &net.Dialer{Timeout: 3 * time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP("127.0.0.9")}}
-	cn, err := d.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(l.ports.DNS))))
+	cn, err := d.Dial("tcp", net.JoinHostPort(freeBindAddr, strconv.Itoa(int(l.ports.DNS))))
 	if err != nil {
 		return nil, err
 	}
@@ -226,7 +227,7 @@ func upstreamRow(id byte, addr string, timeoutMs uint32) *hubv1.Upstream {
 }
 
 func labConfig(t *testing.T, version uint64, mode commonv1.ResolveMode, ups ...*hubv1.Upstream) *hubv1.NodeConfig {
-	return nodeConfig(version, storetest.RandomSecret(t, 32), mode, ups...)
+	return freeNodeConfig(version, mode, ups...)
 }
 
 // The Count seam: a free query through the Join reaches the sink with its protocol,
@@ -253,7 +254,7 @@ func TestFreeJoinCountsEveryOutcome(t *testing.T) {
 	}
 
 	// The facts say the free path is off: REFUSED, counted as off.
-	off := freeFacts(1)
+	off := freeFacts()
 	off.FreeEnabled = false
 	_ = l.srv.Publish(&sock.Msg{Type: sock.TypeFacts, Facts: off})
 	eventually(t, 10*time.Second, "REFUSED and counted off", func() bool {
@@ -261,28 +262,6 @@ func TestFreeJoinCountsEveryOutcome(t *testing.T) {
 		return err == nil && r.Rcode == dns.RcodeRefused &&
 			l.counted(freeCountKey{commonv1.Protocol_PROTOCOL_TCP, telemetryv1.FreeOutcome_FREE_OUTCOME_OFF, uint32(dns.RcodeRefused)}) >= 1
 	})
-}
-
-// p4n-MD-r1-4 at the join: the agent's facts say applied seq 2 while dns serves the
-// image of seq 1 (the swap or the open failed), and the free path stays REFUSED,
-// counted as not caught up, instead of answering a tenant's device as a stranger.
-func TestFreeJoinWaitsForTheImageOfTheAppliedSeq(t *testing.T) {
-	local := newFakeUnbound(t, "127.0.0.1", 0, ipV1)
-	free := newFakeUnbound(t, "127.0.0.1", 0, ipFree)
-	l := startJoinLab(t, 5383, local.addr, querypath.FreeOptions{Unbound: netip.MustParseAddrPort(free.addr)}, labConfig(t, 1, commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE))
-	eventually(t, 30*time.Second, "a free answer at seq 1", func() bool {
-		r, err := l.ask("seq-one.example.net", true)
-		return err == nil && hasA(r, ipFree)
-	})
-	_ = l.srv.Publish(&sock.Msg{Type: sock.TypeFacts, Facts: freeFacts(2)})
-	notCaught := freeCountKey{commonv1.Protocol_PROTOCOL_TCP, telemetryv1.FreeOutcome_FREE_OUTCOME_NOT_CAUGHT_UP, uint32(dns.RcodeRefused)}
-	eventually(t, 10*time.Second, "REFUSED while the image is behind", func() bool {
-		r, err := l.ask("seq-two.example.net", true)
-		return err == nil && r.Rcode == dns.RcodeRefused && l.counted(notCaught) >= 1
-	})
-	if free.asked("seq-two.example.net") != 0 {
-		t.Fatal("a free query was looked up while dns served an image behind the applied seq")
-	}
 }
 
 // The swap and purge seam: a NodeConfig that changes the resolve part swaps the free
@@ -365,7 +344,7 @@ func TestFreeJoinRefusesWhenTheUpstreamPoolIsFull(t *testing.T) {
 		}
 	})
 	for c := 0; c < fillConns; c++ {
-		cn, err := d.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(l.ports.DNS))))
+		cn, err := d.Dial("tcp", net.JoinHostPort(freeBindAddr, strconv.Itoa(int(l.ports.DNS))))
 		if err != nil {
 			t.Fatal(err)
 		}

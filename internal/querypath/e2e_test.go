@@ -52,6 +52,7 @@ import (
 	signv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/sign/v1"
 	"github.com/Kup1ng/CtrlZ-Shared/identity"
 	"github.com/Kup1ng/CtrlZ-Shared/rules"
+	"github.com/Kup1ng/CtrlZ-Shared/wire"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/alert"
@@ -337,10 +338,27 @@ func headNotice(seq uint64) *hubv1.HubMessage {
 	return &hubv1.HubMessage{Body: &hubv1.HubMessage_HeadNotice{HeadNotice: &hubv1.HeadNotice{Seq: seq, Class: commonv1.EntryClass_ENTRY_CLASS_POLICY}}}
 }
 
-func nodeConfig(version uint64, key []byte, mode commonv1.ResolveMode, ups ...*hubv1.Upstream) *hubv1.NodeConfig {
+// freeBindAddr is the FREE_IP of the nodes of the tests that have one (a second loopback
+// address, on the same ports as DNS_IP).
+const freeBindAddr = "127.0.0.254"
+
+// freeNodeConfig is nodeConfig with a third address (D82, SC 5.2b). A node with a
+// free_bind_ip starts held until the hub's RoleHold clears it (clearRoleMsg).
+func freeNodeConfig(version uint64, mode commonv1.ResolveMode, ups ...*hubv1.Upstream) *hubv1.NodeConfig {
+	c := nodeConfig(version, mode, ups...)
+	c.FreeBindIp, c.FreeAdvertisedIp = []byte{127, 0, 0, 254}, []byte{8, 8, 2, 2}
+	return c
+}
+
+// clearRoleMsg is the hub's RoleHold{held:false} for the addresses of c.
+func clearRoleMsg(c *hubv1.NodeConfig) *hubv1.HubMessage {
+	return &hubv1.HubMessage{Body: &hubv1.HubMessage_RoleHold{RoleHold: &hubv1.RoleHold{RoleAddrsSha256: wire.RoleAddrsDigest(c)}}}
+}
+
+func nodeConfig(version uint64, mode commonv1.ResolveMode, ups ...*hubv1.Upstream) *hubv1.NodeConfig {
 	return &hubv1.NodeConfig{
 		Version: version, DnsBindIp: []byte{127, 0, 0, 1}, DnsAdvertisedIp: []byte{8, 8, 8, 8}, ProxyBindIp: []byte{127, 0, 0, 1}, ProxyAdvertisedIp: []byte{8, 8, 4, 4},
-		Zones: []string{zoneName}, PanelHostnames: []string{"panel.example.net"}, Mode: mode, ProofKey: key, Upstreams: ups,
+		Zones: []string{zoneName}, PanelHostnames: []string{"panel.example.net"}, Mode: mode, Upstreams: ups,
 	}
 }
 
@@ -452,6 +470,15 @@ func (n *node) addEntry(blobs [][]byte, ent *policyv1.ConfigEntry) uint64 {
 type clients struct {
 	n    *node
 	zone string
+	// onFree sends the Plain clients to the FREE_IP listener of the node.
+	onFree bool
+}
+
+// free is c with its Plain clients on FREE_IP.
+func (c *clients) free() *clients {
+	f := *c
+	f.onFree = true
+	return &f
 }
 
 func (c *clients) tlsConf(sni string, alpn ...string) *tls.Config {
@@ -465,6 +492,9 @@ func (c *clients) addr(t listen.Transport) string {
 		p = c.n.ports.TLS
 	case listen.DoH, listen.DoH3:
 		p = c.n.ports.HTTPS
+	}
+	if c.onFree && (t == listen.UDP || t == listen.TCP) {
+		return fmt.Sprintf("%s:%d", freeBindAddr, p)
 	}
 	return fmt.Sprintf("127.0.0.1:%d", p)
 }

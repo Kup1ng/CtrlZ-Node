@@ -53,6 +53,7 @@ import (
 
 	"github.com/Kup1ng/CtrlZ-Shared/enrollproof"
 	enrollv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/enroll/v1"
+	"github.com/Kup1ng/CtrlZ-Shared/wire"
 )
 
 // File names under keys/ (p4-nodes 7.2).
@@ -106,6 +107,9 @@ type Config struct {
 	NodeCAPEM []byte
 	// The four addresses of agent.conf.
 	DNSBind, DNSAdvertised, ProxyBind, ProxyAdvertised netip.Addr
+	// FreeBind and FreeAdvertised are the node's optional third address (D82, SC 5.2b):
+	// both set or both invalid, which the install script and agent.conf also insist on.
+	FreeBind, FreeAdvertised netip.Addr
 	// Hostname, OSRelease and NodeVersion go to the hub as given (printable ASCII).
 	Hostname, OSRelease, NodeVersion string
 
@@ -215,6 +219,21 @@ func (c *Config) baseRequest() (*enrollv1.EnrollRequest, error) {
 		}
 		*a.dst = ip.AsSlice()
 	}
+	if c.FreeBind.IsValid() != c.FreeAdvertised.IsValid() {
+		return nil, errBadAddress
+	}
+	if c.FreeBind.IsValid() {
+		fb, fa := c.FreeBind.Unmap(), c.FreeAdvertised.Unmap()
+		if fb.IsUnspecified() || fb.IsMulticast() || fa.IsUnspecified() || fa.IsMulticast() {
+			return nil, errBadAddress
+		}
+		r.FreeBindIp, r.FreeAdvertisedIp = fb.AsSlice(), fa.AsSlice()
+		// The hub applies the whole rule too (wire.ValidateEnrollFreeAddrs); the node
+		// refuses what it knows it would be refused for before it spends its token.
+		if wire.ValidateEnrollFreeAddrs(r) != nil {
+			return nil, errBadAddress
+		}
+	}
 	return r, nil
 }
 
@@ -277,6 +296,7 @@ func (c *Config) start(ctx context.Context, client enrollv1.EnrollmentClient, re
 	r := &enrollv1.EnrollRequest{
 		Token: token, CsrDer: csr, Hostname: req.Hostname, OsRelease: req.OsRelease, NodeVersion: req.NodeVersion,
 		DnsBindIp: req.DnsBindIp, DnsAdvertisedIp: req.DnsAdvertisedIp, ProxyBindIp: req.ProxyBindIp, ProxyAdvertisedIp: req.ProxyAdvertisedIp,
+		FreeBindIp: req.FreeBindIp, FreeAdvertisedIp: req.FreeAdvertisedIp,
 	}
 	cctx, cancel := context.WithTimeout(ctx, c.CallTimeout)
 	resp, err := client.Enroll(cctx, r)
@@ -315,6 +335,9 @@ func (c *Config) announce(fp string) {
 	fmt.Fprintf(c.Out, "ctrlz-enroll: key fingerprint (SHA-256 of the public key) %s\n", fp)
 	fmt.Fprintf(c.Out, "ctrlz-enroll: dns_bind_ip=%s dns_advertised_ip=%s proxy_bind_ip=%s proxy_advertised_ip=%s\n",
 		c.DNSBind.Unmap(), c.DNSAdvertised.Unmap(), c.ProxyBind.Unmap(), c.ProxyAdvertised.Unmap())
+	if c.FreeBind.IsValid() {
+		fmt.Fprintf(c.Out, "ctrlz-enroll: free_bind_ip=%s free_advertised_ip=%s\n", c.FreeBind.Unmap(), c.FreeAdvertised.Unmap())
+	}
 	fmt.Fprintln(c.Out, "ctrlz-enroll: compare them with the admin page, then confirm and approve this node there")
 }
 

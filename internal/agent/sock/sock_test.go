@@ -343,14 +343,12 @@ func TestClientReconnectsAndSendsWhileUp(t *testing.T) {
 }
 
 func TestFactsFreeOK(t *testing.T) {
-	f := Facts{ServerTimeSeen: true, CaughtUpOnce: true, LagOK: true, FreeSet: true, FreeEnabled: true, FreeVersion: 10, OffFloor: 10}
+	f := Facts{ServerTimeSeen: true, FreeSet: true, FreeEnabled: true, FreeVersion: 10, OffFloor: 10}
 	if !f.FreeOK() {
 		t.Fatal("all hold")
 	}
 	for name, mut := range map[string]func(*Facts){
 		"no server time":  func(f *Facts) { f.ServerTimeSeen = false },
-		"not caught up":   func(f *Facts) { f.CaughtUpOnce = false },
-		"lagging":         func(f *Facts) { f.LagOK = false },
 		"no value":        func(f *Facts) { f.FreeSet = false },
 		"disabled":        func(f *Facts) { f.FreeEnabled = false },
 		"under the floor": func(f *Facts) { f.OffFloor = 11 },
@@ -442,7 +440,7 @@ func TestSecondCloseWaitsForTheFirst(t *testing.T) {
 // FreeOn is (a) and FreeCaughtUp is (c): the free path's counters name the first
 // that fails, so each must move with its own facts only.
 func TestFactsFreeGateParts(t *testing.T) {
-	f := Facts{ServerTimeSeen: true, CaughtUpOnce: true, LagOK: true, FreeSet: true, FreeEnabled: true, FreeVersion: 10, OffFloor: 10}
+	f := Facts{ServerTimeSeen: true, FreeSet: true, FreeEnabled: true, FreeVersion: 10, OffFloor: 10}
 	if !f.FreeOn() || !f.FreeCaughtUp() {
 		t.Fatal("all hold")
 	}
@@ -454,8 +452,6 @@ func TestFactsFreeGateParts(t *testing.T) {
 		"disabled":        {func(f *Facts) { f.FreeEnabled = false }, false, true},
 		"under the floor": {func(f *Facts) { f.OffFloor = 11 }, false, true},
 		"no server time":  {func(f *Facts) { f.ServerTimeSeen = false }, true, false},
-		"not caught up":   {func(f *Facts) { f.CaughtUpOnce = false }, true, false},
-		"lagging":         {func(f *Facts) { f.LagOK = false }, true, false},
 	} {
 		g := f
 		c.mut(&g)

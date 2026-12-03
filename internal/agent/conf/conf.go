@@ -1,5 +1,6 @@
 // Package conf reads /etc/ctrlz/agent.conf, the file the install script writes
-// as root (p4-nodes 7.2, 4.2): the hub's address and the four enrolled addresses.
+// as root (p4-nodes 7.2, 4.2): the hub's address and the four enrolled addresses,
+// and from D82 the two optional free addresses.
 //
 // The format is lines of key=value; blank lines and lines starting with # are
 // ignored. nodecfg.ReadBindIP reads dns_bind_ip from the same file with the same
@@ -30,6 +31,10 @@ type Agent struct {
 	// enrolled addresses (4.2 step 3). Only the DNS ones are read by the agent in P4.
 	DNSBindIP, DNSAdvertisedIP     netip.Addr
 	ProxyBindIP, ProxyAdvertisedIP netip.Addr
+	// FreeBindIP and FreeAdvertisedIP are the optional third address of the node (D82,
+	// SC 5.2b): both set or both invalid. The NodeConfig carries them afterwards; these
+	// are what the enrolment sends and what the node serves from before it has a config.
+	FreeBindIP, FreeAdvertisedIP netip.Addr
 	// FreeOutgoingInterface is the T-561 option: an address of the host in another
 	// /24 that the free Unbound sends from. Optional.
 	FreeOutgoingInterface netip.Addr
@@ -122,6 +127,10 @@ func Parse(r io.Reader) (Agent, error) {
 			err = addr(&out.ProxyBindIP)
 		case "proxy_advertised_ip":
 			err = addr(&out.ProxyAdvertisedIP)
+		case "free_bind_ip":
+			err = addr(&out.FreeBindIP)
+		case "free_advertised_ip":
+			err = addr(&out.FreeAdvertisedIP)
 		case "free_outgoing_interface":
 			err = addr(&out.FreeOutgoingInterface)
 		case "panel_addrs":
@@ -147,6 +156,23 @@ func Parse(r io.Reader) (Agent, error) {
 	}
 	if !out.DNSBindIP.IsValid() {
 		return Agent{}, errors.New("conf: dns_bind_ip is missing")
+	}
+	if out.FreeBindIP.IsValid() != out.FreeAdvertisedIP.IsValid() {
+		return Agent{}, errors.New("conf: free_bind_ip and free_advertised_ip are set together or not at all")
+	}
+	if out.FreeBindIP.IsValid() {
+		// The node tells a free query from an identified one by the address it arrived on,
+		// so a free address that is a DNS or proxy address would mix the two paths (SC 5.2b,
+		// Bind addresses). The hub refuses it too; this is the node's own door.
+		if out.FreeBindIP == out.DNSBindIP || out.FreeBindIP == out.ProxyBindIP ||
+			out.FreeAdvertisedIP == out.DNSAdvertisedIP || out.FreeAdvertisedIP == out.ProxyAdvertisedIP {
+			return Agent{}, errors.New("conf: a free address equals a dns or proxy address")
+		}
+	}
+	if o := out.FreeOutgoingInterface; o.IsValid() && (o == out.FreeBindIP || o == out.FreeAdvertisedIP) {
+		// The free Unbound would send from FREE_IP, and the table drops every packet to
+		// FREE_IP except port 53, so every reply it waits for would be dropped (SC 5.2b).
+		return Agent{}, errors.New("conf: free_outgoing_interface is a free address")
 	}
 	return out, nil
 }

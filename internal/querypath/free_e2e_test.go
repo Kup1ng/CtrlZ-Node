@@ -86,17 +86,21 @@ func TestFreeDNSThroughTheRealNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = s.Send(serverTime())
-	_ = s.Send(nodeConfigMsg(nodeConfig(1, storetest.RandomSecret(t, 32), commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE)))
+	cfg1 := freeNodeConfig(1, commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE)
+	_ = s.Send(nodeConfigMsg(cfg1))
 	_ = s.Send(headNotice(1))
 	if _, err := s.Wait(60*time.Second, func(m *hubv1.NodeMessage) bool { return m.GetApplyResult().GetSeq() == 1 && m.GetApplyResult().Ok }); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, 30*time.Second, "the NodeConfig", func() bool { return lastNodeVersion(s) == 1 })
+	// A node with a third address starts held; the hub's RoleHold for its addresses ends it.
+	_ = s.Send(clearRoleMsg(cfg1))
 	_ = s.Send(n.certBundleMsg())
 	eventually(t, 30*time.Second, "the zone key", func() bool { return n.keyFiles() >= 1 })
 
 	n.startFreeDNS(idU.addr, freeU.addr)
 	c := &clients{n: n}
+	fc := c.free()               // the FREE_IP listener: free queries go here, never to DNS_IP
 	const stranger = "127.0.0.9" // no claim, not a node
 
 	ask := func(f func() (*dns.Msg, error)) *dns.Msg {
@@ -107,15 +111,19 @@ func TestFreeDNSThroughTheRealNode(t *testing.T) {
 		return r
 	}
 	tcp := func(name string) *dns.Msg {
-		return ask(func() (*dns.Msg, error) { return c.tcp(stranger, q(name, dns.TypeA)) })
+		return ask(func() (*dns.Msg, error) { return fc.tcp(stranger, q(name, dns.TypeA)) })
 	}
 
 	// 1. A stranger on Plain DNS is answered once the agent's facts say so, and by the
 	// free Unbound alone.
 	eventually(t, 90*time.Second, "a free answer over TCP", func() bool {
-		r, err := c.tcp(stranger, q("free-one.example.net", dns.TypeA))
+		r, err := fc.tcp(stranger, q("free-one.example.net", dns.TypeA))
 		return err == nil && hasA(r, ipFree)
 	})
+	// The same stranger on DNS_IP is REFUSED and asks nobody (SC 5.2b): no free path there.
+	if r, err := c.tcp(stranger, q("free-dnsip.example.net", dns.TypeA)); err != nil || r.Rcode != dns.RcodeRefused || freeU.asked("free-dnsip.example.net") != 0 {
+		t.Fatalf("a stranger on DNS_IP: %v %v", r, err)
+	}
 	if idU.asked("free-one.example.net") != 0 {
 		t.Fatal("a free query reached the identified Unbound")
 	}
@@ -132,10 +140,10 @@ func TestFreeDNSThroughTheRealNode(t *testing.T) {
 
 	// 2. UDP: a source with no cookie gets an answer inside its share, and a source
 	// with a valid server cookie is answered too.
-	if r, err := c.udp(stranger, q("free-two.example.net", dns.TypeA)); err != nil || (!hasA(r, ipFree) && !r.Truncated) {
+	if r, err := fc.udp(stranger, q("free-two.example.net", dns.TypeA)); err != nil || (!hasA(r, ipFree) && !r.Truncated) {
 		t.Fatalf("udp: %v %v", r, err)
 	}
-	if r, err := c.udpCookie(stranger, q("free-three.example.net", dns.TypeA)); err != nil || !hasA(r, ipFree) {
+	if r, err := fc.udpCookie(stranger, q("free-three.example.net", dns.TypeA)); err != nil || !hasA(r, ipFree) {
 		t.Fatalf("udp with a cookie: %v %v", r, err)
 	}
 
@@ -143,7 +151,7 @@ func TestFreeDNSThroughTheRealNode(t *testing.T) {
 	before := freeU.count.Load()
 	m := q("free-rd0.example.net", dns.TypeA)
 	m.RecursionDesired = false
-	if r := ask(func() (*dns.Msg, error) { return c.tcp(stranger, m) }); r.Rcode != dns.RcodeRefused || freeU.count.Load() != before {
+	if r := ask(func() (*dns.Msg, error) { return fc.tcp(stranger, m) }); r.Rcode != dns.RcodeRefused || freeU.count.Load() != before {
 		t.Fatalf("rd0: %d, free Unbound asked %d times", r.Rcode, freeU.count.Load()-before)
 	}
 
@@ -157,7 +165,7 @@ func TestFreeDNSThroughTheRealNode(t *testing.T) {
 	n.addEntry(nil, &policyv1.ConfigEntry{FreeDns: &policyv1.FreeDns{Enabled: true, Qps: 1000, Version: 7}})
 	_ = s.Send(headNotice(2))
 	eventually(t, 60*time.Second, "free DNS back on at version 7", func() bool {
-		r, err := c.tcp(stranger, q("free-five.example.net", dns.TypeA))
+		r, err := fc.tcp(stranger, q("free-five.example.net", dns.TypeA))
 		return err == nil && hasA(r, ipFree)
 	})
 

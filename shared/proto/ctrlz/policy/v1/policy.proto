@@ -159,6 +159,10 @@ message PairTable {
 //
 // slot, 1 to 4, is nodes.slot and names the node's name server ns<slot>
 // (contract 8a.3).
+//
+// free_ip is the node's free_advertised_ip (D82, contract 5.2b), served for free
+// Plain DNS only, and empty when the node has none. Its bind address never enters
+// the table, as for the other two.
 message NodeEntry {
   bytes node_id = 1;
   bytes dns_ip = 2;
@@ -167,6 +171,7 @@ message NodeEntry {
   bool proxy_blocked = 5;
   bool dns_withdrawn = 6;
   uint32 slot = 7;
+  bytes free_ip = 8;
 }
 
 // primary is the address advertised to hostname clients. fallback is advertised

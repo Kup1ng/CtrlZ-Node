@@ -14,7 +14,6 @@ import (
 // hub, on a message a node sent. A node never reports a failure of these, so
 // they never travel in QuarantineReport.section and may be longer.
 var hubOnlySections = map[string]bool{
-	"proof_observation":     true,
 	"quarantine_report":     true,
 	"block_unblock_request": true,
 	"block_key_request":     true,

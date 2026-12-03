@@ -81,3 +81,31 @@ func TestAgreesWithNodecfgReadBindIP(t *testing.T) {
 		t.Fatalf("%v %v %v %v", ip, a.DNSBindIP, err, err2)
 	}
 }
+
+// D82: the optional third address is both keys or neither, differs from the node's other
+// roles, and the free Unbound's outgoing interface may not be it.
+func TestFreeAddresses(t *testing.T) {
+	a, err := Parse(strings.NewReader(good + "free_bind_ip=10.0.0.7\nfree_advertised_ip=203.0.114.11\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.FreeBindIP != netip.MustParseAddr("10.0.0.7") || a.FreeAdvertisedIP != netip.MustParseAddr("203.0.114.11") {
+		t.Errorf("%+v", a)
+	}
+	if a, err = Parse(strings.NewReader(good)); err != nil || a.FreeBindIP.IsValid() || a.FreeAdvertisedIP.IsValid() {
+		t.Errorf("no free pair: %+v %v", a, err)
+	}
+	for name, extra := range map[string]string{
+		"bind alone":              "free_bind_ip=10.0.0.7\n",
+		"advertised alone":        "free_advertised_ip=203.0.114.11\n",
+		"bind is dns bind":        "free_bind_ip=10.0.0.5\nfree_advertised_ip=203.0.114.11\n",
+		"advertised is proxy adv": "free_bind_ip=10.0.0.7\nfree_advertised_ip=203.0.114.10\n",
+		"unspecified":             "free_bind_ip=0.0.0.0\nfree_advertised_ip=203.0.114.11\n",
+		"outgoing is free bind":   "free_bind_ip=198.51.101.7\nfree_advertised_ip=203.0.114.11\n",
+		"outgoing is free adv":    "free_bind_ip=10.0.0.7\nfree_advertised_ip=198.51.101.7\n",
+	} {
+		if _, err := Parse(strings.NewReader(good + extra)); err == nil {
+			t.Errorf("%s: parsed", name)
+		}
+	}
+}

@@ -70,7 +70,6 @@ type world struct {
 	res      *policy.Resolver
 	profile  map[string][32]byte
 	clock    atomic.Int64 // unix nanoseconds, 0 means the real clock
-	proof    []byte
 	settings *Settings
 }
 
@@ -266,10 +265,9 @@ func newWorldTuned(t testing.TB, tune func(in *image.Input, put func(name string
 		t.Fatal(err)
 	}
 	w.h = h2
-	w.proof = bytes.Repeat([]byte{0x5a}, 32)
 	zones := []names.Name{names.MustString(testZone)}
 	panel := []names.Name{names.MustString("panel.example.org"), names.MustString("admin.example.org")}
-	w.settings = NewSettings(zones, panel, netip.MustParseAddr(selfDNSIP), w.proof, false)
+	w.settings = NewSettings(zones, panel, netip.MustParseAddr(selfDNSIP), false)
 	w.h.SetSettings(w.settings)
 	w.h.SetImage(w.img)
 	// The agent, not the image, says which table is in use (SC 8a.5): a test world
@@ -317,6 +315,8 @@ type qopt struct {
 	do, cd    bool
 	edns      bool
 	cookie    bool
+	// free sends the query to the FREE_IP listener (listen.Request.Free).
+	free bool
 }
 
 func (w *world) call(o qopt, name string, qt uint16) listen.Reply {
@@ -344,7 +344,7 @@ func (w *world) callMsg(o qopt, m *dns.Msg) listen.Reply {
 	if o.validated != nil {
 		v = *o.validated
 	}
-	req := &listen.Request{Msg: m, Transport: o.t, Source: netip.AddrPortFrom(netip.MustParseAddr(o.src), 40000), Validated: v, SNI: o.sni, HTTP: o.http}
+	req := &listen.Request{Msg: m, Transport: o.t, Source: netip.AddrPortFrom(netip.MustParseAddr(o.src), 40000), Validated: v, SNI: o.sni, HTTP: o.http, Free: o.free}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return w.h.ServeDNS(ctx, req)

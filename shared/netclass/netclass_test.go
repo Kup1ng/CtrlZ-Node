@@ -33,3 +33,58 @@ func TestClassOf(t *testing.T) {
 		t.Error("invalid address")
 	}
 }
+
+func TestEmbedsIPv4(t *testing.T) {
+	for s, want := range map[string]bool{
+		"5.160.0.3": false, "2a00:1450::1": false, "2001:db8::1": false,
+		"::ffff:5.160.0.3": true, "64:ff9b::5a0:3": true, "::5a0:3": true,
+		"2002:5a0:3::1": true, "2001:0:5a0:3::fa5f:fffb": true, "::1": true, // ::/96 is an embedding prefix
+	} {
+		if got := EmbedsIPv4(netip.MustParseAddr(s)); got != want {
+			t.Errorf("EmbedsIPv4(%s) = %v, want %v", s, got, want)
+		}
+	}
+}
+
+func TestEmbeddedV4(t *testing.T) {
+	for s, want := range map[string][]string{
+		"5.160.0.3": nil, "2a00:1450::1": nil,
+		"::ffff:5.160.0.3": {"5.160.0.3"}, "64:ff9b::5a0:3": {"5.160.0.3"}, "2002:5a0:3::1": {"5.160.0.3"},
+		"2001:0:5a0:3::fa5f:fffb": {"5.160.0.3", "5.160.0.4"},
+	} {
+		got := EmbeddedV4(netip.MustParseAddr(s))
+		if len(got) != len(want) {
+			t.Errorf("EmbeddedV4(%s) = %v, want %v", s, got, want)
+			continue
+		}
+		for i := range got {
+			if got[i] != netip.MustParseAddr(want[i]) {
+				t.Errorf("EmbeddedV4(%s)[%d] = %v, want %v", s, i, got[i], want[i])
+			}
+		}
+	}
+}
+
+// S-r1-5: the local-use NAT64 prefix of RFC 8215 is not globally reachable and its IPv4 address cannot be decoded, so it
+// is a reserved class and counts as an embedding form for every check that refuses those.
+func TestLocalUseNAT64(t *testing.T) {
+	for _, s := range []string{"64:ff9b:1::", "64:ff9b:1::c0a8:101", "64:ff9b:1:ffff:ffff:ffff:ffff:ffff", "64:ff9b:1:0:0:5a0:3:0"} {
+		a := netip.MustParseAddr(s)
+		if got := ClassOf(a); got != Reserved {
+			t.Errorf("ClassOf(%s) = %v, want reserved", s, got)
+		}
+		if !EmbedsIPv4(a) || !InLocalNAT64(a) || !RebindPrivate(a) {
+			t.Errorf("%s: EmbedsIPv4 %v, InLocalNAT64 %v, RebindPrivate %v", s, EmbedsIPv4(a), InLocalNAT64(a), RebindPrivate(a))
+		}
+	}
+	// The neighbours stay as they were: the well-known /96 and the next /48.
+	for s, want := range map[string]Class{"64:ff9b::808:808": Public, "64:ff9b:2::1": Public, "64:ff9a:1::1": Public} {
+		a := netip.MustParseAddr(s)
+		if got := ClassOf(a); got != want {
+			t.Errorf("ClassOf(%s) = %v, want %v", s, got, want)
+		}
+		if InLocalNAT64(a) {
+			t.Errorf("%s is outside the local-use prefix", s)
+		}
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -97,7 +98,7 @@ func TestHeartbeatIsFirstAndPeriodic(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		r.c.Report(&hubv1.NodeMessage{Body: &hubv1.NodeMessage_ApplyResult{ApplyResult: &hubv1.ApplyResult{Seq: uint64(i + 1), Ok: true}}})
 	}
-	r.c.Outside(&hubv1.NodeMessage{Body: &hubv1.NodeMessage_ProofObservation{ProofObservation: &hubv1.ProofObservation{Label: "a"}}})
+	r.c.Outside(&hubv1.NodeMessage{Body: &hubv1.NodeMessage_LearnedIp{LearnedIp: &hubv1.LearnedIP{EndpointId: []byte("a")}}})
 	r.start()
 	s, err := r.hub.NextSession(5 * time.Second)
 	if err != nil {
@@ -182,7 +183,7 @@ func TestDueHeartbeatGoesBeforeQueuedMessages(t *testing.T) {
 				return
 			default:
 			}
-			r.c.Outside(&hubv1.NodeMessage{Body: &hubv1.NodeMessage_ProofObservation{ProofObservation: &hubv1.ProofObservation{Label: fmt.Sprintf("l%d", i), SourceIp: []byte{1, 2, 3, 4}}}})
+			r.c.Outside(&hubv1.NodeMessage{Body: &hubv1.NodeMessage_LearnedIp{LearnedIp: &hubv1.LearnedIP{EndpointId: []byte(fmt.Sprintf("l%d", i)), SourceIp: []byte{1, 2, 3, 4}}}})
 			time.Sleep(time.Millisecond)
 		}
 	}()
@@ -450,7 +451,7 @@ func TestHostileHub(t *testing.T) {
 	}
 	// An oversized message (over the gRPC limit) ends the stream. The node opens
 	// another and goes on.
-	big := &hubv1.NodeConfig{ProofKey: make([]byte, 5<<20)}
+	big := &hubv1.NodeConfig{SpoolPublicKey: make([]byte, 5<<20)}
 	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: big}})
 	s2, err := r.hub.NextSession(5 * time.Second)
 	if err != nil {
@@ -510,7 +511,7 @@ func TestUnsentKeepsReportsAndDropsOutsideMessages(t *testing.T) {
 	if got, _ := s.next(); got != m {
 		t.Fatalf("the report taken back is not the next one: %v", got)
 	}
-	s.Outside(&hubv1.NodeMessage{Body: &hubv1.NodeMessage_ProofObservation{ProofObservation: &hubv1.ProofObservation{Label: "a"}}})
+	s.Outside(&hubv1.NodeMessage{Body: &hubv1.NodeMessage_LearnedIp{LearnedIp: &hubv1.LearnedIP{EndpointId: []byte("a")}}})
 	m, _ = s.next() // the second ack
 	m, _ = s.next() // the outside message
 	s.unsent(m)
@@ -586,5 +587,155 @@ func TestRedialAfterEveryStream(t *testing.T) {
 	}
 	if redials.Load() < 1 {
 		t.Error("the connection was not dropped after the stream ended")
+	}
+}
+
+// D82: a RoleHold is taken before the first ServerTime (the hub sends it first), through
+// its own queue, and only a valid one: a clear with no digest, or a digest of the wrong
+// length, never reaches the callback.
+func TestRoleHoldIsTakenBeforeServerTimeAndOnlyWhenValid(t *testing.T) {
+	var got atomic.Int64
+	var lastHeld atomic.Bool
+	r := newRig(t, func(c *Config, r *rig) {
+		c.CB.RoleHold = func(_ context.Context, m *hubv1.RoleHold) { got.Add(1); lastHeld.Store(m.Held) }
+	})
+	r.start()
+	s, err := r.hub.NextSession(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []*hubv1.RoleHold{
+		{Held: false}, // a clear needs the digest
+		{Held: false, RoleAddrsSha256: make([]byte, 7)}, // the wrong length
+		{Held: true, RoleAddrsSha256: make([]byte, 31)}, // the wrong length, even for a hold
+	} {
+		_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_RoleHold{RoleHold: m}})
+	}
+	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_RoleHold{RoleHold: &hubv1.RoleHold{Held: true}}})
+	eventually(t, "the valid hold, with no ServerTime sent", func() bool { return got.Load() == 1 })
+	if r.serverTimes.Load() != 0 || !lastHeld.Load() {
+		t.Fatalf("serverTimes=%d held=%v", r.serverTimes.Load(), lastHeld.Load())
+	}
+	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_RoleHold{RoleHold: &hubv1.RoleHold{Held: false, RoleAddrsSha256: make([]byte, 32)}}})
+	eventually(t, "the valid clear", func() bool { return got.Load() == 2 && !lastHeld.Load() })
+	if got.Load() != 2 {
+		t.Fatalf("callbacks: %d", got.Load())
+	}
+}
+
+// N-r2-4: the hold the hub sends before a ServerTime has been applied by its worker when
+// the ServerTime callback runs, so free gate (c) never opens ahead of the hold.
+func TestAServerTimeWaitsForTheHoldBeforeIt(t *testing.T) {
+	var holdDone, sawDone, sawTime atomic.Bool
+	r := newRig(t, func(c *Config, r *rig) {
+		c.CB.RoleHold = func(context.Context, *hubv1.RoleHold) {
+			time.Sleep(150 * time.Millisecond) // a worker busy with a disk write
+			holdDone.Store(true)
+		}
+		c.CB.ServerTime = func(int64) {
+			if sawTime.CompareAndSwap(false, true) {
+				sawDone.Store(holdDone.Load())
+			}
+		}
+	})
+	r.start()
+	s, err := r.hub.NextSession(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_RoleHold{RoleHold: &hubv1.RoleHold{Held: true}}})
+	_ = s.Send(serverTime())
+	eventually(t, "the ServerTime callback", sawTime.Load)
+	if !sawDone.Load() {
+		t.Fatal("the ServerTime callback ran before the hold sent ahead of it was applied")
+	}
+}
+
+// N-r1-3: the RoleHold and NodeConfig workers run beside each other, but a message that came
+// first on the wire is handled first, whichever way round the two arrive: a clear ahead of
+// its config must not be handled after that config was applied, and a clear behind it not
+// before.
+func TestARoleHoldAndANodeConfigAreHandledInWireOrder(t *testing.T) {
+	var mu sync.Mutex
+	var order []string
+	note := func(s string) { mu.Lock(); order = append(order, s); mu.Unlock() }
+	r := newRig(t, func(c *Config, r *rig) {
+		c.CB.RoleHold = func(context.Context, *hubv1.RoleHold) { time.Sleep(150 * time.Millisecond); note("hold") }
+		c.CB.NodeConfig = func(context.Context, *hubv1.NodeConfig) { time.Sleep(10 * time.Millisecond); note("config") }
+	})
+	r.start()
+	s, err := r.hub.NextSession(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold := &hubv1.HubMessage{Body: &hubv1.HubMessage_RoleHold{RoleHold: &hubv1.RoleHold{Held: true}}}
+	cfg := &hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: &hubv1.NodeConfig{Version: 1}}}
+	for _, m := range []*hubv1.HubMessage{hold, cfg, hold} {
+		_ = s.Send(m)
+	}
+	eventually(t, "all three handled", func() bool { mu.Lock(); defer mu.Unlock(); return len(order) == 3 })
+	mu.Lock()
+	defer mu.Unlock()
+	if got := strings.Join(order, ","); got != "hold,config,hold" {
+		t.Fatalf("handled in the order %s, want hold,config,hold", got)
+	}
+}
+
+// N4-r1-2: the other direction of the order. A config that is still being applied holds back
+// a clear that follows it on the wire, even when the RoleHold worker is idle, so the clear
+// is handled after the apply and not beside it.
+func TestARoleHoldWaitsForTheNodeConfigBeforeIt(t *testing.T) {
+	var mu sync.Mutex
+	var order []string
+	note := func(s string) { mu.Lock(); order = append(order, s); mu.Unlock() }
+	r := newRig(t, func(c *Config, r *rig) {
+		c.CB.RoleHold = func(context.Context, *hubv1.RoleHold) { note("hold") }
+		c.CB.NodeConfig = func(context.Context, *hubv1.NodeConfig) { time.Sleep(150 * time.Millisecond); note("config") }
+	})
+	r.start()
+	s, err := r.hub.NextSession(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: &hubv1.NodeConfig{Version: 1}}})
+	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_RoleHold{RoleHold: &hubv1.RoleHold{Held: true}}})
+	eventually(t, "both handled", func() bool { mu.Lock(); defer mu.Unlock(); return len(order) == 2 })
+	mu.Lock()
+	defer mu.Unlock()
+	if got := strings.Join(order, ","); got != "config,hold" {
+		t.Fatalf("handled in the order %s, want config,hold", got)
+	}
+}
+
+// N4-r1-6: a callback is told the receive number of its message, which grows in wire order
+// whichever worker is quicker, so the agent can tell a clear that came before its config
+// from one that came after it.
+func TestTheCallbacksGetTheReceiveNumbersInWireOrder(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	note := func(k string, ctx context.Context) {
+		mu.Lock()
+		got = append(got, fmt.Sprintf("%s%d", k, SeqOf(ctx)))
+		mu.Unlock()
+	}
+	r := newRig(t, func(c *Config, r *rig) {
+		c.CB.RoleHold = func(ctx context.Context, _ *hubv1.RoleHold) { note("h", ctx) }
+		c.CB.NodeConfig = func(ctx context.Context, _ *hubv1.NodeConfig) { note("c", ctx) }
+	})
+	r.start()
+	s, err := r.hub.NextSession(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold := &hubv1.HubMessage{Body: &hubv1.HubMessage_RoleHold{RoleHold: &hubv1.RoleHold{Held: true}}}
+	cfg := &hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: &hubv1.NodeConfig{Version: 1}}}
+	for _, m := range []*hubv1.HubMessage{hold, cfg, hold} {
+		_ = s.Send(m)
+	}
+	eventually(t, "all three handled", func() bool { mu.Lock(); defer mu.Unlock(); return len(got) == 3 })
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(got, ",") != "h1,c2,h3" {
+		t.Fatalf("receive numbers %v, want h1,c2,h3", got)
 	}
 }

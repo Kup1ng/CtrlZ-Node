@@ -55,7 +55,7 @@ func TestPartsGetFragmentsAndNobodyElseDoes(t *testing.T) {
 	<-p.ran
 	faults.Set(hubv1.NodeFault_NODE_FAULT_XRAY_DOWN, true)
 
-	c := testNodeConfig(6, make([]byte, 16))
+	c := testNodeConfig(6)
 	c.XrayConfigs = []*hubv1.XrayConfig{{Id: bytes.Repeat([]byte{1}, 16), Location: 2, Tag: "exit-a", Priority: 1, Enabled: true, FragmentJson: secret}}
 	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: c}})
 
@@ -84,7 +84,7 @@ func TestPartsGetFragmentsAndNobodyElseDoes(t *testing.T) {
 	// The same version again, and an older one, are not applied: the part hears of
 	// neither.
 	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: c}})
-	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: testNodeConfig(5, make([]byte, 16))}})
+	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: testNodeConfig(5)}})
 	eventually(t, "heartbeat after the replays", func() bool { return lastHB(s).NodeConfigVersion == 6 })
 	if n := len(p.got()); n != 1 {
 		t.Fatalf("the part got %d configs, want 1", n)

@@ -76,6 +76,10 @@ type Request struct {
 	// is a real one.
 	Validated bool
 
+	// Free is true when the query reached the FREE_IP listener (SC 5.2b). Such a
+	// query is never identified: the Handler skips step 4 for it.
+	Free bool
+
 	// SNI is the TLS server name for DoT, DoH, DoH3 and DoQ, empty for Plain.
 	SNI string
 

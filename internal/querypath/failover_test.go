@@ -166,7 +166,7 @@ func upNode(t *testing.T, idx int, o upOpts) *fnode {
 	if !o.noServerTime {
 		_ = s.Send(serverTime())
 	}
-	_ = s.Send(nodeConfigMsg(nodeConfig(1, storetest.RandomSecret(t, 32), commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE)))
+	_ = s.Send(nodeConfigMsg(nodeConfig(1, commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE)))
 	_ = s.Send(headNotice(1))
 	if _, err := s.Wait(90*time.Second, func(m *hubv1.NodeMessage) bool { return m.GetApplyResult().GetSeq() == 1 && m.GetApplyResult().Ok }); err != nil {
 		t.Fatal(err)

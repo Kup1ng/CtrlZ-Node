@@ -114,7 +114,7 @@ func (s *Server) start(ctx context.Context, cfg *Config) error {
 	for _, f := range starters {
 		f()
 	}
-	if cfg.Cookies != nil {
+	if cfg.Cookies != nil && !cfg.NoRotate {
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()

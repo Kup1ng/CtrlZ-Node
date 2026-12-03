@@ -54,17 +54,12 @@ var (
 type fakeFreeEnv struct {
 	on, caught, iso atomic.Bool
 	qps             atomic.Uint32
-	seq, need       atomic.Uint64
 }
 
-// Gate records the seq it was asked about and, when need is set, is caught up only
-// for an image at or above it, as the agent's applied seq makes the real one.
-func (e *fakeFreeEnv) Gate(seq uint64) (bool, bool) {
-	e.seq.Store(seq)
-	return e.on.Load(), e.caught.Load() && seq >= e.need.Load()
-}
-func (e *fakeFreeEnv) QPS() uint32    { return e.qps.Load() }
-func (e *fakeFreeEnv) Isolated() bool { return e.iso.Load() }
+// Gate is (a) and (c) as the test set them.
+func (e *fakeFreeEnv) Gate() (bool, bool) { return e.on.Load(), e.caught.Load() }
+func (e *fakeFreeEnv) QPS() uint32        { return e.qps.Load() }
+func (e *fakeFreeEnv) Isolated() bool     { return e.iso.Load() }
 
 type countKey struct {
 	proto   commonv1.Protocol
@@ -145,9 +140,13 @@ func (r *rig) count(p commonv1.Protocol, o telemetryv1.FreeOutcome, rc int) int 
 	return r.counts[countKey{p, o, uint32(rc)}]
 }
 
-func freeUDP(src string) qopt       { return qopt{t: listen.UDP, src: src, validated: vptr(false)} }
-func freeUDPCookie(src string) qopt { return qopt{t: listen.UDP, src: src, validated: vptr(true)} }
-func freeTCP(src string) qopt       { return qopt{t: listen.TCP, src: src} }
+func freeUDP(src string) qopt {
+	return qopt{t: listen.UDP, src: src, validated: vptr(false), free: true}
+}
+func freeUDPCookie(src string) qopt {
+	return qopt{t: listen.UDP, src: src, validated: vptr(true), free: true}
+}
+func freeTCP(src string) qopt { return qopt{t: listen.TCP, src: src, free: true} }
 
 func isTC(r listen.Reply) bool {
 	return r.Msg != nil && r.Msg.Truncated && len(r.Msg.Answer) == 0 && len(r.Msg.Ns) == 0
@@ -517,9 +516,9 @@ func TestFreeUsesOnlyItsOwnSegmentResolverAndNoPolicy(t *testing.T) {
 	if r.back.hitCount("shared.example.com", dns.TypeA) != 1 {
 		t.Fatal("a free query was answered from the identified segment")
 	}
-	// No activity, no learned IP, no proof: an unidentified query leaves no row.
-	if p, l, a := w.rep.counts(); p+l != 0 || a != 0 && w.rep.acts[0].EndpointId[0] != epB {
-		t.Fatalf("reports: proofs %d learned %d activity %d", p, l, a)
+	// No activity, no learned IP: an unidentified query leaves no row.
+	if l, a := w.rep.counts(); l != 0 || a != 0 && w.rep.acts[0].EndpointId[0] != epB {
+		t.Fatalf("reports: learned %d activity %d", l, a)
 	}
 }
 
@@ -603,7 +602,7 @@ func stallMisses(t *testing.T, w *world, r *rig, tag string, n int, o func(i int
 			defer cancel()
 			qo := o(i)
 			w.h.ServeDNS(ctx, &listen.Request{Msg: mkq(fmt.Sprintf("%s%d.example.com", tag, i), dns.TypeA, qo), Transport: qo.t,
-				Source: netip.AddrPortFrom(netip.MustParseAddr(qo.src), 4000), Validated: qo.t != listen.UDP})
+				Source: netip.AddrPortFrom(netip.MustParseAddr(qo.src), 4000), Validated: qo.t != listen.UDP, Free: qo.free})
 		}()
 	}
 	deadline := time.Now().Add(3 * time.Second)
@@ -652,12 +651,12 @@ func TestFreeSpoofedSlowMissesLeaveASlotForTCP(t *testing.T) {
 	r.back.stall.Store(true)
 	udp := func(i int) qopt {
 		no := false
-		return qopt{t: listen.UDP, src: fmt.Sprintf("100.66.%d.1", i), validated: &no}
+		return qopt{t: listen.UDP, src: fmt.Sprintf("100.66.%d.1", i), validated: &no, free: true}
 	}
 	// Ten spoofed misses from ten prefixes take the unvalidated half.
 	wait := stallMisses(t, w, r, "spoof", 10, udp)
 	no := false
-	if rep := w.call(qopt{t: listen.UDP, src: "100.66.200.1", validated: &no}, "spoof-more.example.com", dns.TypeA); rcodeOf(rep) != "REFUSED" || r.n(oMissCap) != 1 {
+	if rep := w.call(qopt{t: listen.UDP, src: "100.66.200.1", validated: &no, free: true}, "spoof-more.example.com", dns.TypeA); rcodeOf(rep) != "REFUSED" || r.n(oMissCap) != 1 {
 		t.Fatalf("an eleventh spoofed miss: %v counts %v", rcodeOf(rep), r.counts)
 	}
 	// The TCP miss of a real client gets one of the other half.
@@ -669,10 +668,12 @@ func TestFreeSpoofedSlowMissesLeaveASlotForTCP(t *testing.T) {
 
 	// One prefix holds at most a tenth (two of 20), whatever its addresses.
 	r.back.stall.Store(true)
-	same := func(i int) qopt { return qopt{t: listen.UDP, src: fmt.Sprintf("100.67.0.%d", i+1), validated: &no} }
+	same := func(i int) qopt {
+		return qopt{t: listen.UDP, src: fmt.Sprintf("100.67.0.%d", i+1), validated: &no, free: true}
+	}
 	wait = stallMisses(t, w, r, "same", 2, same)
 	n := r.n(oMissCap)
-	if rep := w.call(qopt{t: listen.UDP, src: "100.67.0.200", validated: &no}, "same-third.example.com", dns.TypeA); rcodeOf(rep) != "REFUSED" || r.n(oMissCap) != n+1 {
+	if rep := w.call(qopt{t: listen.UDP, src: "100.67.0.200", validated: &no, free: true}, "same-third.example.com", dns.TypeA); rcodeOf(rep) != "REFUSED" || r.n(oMissCap) != n+1 {
 		t.Fatalf("third miss of one prefix: %v counts %v", rcodeOf(rep), r.counts)
 	}
 	wait()
@@ -836,7 +837,7 @@ func TestFreeWildcardSystemNames(t *testing.T) {
 		t.Fatalf("hop: %+v", rep)
 	}
 	// isolated_synth: the DNS_IP answer, no lookup, while the node is Isolated.
-	w.h.SetSettings(NewSettings([]names.Name{names.MustString(testZone)}, []names.Name{names.MustString("panel.example.org")}, netip.MustParseAddr(selfDNSIP), w.proof, true))
+	w.h.SetSettings(NewSettings([]names.Name{names.MustString(testZone)}, []names.Name{names.MustString("panel.example.org")}, netip.MustParseAddr(selfDNSIP), true))
 	r.env.iso.Store(true)
 	n := r.back.total.Load()
 	rep := w.call(freeTCP(stranger), "x-dnsotls-ds.metric.gstatic.com", dns.TypeA)
@@ -949,30 +950,18 @@ func TestFreeNilPathIsRefused(t *testing.T) {
 	}
 }
 
-// p4n-MD-r3-1: (c) is judged against the image that identified the source, which is
-// the Handler's own Serving. The Handler hands its seq to the free path with every
-// query that reaches it, myip counter included, so a gate that is behind that image
-// refuses and counts not_caught_up, and one that is not answers.
-func TestFreeGateIsGivenTheSeqOfTheImageThatIdentifiedTheQuery(t *testing.T) {
+// D82: a query to FREE_IP reads no claim and so no image: (c) is the first ServerTime alone,
+// and a node whose serving image is old, or has no claim at all for the source, answers a
+// free query like any other (SC 5.2b, On FREE_IP item 3).
+func TestFreeQueryIsAnsweredWhateverImageTheNodeServes(t *testing.T) {
 	w := newWorld(t)
 	r := newRig(t, w)
-	seq := w.h.srv.Load().Image().Seq()
-	r.env.need.Store(seq + 1) // the facts were judged at a newer entry than dns serves
-	if rep := w.call(freeTCP(stranger), "seq.example.com", dns.TypeA); rcodeOf(rep) != "REFUSED" || r.n(oCaught) != 1 {
-		t.Fatalf("%v counts %v", rcodeOf(rep), r.counts)
-	}
-	if got := r.env.seq.Load(); got != seq {
-		t.Fatalf("the gate was asked about seq %d, the Handler serves %d", got, seq)
-	}
-	w.call(freeTCP(stranger), "myip."+testZone, dns.TypeA)
-	if r.n(oCaught) != 2 {
-		t.Fatalf("the myip counter did not name not_caught_up: %v", r.counts)
-	}
-	if r.back.total.Load() != 0 {
-		t.Fatal("a free query was looked up while the serving image was behind")
-	}
-	r.env.need.Store(seq)
 	if rep := w.call(freeTCP(stranger), "seq.example.com", dns.TypeA); !answered(rep, "192.0.2.99") {
-		t.Fatalf("the image at the applied seq must serve: %v", rep)
+		t.Fatalf("the free path must serve with no image condition: %v", rep)
+	}
+	r.env.caught.Store(false) // no ServerTime in this run
+	w.call(freeTCP(stranger), "myip."+testZone, dns.TypeA)
+	if r.n(oCaught) != 1 {
+		t.Fatalf("the myip counter did not name not_caught_up: %v", r.counts)
 	}
 }

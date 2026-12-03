@@ -65,7 +65,7 @@ func (l *lab) certBundleMsg(zone string) *hubv1.HubMessage {
 }
 
 func nodeConfigZones(version uint64, zones ...string) *hubv1.HubMessage {
-	c := testNodeConfig(version, make([]byte, 16))
+	c := testNodeConfig(version)
 	c.Zones = zones
 	return &hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: c}}
 }
@@ -530,17 +530,17 @@ func TestDNSIsRestartedOntoANewNodeConfig(t *testing.T) {
 	s := l.session()
 	_ = s.Send(serverTime())
 	restarts := func() int { return strings.Count(lines(l), "systemctl restart ctrlz-dns.service") }
-	_ = s.Send(nodeConfigMsg(1, make([]byte, 16)))
+	_ = s.Send(nodeConfigMsg(1))
 	eventually(t, "dns restarted onto the first NodeConfig", func() bool { return restarts() == 1 })
 	// the same bind address: nothing to move
-	_ = s.Send(nodeConfigMsg(2, make([]byte, 16)))
+	_ = s.Send(nodeConfigMsg(2))
 	eventually(t, "config 2", func() bool { return lastHB(s).NodeConfigVersion == 2 })
 	time.Sleep(300 * time.Millisecond)
 	if restarts() != 1 {
 		t.Fatalf("restarts = %d for a config that changes nothing dns binds", restarts())
 	}
 	// a new bind address
-	c := testNodeConfig(3, make([]byte, 16))
+	c := testNodeConfig(3)
 	c.DnsBindIp = []byte{10, 0, 0, 6}
 	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: c}})
 	eventually(t, "dns restarted onto the new bind address", func() bool { return restarts() == 2 })
@@ -552,13 +552,13 @@ func TestNoRestartWhenDNSStartedFromTheSameNodeConfig(t *testing.T) {
 	l.start()
 	s := l.session()
 	_ = s.Send(serverTime())
-	_ = s.Send(nodeConfigMsg(1, make([]byte, 16)))
+	_ = s.Send(nodeConfigMsg(1))
 	eventually(t, "restart onto config 1", func() bool { return strings.Contains(lines(l), "systemctl restart ctrlz-dns.service") })
 	n := strings.Count(lines(l), "systemctl restart ctrlz-dns.service")
 	l.restart()
 	s2 := l.session()
 	_ = s2.Send(serverTime())
-	_ = s2.Send(nodeConfigMsg(1, make([]byte, 16))) // a resend of the same version
+	_ = s2.Send(nodeConfigMsg(1)) // a resend of the same version
 	time.Sleep(500 * time.Millisecond)
 	if got := strings.Count(lines(l), "systemctl restart ctrlz-dns.service"); got != n {
 		t.Errorf("restarts %d -> %d after an agent restart with the same config", n, got)

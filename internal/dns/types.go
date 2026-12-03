@@ -32,14 +32,12 @@ type Image interface {
 	Zone() *zone.Table
 }
 
-// Reporter takes what the query path tells the agent: proof observations,
-// learned addresses and activity (p4-nodes.md 7.6). The agent's socket is
+// Reporter takes what the query path tells the agent: learned addresses and activity (p4-nodes.md 7.6). The agent's socket is
 // behind it (W5b). Every method must be cheap and must not block, because it is
 // called on the query's goroutine: the agent's end drops when its queue is full
 // (SC 8a.11 L10), which is why these messages are never retried here. The
 // messages carry no qname.
 type Reporter interface {
-	Proof(*hubv1.ProofObservation)
 	LearnedIP(*hubv1.LearnedIP)
 	Activity(*telemetryv1.ActivityEntry)
 }
@@ -55,9 +53,6 @@ type FreeQuery struct {
 	// passing while the resolver is down.
 	Synth       func() *dns.Msg
 	SynthAlways bool
-	// ImageSeq is the seq of the image the Handler identified the source with. The
-	// free gate's caught-up fact is judged against it (p4n-MD-r3-1).
-	ImageSeq uint64
 }
 
 // FreeCases is implemented by a FreePath that also counts the queries of identity
@@ -66,7 +61,7 @@ type FreeQuery struct {
 type FreeCases interface {
 	FreePath
 	Hop(req *listen.Request)
-	MyIP(req *listen.Request, imageSeq uint64)
+	MyIP(req *listen.Request)
 }
 
 // FreePath is the seam of SC 5.2a. It is called at step 4 for a Plain DNS query
@@ -83,10 +78,12 @@ type FreePath interface {
 // Settings are the parts of NodeConfig the query path reads. Build one with
 // NewSettings and hand it to Handler.SetSettings.
 type Settings struct {
-	zones    []names.Name
-	panel    []names.Name
-	selfIP   netip.Addr
-	proofKey []byte
+	zones  []names.Name
+	panel  []names.Name
+	selfIP netip.Addr
+	// freeIP is this node's own FREE_IP as clients reach it (free_advertised_ip), the
+	// address the role TXT of the free listener names. Invalid when the node has none.
+	freeIP   netip.Addr
 	isolated bool
 
 	matcher *sysnames.Matcher
@@ -94,13 +91,12 @@ type Settings struct {
 }
 
 // NewSettings builds the settings. selfIP is this node's own DNS_IP as clients
-// reach it (dns_advertised_ip): the answer of a verify name. proofKey is
-// NodeConfig.proof_key; an all-zero or empty key means no proof code is given
-// (p4-nodes.md 7.2). isolated is the node's Isolated mode.
-func NewSettings(zones, panelHostnames []names.Name, selfIP netip.Addr, proofKey []byte, isolated bool) *Settings {
+// reach it (dns_advertised_ip): the answer of a verify name. isolated is the
+// node's Isolated mode. There is no proof key since D82 (SC 3.5 is withdrawn).
+func NewSettings(zones, panelHostnames []names.Name, selfIP netip.Addr, isolated bool) *Settings {
 	s := &Settings{
 		zones: append([]names.Name(nil), zones...), panel: append([]names.Name(nil), panelHostnames...),
-		selfIP: selfIP, proofKey: append([]byte(nil), proofKey...), isolated: isolated,
+		selfIP: selfIP, isolated: isolated,
 		matcher: sysnames.NewMatcher(panelHostnames), origins: map[string]bool{},
 	}
 	for i := range panelHostnames {
@@ -109,15 +105,11 @@ func NewSettings(zones, panelHostnames []names.Name, selfIP netip.Addr, proofKey
 	return s
 }
 
-// hasProofKey: a key of all zero bytes is the placeholder the agent keeps on
-// disk (7.2) and means no code.
-func (s *Settings) hasProofKey() bool {
-	for _, b := range s.proofKey {
-		if b != 0 {
-			return true
-		}
-	}
-	return false
+// WithFreeIP sets the node's advertised FREE_IP and returns s. It is a setter and not a
+// parameter of NewSettings because a node with no FREE_IP is the common case.
+func (s *Settings) WithFreeIP(ip netip.Addr) *Settings {
+	s.freeIP = ip.Unmap()
+	return s
 }
 
 // ZoneState is what the agent hands dns about the zone: the table in use (nil

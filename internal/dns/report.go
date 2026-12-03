@@ -2,13 +2,10 @@ package dns
 
 import (
 	"crypto/sha256"
-	"mime"
 	"net/netip"
 	"strconv"
 	"sync"
 	"time"
-
-	"github.com/miekg/dns"
 
 	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
 	telemetryv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/telemetry/v1"
@@ -19,7 +16,6 @@ import (
 
 type nopReporter struct{}
 
-func (nopReporter) Proof(*hubv1.ProofObservation)       {}
 func (nopReporter) LearnedIP(*hubv1.LearnedIP)          {}
 func (nopReporter) Activity(*telemetryv1.ActivityEntry) {}
 
@@ -112,54 +108,6 @@ func (h *Handler) learn(req *listen.Request, id *ident, g *gateResult, now time.
 	h.cfg.Reporter.LearnedIP(&hubv1.LearnedIP{
 		EndpointId: id.st.id[:], SourceIp: src.AsSlice(),
 		Protocol: protocolOf(req.Transport), ObservedAt: now.Unix(),
-	})
-}
-
-// proof reports a verify query as a ProofObservation, exactly under the
-// conditions of p4-nodes.md 7.6 and SC 3.5:
-//
-//   - udp and tcp: only a TXT query (the proof ways of P3 4.2 ask TXT, while a
-//     page can make a stub ask A, AAAA or HTTPS, and spoofed UDP filling step 1's
-//     limits pushes that lookup to TCP by TC=1);
-//   - dot and doq: whatever the type, and only on a connection that has an
-//     identity, because the validator refuses an encrypted observation with no
-//     rid_hash and the node never pads the field;
-//   - doh and doh3: only a POST of application/dns-message with none of Origin,
-//     Referer and Sec-Fetch-Site, so a page cannot cause one (a GET never does).
-//
-// rid_hash is identity.RIDHash of the identity the query arrived on for the
-// encrypted four, and empty for udp and tcp.
-func (h *Handler) proof(req *listen.Request, id *ident, label string, qtype uint16, now time.Time) {
-	var rid []byte
-	switch req.Transport {
-	case listen.UDP, listen.TCP:
-		if qtype != dns.TypeTXT {
-			return
-		}
-	case listen.DoT, listen.DoQ:
-		if id.st == nil {
-			return
-		}
-		rid = id.ridHash[:]
-	case listen.DoH, listen.DoH3:
-		hi := req.HTTP
-		if hi == nil || id.st == nil || hi.Method != "POST" || hi.HasOrigin || hi.HasReferer || hi.HasSecFetchSite {
-			return
-		}
-		if mt, _, err := mime.ParseMediaType(hi.ContentType); err != nil || mt != "application/dns-message" {
-			return
-		}
-		rid = id.ridHash[:]
-	default:
-		return
-	}
-	src := req.Source.Addr().Unmap()
-	if !src.IsValid() {
-		return
-	}
-	h.cfg.Reporter.Proof(&hubv1.ProofObservation{
-		Label: label, SourceIp: addrBytes(src), Protocol: protocolOf(req.Transport),
-		ObservedAt: now.Unix(), RidHash: rid,
 	})
 }
 

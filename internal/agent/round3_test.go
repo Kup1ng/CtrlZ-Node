@@ -126,52 +126,21 @@ func TestRevocationOutlastsAnEntryUntilTheImageIsPublished(t *testing.T) {
 	l.waitDNS("both ended with the published image", func() bool { return items() == 0 })
 }
 
-// ---- p4n-W5b-r3-4: the real proof_key after a restart
+// ---- p4n-W5b-r3-4: a build of the stored version with other content
 
-// After a restart the NodeConfig on disk holds a stand-in key. The hub resends a
-// build of the same version to a new stream, and that message is the only one with
-// the real key: it must be taken (once), not dropped as a replay.
-func TestProofKeyComesBackWhenTheHubResendsTheSameVersionAfterARestart(t *testing.T) {
+// D82 removed the proof key, so a same-version resend after a restart no longer
+// brings a secret. A resend whose content differs from what is stored is still
+// not taken: the version says it is the config already in force.
+func TestOtherContentUnderTheStoredVersionIsNotTaken(t *testing.T) {
 	l := newLab(t)
 	l.start()
 	l.attachDNS()
 	s := l.session()
 	_ = s.Send(serverTime())
-	key := storetest.RandomSecret(t, 32)
-	_ = s.Send(nodeConfigMsg(5, key))
+	_ = s.Send(nodeConfigMsg(5))
 	eventually(t, "config 5", func() bool { return lastHB(s).NodeConfigVersion == 5 })
 
-	l.restart()
-	l.attachDNS()
-	s2 := l.session()
-	_ = s2.Send(serverTime())
-	eventually(t, "version kept", func() bool { return lastHB(s2).NodeConfigVersion == 5 })
-	dnsConf := func() *hubv1.NodeConfig {
-		m := l.lastDNS(sock.TypeConfig)
-		if m == nil {
-			return nil
-		}
-		var nc hubv1.NodeConfig
-		_ = proto.Unmarshal(m.Config.NodeConfig, &nc)
-		return &nc
-	}
-	if nc := dnsConf(); nc != nil && bytesEq(nc.ProofKey, key) {
-		t.Fatal("the real key was already there")
-	}
-	_ = s2.Send(nodeConfigMsg(5, key)) // the hub's cached build, same version
-	l.waitDNS("the real proof_key at dns", func() bool { nc := dnsConf(); return nc != nil && bytesEq(nc.ProofKey, key) })
-	if storetest.Contains(t, l.dir, key) {
-		t.Fatal("the real proof_key reached a file")
-	}
-	// Taken once: a second message of that version, with another key, is a replay.
-	_ = s2.Send(nodeConfigMsg(5, storetest.RandomSecret(t, 32)))
-	time.Sleep(300 * time.Millisecond)
-	if nc := dnsConf(); nc == nil || !bytesEq(nc.ProofKey, key) {
-		t.Error("a replay of the same version changed the key")
-	}
-
-	// A different content under the stored version is not taken, after another restart.
-	c := testNodeConfig(5, storetest.RandomSecret(t, 32))
+	c := testNodeConfig(5)
 	c.Zones = []string{"other.example.net"}
 	l.restart()
 	l.attachDNS()
@@ -179,7 +148,18 @@ func TestProofKeyComesBackWhenTheHubResendsTheSameVersionAfterARestart(t *testin
 	_ = s3.Send(serverTime())
 	_ = s3.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: c}})
 	time.Sleep(300 * time.Millisecond)
-	if nc := dnsConf(); nc != nil && len(nc.Zones) == 1 && nc.Zones[0] == "other.example.net" {
+	// The refusal is visible (N4-r1-5): a hub that lost its version floor would otherwise
+	// be refused for good with nothing to see.
+	if l.alerts.Count(alert.ConfigFallback) == 0 {
+		t.Error("the refusal of another content under the stored version raised no alert")
+	}
+	m := l.lastDNS(sock.TypeConfig)
+	if m == nil {
+		return
+	}
+	var nc hubv1.NodeConfig
+	_ = proto.Unmarshal(m.Config.NodeConfig, &nc)
+	if len(nc.Zones) == 1 && nc.Zones[0] == "other.example.net" {
 		t.Error("another content under the stored version was taken")
 	}
 }
@@ -205,7 +185,7 @@ func TestOwedDNSRestartSurvivesAnAgentRestart(t *testing.T) {
 	l.start()
 	s := l.session()
 	_ = s.Send(serverTime())
-	_ = s.Send(nodeConfigMsg(1, make([]byte, 16)))
+	_ = s.Send(nodeConfigMsg(1))
 	eventually(t, "the failed restart alerts", func() bool { return l.alerts.Count(alert.DNSRestartFailed) >= 1 })
 	if ok.Load() != 0 {
 		t.Fatal("a restart succeeded while it was meant to fail")
@@ -226,13 +206,15 @@ func TestOwedDNSRestartSurvivesAnAgentRestart(t *testing.T) {
 	}
 }
 
-// ---- p4n-MD-r2-1: the facts name the seq dns has an image for
+// ---- p4n-MD-r2-1, D82: a batch in progress does not turn the free path off
 
 // Entry 1 is applied and the node is caught up. Entry 2 commits and entry 3 of the same
 // batch stalls on a blob: the Applier's seq is 2 while dns still serves the image of
-// entry 1. The facts must keep naming 1, or dns refuses every free query for the whole
+// entry 1. The free path must stay on, or dns refuses every free query for the whole
 // batch (SC 5.2a (c): a new entry does not turn the free path off while it is applied).
-func TestFactsKeepTheSeqOfThePublishedImageWhileABatchIsApplied(t *testing.T) {
+// Since D82 (c) is the first ServerTime alone and the facts carry no seq, so the rule is that
+// the facts stay on whatever the Applier does.
+func TestFreePathStaysOnWhileABatchIsApplied(t *testing.T) {
 	l := newLab(t)
 	l.cfg.TransferIdle = time.Minute
 	hold := make(chan struct{})
@@ -251,7 +233,7 @@ func TestFactsKeepTheSeqOfThePublishedImageWhileABatchIsApplied(t *testing.T) {
 	_ = s.Send(headNotice(1))
 	l.waitDNS("caught up at seq 1", func() bool {
 		m := l.lastDNS(sock.TypeFacts)
-		return m != nil && m.Facts.FreeOK() && m.Facts.AppliedSeq == 1
+		return m != nil && m.Facts.FreeOK()
 	})
 
 	b2, b3 := storetest.Blob(t, "second.example.com"), storetest.Blob(t, "third.example.com")
@@ -273,19 +255,36 @@ func TestFactsKeepTheSeqOfThePublishedImageWhileABatchIsApplied(t *testing.T) {
 	})
 	_ = s.Send(headNotice(3))
 	eventually(t, "entry 2 committed, entry 3 stalled", func() bool { return lastHB(s).AppliedSeq == 2 })
-	// Many table ticks pass with the batch open. Every facts message of that time names 1.
+	// Many table ticks pass with the batch open.
 	time.Sleep(time.Second)
-	l.dnsMu.Lock()
-	for _, m := range l.dnsMsgs {
-		if m.Type == sock.TypeFacts && m.Facts.AppliedSeq > 1 {
-			t.Errorf("facts name seq %d while dns still serves the image of entry 1", m.Facts.AppliedSeq)
-			break
-		}
-	}
-	l.dnsMu.Unlock()
 	if f := l.lastDNS(sock.TypeFacts).Facts; !f.FreeOK() {
 		t.Fatalf("free path is off during the batch: %+v", f)
 	}
 	close(hold)
-	l.waitDNS("facts at seq 3 once the images are out", func() bool { return l.lastDNS(sock.TypeFacts).Facts.AppliedSeq == 3 })
+	eventually(t, "entry 3 applied once the blob is released", func() bool { return lastHB(s).AppliedSeq == 3 })
+}
+
+// N4-r2-3: the refusal is visible after the first config of the run as well. A hub that lost
+// its version record (its clock stepped back) can build other content under the applied
+// version on any stream.
+func TestOtherContentUnderTheAppliedVersionIsRefusedWithAnAlertAfterTheFirstConfig(t *testing.T) {
+	l := newLab(t)
+	l.start()
+	l.attachDNS()
+	s := l.session()
+	_ = s.Send(serverTime())
+	_ = s.Send(nodeConfigMsg(5))
+	eventually(t, "config 5", func() bool { return lastHB(s).NodeConfigVersion == 5 })
+	before := l.alerts.Count(alert.ConfigFallback)
+
+	// The same content again is the hub's resend: silent.
+	_ = s.Send(nodeConfigMsg(5))
+	time.Sleep(200 * time.Millisecond)
+	if n := l.alerts.Count(alert.ConfigFallback); n != before {
+		t.Fatalf("an identical resend raised %d alert(s)", n-before)
+	}
+	c := testNodeConfig(5)
+	c.Zones = []string{"other.example.net"}
+	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: c}})
+	eventually(t, "the refusal alert", func() bool { return l.alerts.Count(alert.ConfigFallback) > before })
 }

@@ -1,11 +1,9 @@
 // Package nodecfg keeps the applied NodeConfig on disk in two generations and
 // decides what the node serves with after a restart (spec p4-nodes 7.2, T-074).
 //
-// The file never holds the real proof_key: Save replaces it with 16 zero bytes
-// before anything is written (an all-zero key means "no code", so with no panel
-// a UDP proof answer carries none, and the real key lives in agent and dns memory
-// only). Every load goes through wire.ValidateNodeConfig like any door (N1),
-// whatever wrote the file.
+// Since D82 a NodeConfig holds no proof key (SC 3.5 is withdrawn), and Save
+// strips the Xray fragments (Redact). Every load goes through
+// wire.ValidateNodeConfig like any door (N1), whatever wrote the file.
 //
 // LoadServing is the one decision that both dns and the agent make, so they
 // cannot disagree: the current generation if it loads, else the previous, else
@@ -25,6 +23,7 @@ import (
 	"strings"
 
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
 	"github.com/Kup1ng/CtrlZ-Shared/wire"
@@ -36,10 +35,6 @@ const (
 	currentFile  = "current"
 	previousFile = "previous"
 	magic        = "CZNC"
-
-	// ZeroProofKeyLen is the length of the stand-in for proof_key. It is the
-	// shortest key wire.ValidateNodeConfig accepts.
-	ZeroProofKeyLen = 16
 
 	// maxFile bounds what a load reads. A NodeConfig is a few kilobytes plus the
 	// resolver rules and Xray configs; a file far above that is damaged.
@@ -91,6 +86,7 @@ func New(dir string, w *fsx.Writer) *Store {
 // the validators need the ids, locations and priorities.
 func Strip(c *hubv1.NodeConfig) *hubv1.NodeConfig {
 	out := proto.Clone(c).(*hubv1.NodeConfig)
+	DropUnknown(out)
 	for _, x := range out.XrayConfigs {
 		if x != nil {
 			x.FragmentJson = nil
@@ -99,12 +95,12 @@ func Strip(c *hubv1.NodeConfig) *hubv1.NodeConfig {
 	return out
 }
 
-// Redact returns a copy of c with proof_key replaced by ZeroProofKeyLen zero
-// bytes and the fragments stripped. It is the only form that reaches a file.
+// Redact returns a copy of c with the fragments stripped and every unknown field dropped. It is the only form that
+// reaches a file. Since D82 no NodeConfig holds a key, but a hub from before D82 still sends its proof_key at field 12,
+// which is reserved here and so arrives as an unknown field that a clone keeps: Strip drops it, so the key never reaches
+// config/ or the copy dns gets (S-r1-1).
 func Redact(c *hubv1.NodeConfig) *hubv1.NodeConfig {
-	out := Strip(c)
-	out.ProofKey = make([]byte, ZeroProofKeyLen)
-	return out
+	return Strip(c)
 }
 
 func encode(c *hubv1.NodeConfig) ([]byte, error) {
@@ -128,6 +124,8 @@ func decode(file []byte) (*hubv1.NodeConfig, error) {
 	if err := proto.Unmarshal(body, c); err != nil {
 		return nil, fmt.Errorf("nodecfg: %w", err)
 	}
+	// A file an earlier build wrote may still hold a key at field 12: what is read is what is handed to dns.
+	DropUnknown(c)
 	if err := wire.ValidateNodeConfig(c); err != nil {
 		return nil, fmt.Errorf("nodecfg: %w", err)
 	}
@@ -150,9 +148,8 @@ func (s *Store) read(name string) (*hubv1.NodeConfig, error) {
 // so a cut between the two leaves current and previous equal and both valid. A
 // current file that does not load is not copied over a good previous.
 func (s *Store) Save(c *hubv1.NodeConfig) error {
-	// The config as given is checked first: the redacted copy always has a
-	// 16-byte proof_key, so only the original shows a key the door check would
-	// refuse. The redacted copy is checked too, because that is what is stored.
+	// The config as given is checked first, and the redacted copy too, because
+	// that is what is stored.
 	if err := wire.ValidateNodeConfig(c); err != nil {
 		return fmt.Errorf("nodecfg: refusing to store a config that does not validate: %w", err)
 	}
@@ -177,7 +174,7 @@ func (s *Store) Save(c *hubv1.NodeConfig) error {
 // Serving is what dns and the agent start from.
 type Serving struct {
 	Source Source
-	// Config is the loaded NodeConfig, proof_key zeroed. Nil for PlainOnly.
+	// Config is the loaded NodeConfig, with no Xray fragment and no unknown field. Nil for PlainOnly.
 	Config *hubv1.NodeConfig
 	// PlainBind is the address Plain-only mode binds, set for PlainOnly only.
 	PlainBind netip.Addr
@@ -252,4 +249,42 @@ func ReadBindIP(path string) (netip.Addr, error) {
 		return netip.Addr{}, errors.New("dns_bind_ip is not a bindable address")
 	}
 	return a, nil
+}
+
+// DropUnknown removes every unknown field of m and of each message nested in it, in place. A node keeps only what its
+// own schema names: a field this build does not know is either from a newer hub, which the node ignores until it is
+// upgraded, or a reserved one of an older hub, such as the proof_key a hub from before D82 puts at field 12 of
+// NodeConfig. Protobuf keeps such bytes and writes them back, so without this they reach config/ (mode 0640) and the
+// copy that goes to dns, the internet-facing process (S-r1-1).
+func DropUnknown(m proto.Message) {
+	if m == nil {
+		return
+	}
+	dropUnknown(m.ProtoReflect())
+}
+
+func dropUnknown(m protoreflect.Message) {
+	if !m.IsValid() {
+		return
+	}
+	m.SetUnknown(nil)
+	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		switch {
+		case fd.IsMap():
+			if fd.MapValue().Message() != nil {
+				v.Map().Range(func(_ protoreflect.MapKey, mv protoreflect.Value) bool {
+					dropUnknown(mv.Message())
+					return true
+				})
+			}
+		case fd.Message() != nil && fd.IsList():
+			l := v.List()
+			for i := 0; i < l.Len(); i++ {
+				dropUnknown(l.Get(i).Message())
+			}
+		case fd.Message() != nil:
+			dropUnknown(v.Message())
+		}
+		return true
+	})
 }

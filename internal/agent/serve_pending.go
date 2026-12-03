@@ -53,6 +53,7 @@ func servePending(ctx context.Context, cfg Config, ac conf.Agent) (stop func()) 
 		defer wg.Done()
 		unb := newUnbound(cfg)
 		var table nftApplier
+		table.free = st.freeIP
 		startUnbound(ctx, cfg, cfg.Alert, unb, st.doNotQuery)
 		table.apply(ctx, cfg, cfg.Alert, st.dnsIP)
 		runHostChecks(ctx, cfg, cfg.Alert, st.addrs)
@@ -91,6 +92,7 @@ type pendingState struct {
 	addrs      []netip.Addr
 	doNotQuery []netip.Prefix
 	dnsIP      netip.Addr
+	freeIP     netip.Addr
 }
 
 // pendingStateOf is the agent's nodeAddrs, doNotQuery and dnsIP before the agent exists.
@@ -100,7 +102,7 @@ func pendingStateOf(cfg Config, ac conf.Agent) pendingState {
 	root, err := store.Open(cfg.Root, &fsx.Writer{Hook: cfg.FSHook})
 	if err != nil {
 		addrs := nodeAddrList(ac, nil, nil)
-		return pendingState{addrs: addrs, doNotQuery: doNotQueryOf(addrs), dnsIP: ac.DNSBindIP}
+		return pendingState{addrs: addrs, doNotQuery: doNotQueryOf(addrs), dnsIP: ac.DNSBindIP, freeIP: ac.FreeBindIP}
 	}
 	s, _ := nodecfg.New(root.Path(store.DirConfig), &fsx.Writer{Hook: cfg.FSHook}).LoadServing(cfg.ConfPath)
 	addrs := nodeAddrList(ac, s.Config, root.PeekMember())
@@ -110,5 +112,5 @@ func pendingStateOf(cfg Config, ac conf.Agent) pendingState {
 			ip = a
 		}
 	}
-	return pendingState{addrs: addrs, doNotQuery: doNotQueryOf(addrs), dnsIP: ip}
+	return pendingState{addrs: addrs, doNotQuery: doNotQueryOf(addrs), dnsIP: ip, freeIP: freeOf(s.Config, ac)}
 }

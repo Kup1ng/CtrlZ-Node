@@ -20,15 +20,16 @@
 //	image/       group read  0750  serving images, current -> <seq>
 //	push/        agent only  0700  the persisted push, flag map, highest version used
 //	keys/        agent only  0700  node key (0600), certificates, root.json (W3 writes these)
-//	config/      group read  0750  NodeConfig generations, proof_key zeroed
+//	config/      group read  0750  NodeConfig generations (no Xray fragment, no unknown field), the role hold
 //
 // dns reads image/, blobs/ and config/ and nothing else. The agent hands it the
 // zone table in use over the socket (7.1), so push/ has no reader but the agent.
 //
-// What is never written anywhere in this tree: the DNS cookie secret (SC 8a.3)
-// and the real proof_key (7.2). The first is not handled here at all; the second
-// is zeroed by nodecfg before it reaches a file. A test walks the whole root
-// after a full cycle and searches every file for both.
+// What is never written anywhere in this tree: the DNS cookie secret (SC 8a.3) and a
+// key a hub from before D82 sends at the reserved field 12 of NodeConfig (7.2). The first
+// is not handled here at all; the second is dropped as an unknown field by nodecfg before
+// it reaches a file. A test walks the whole root after a full cycle and searches every
+// file for both.
 package store
 
 import (

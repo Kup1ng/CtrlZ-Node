@@ -68,9 +68,9 @@ func (b *freeBackend) Exchange(ctx context.Context, req *mdns.Msg) (*mdns.Msg, s
 // freeEnv gives the free path the agent's facts and the node's Isolated state.
 type freeEnv struct{ j *Join }
 
-func (e freeEnv) Gate(imageSeq uint64) (bool, bool) { return e.j.env.FreeGate(imageSeq) }
-func (e freeEnv) QPS() uint32                       { return e.j.env.FreeQPS() }
-func (e freeEnv) Isolated() bool                    { return e.j.iso.Load() }
+func (e freeEnv) Gate() (bool, bool) { return e.j.env.FreeGate() }
+func (e freeEnv) QPS() uint32        { return e.j.env.FreeQPS() }
+func (e freeEnv) Isolated() bool     { return e.j.iso.Load() }
 
 // newFree builds the free path over the free segment of the cache and the free
 // backend. It is a different resolver from the identified one in every part: its

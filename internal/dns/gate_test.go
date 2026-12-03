@@ -42,8 +42,8 @@ func TestHardDisabledOnEveryTransport(t *testing.T) {
 		t.Fatalf("counter moved by %d, want 6", got)
 	}
 	// Nothing else is told: no activity, no learned address.
-	if p, l, a := w.rep.counts(); p+l+a != 0 {
-		t.Fatalf("a refused query was reported: %d %d %d", p, l, a)
+	if l, a := w.rep.counts(); l+a != 0 {
+		t.Fatalf("a refused query was reported: %d learned, %d activity", l, a)
 	}
 }
 
@@ -104,7 +104,7 @@ func TestRequireAuthorizedIPs(t *testing.T) {
 		t.Fatalf("counter %d", w.h.Counters().RequireAuth)
 	}
 	// LearnedIP: DoH and DoH3 only (the roaming case), once for the source.
-	_, learned, _ := w.rep.counts()
+	learned, _ := w.rep.counts()
 	if learned != 1 {
 		t.Fatalf("learned %d, want 1 (the DoH and DoH3 refusals share one source and bucket)", learned)
 	}
@@ -181,12 +181,12 @@ func TestUnvalidatedUDPOfAStaleClaimGetsTC(t *testing.T) {
 		t.Fatalf("first unvalidated UDP: %+v", r.Msg)
 	}
 	// Nothing is reported for it.
-	if _, _, a := w.rep.counts(); a != 0 {
+	if _, a := w.rep.counts(); a != 0 {
 		t.Fatal("activity for an unvalidated claim query")
 	}
 	// The TCP retry validates the source.
 	wantA(t, "tcp", w.plain(epB, "www.example.com", dns.TypeA), "192.0.2.20")
-	_, _, a := w.rep.counts()
+	_, a := w.rep.counts()
 	if a != 1 {
 		t.Fatalf("activity %d after the TCP query", a)
 	}
@@ -194,12 +194,12 @@ func TestUnvalidatedUDPOfAStaleClaimGetsTC(t *testing.T) {
 	wantA(t, "udp after tcp", udp(false), "192.0.2.20")
 	w.advance(10 * time.Minute) // another bucket
 	udp(false)
-	if _, _, a2 := w.rep.counts(); a2 != 1 {
+	if _, a2 := w.rep.counts(); a2 != 1 {
 		t.Fatalf("an unvalidated UDP query reported activity (%d)", a2)
 	}
 	// A cookie-validated UDP query reports.
 	wantA(t, "udp with cookie", udp(true), "192.0.2.20")
-	if _, _, a3 := w.rep.counts(); a3 != 2 {
+	if _, a3 := w.rep.counts(); a3 != 2 {
 		t.Fatalf("validated UDP activity %d", a3)
 	}
 	// An hour of silence makes the claim stale again.
