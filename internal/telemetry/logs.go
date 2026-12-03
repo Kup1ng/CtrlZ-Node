@@ -147,7 +147,7 @@ func (r *Recorder) logLoop(done <-chan struct{}) {
 			return
 		}
 		// The rest of the cost beyond the 1 that Record took (the budget counts bytes too).
-		r.chargeRest(l.e.Endpoint, l.e.Protocol == commonv1.Protocol_PROTOCOL_UDP, l.e.At, int64(wire.LogRowCost(row))-1)
+		r.chargeRest(l.e.Endpoint, l.e.Protocol == commonv1.Protocol_PROTOCOL_UDP, int64(wire.LogRowCost(row))-1)
 		if len(rows) > 0 && row.Ts/86400 != firstAt.Unix()/86400 {
 			cut()
 		}

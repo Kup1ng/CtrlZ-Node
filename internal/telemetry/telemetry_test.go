@@ -492,7 +492,7 @@ func TestBucketRefillAndDay(t *testing.T) {
 	}
 	// Debt from an encoded row: tokens go negative and the next rows wait.
 	b2 := newBucket(10, 100, 1_000_000)
-	b2.charge(t0, 150)
+	b2.charge(150)
 	if b2.take(t0, 1) {
 		t.Fatal("debt ignored")
 	}
@@ -513,8 +513,8 @@ func TestBucketLateTimeRefillsNothing(t *testing.T) {
 	now := t0
 	for range 50 {
 		now = now.Add(100 * time.Millisecond)
-		b.take(now, 1)                       // a fast query
-		b.charge(now.Add(-2*time.Second), 1) // the encoder, two seconds behind
+		b.take(now, 1) // a fast query
+		b.charge(1)    // the encoder, two seconds behind
 	}
 	// 5 seconds of hub time passed: at most 500 units came back, never the 10,000 that a
 	// refill per late row would give.
@@ -792,5 +792,36 @@ func TestQueuedEventCopiesOnlyTheKeptChain(t *testing.T) {
 	}
 	if len(l.chain) == 0 || len(w.rec.row(l).CnameChain) != len(l.chain) {
 		t.Fatalf("the row keeps %d of %d names", len(w.rec.row(l).CnameChain), len(l.chain))
+	}
+}
+
+// A step of hub time back across midnight must not lower the day number (B1-r2-1): the count
+// stays, and the next midnight does not reset it.
+func TestStepBackAcrossMidnightKeepsTheDayCount(t *testing.T) {
+	mid := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	d := newBucket(100, 20_000, 10)
+	d.take(mid.Add(3*time.Minute), 7)
+	d.take(mid.Add(-10*time.Minute), 1) // the agent corrected hub time back past maxLag
+	if d.take(mid.Add(time.Second), 3) {
+		t.Fatalf("the day count was forgiven at the second midnight: %d", d.dayUsed)
+	}
+}
+
+// charge belongs to the encoder, which is behind: it deducts and moves nothing, so a drain of
+// the queue after a step of hub time cannot refill the bucket again and again (B1-r2-3).
+func TestChargeNeverMovesTheClock(t *testing.T) {
+	b := newBucket(100, 20_000, 750_000)
+	b.take(t0, 20_000)
+	b.take(t0.Add(-time.Hour), 1) // a step back: the clock moves, with no refill
+	last, day := b.last, b.day
+	for range 100 {
+		b.charge(1)
+		b.take(t0.Add(-time.Hour), 1) // the same instant: no time has passed
+	}
+	if b.last != last || b.day != day {
+		t.Fatal("charge moved the clock of the bucket")
+	}
+	if b.tokens > 0 {
+		t.Fatalf("tokens %.0f after charges with no time passing", b.tokens)
 	}
 }

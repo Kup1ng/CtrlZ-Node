@@ -42,8 +42,12 @@ func (b *bucket) take(t time.Time, n int64) bool {
 // charge takes the rest of a row's cost once it is encoded. It never refuses: the row is
 // already in the queue. Tokens may go below zero, which is the debt that makes the next
 // rows wait, and the day count may pass its limit by one row's cost.
-func (b *bucket) charge(t time.Time, n int64) {
-	b.advance(t)
+//
+// charge never moves the bucket's clock. It runs from the encoder for a row that take saw
+// already, so it is always behind. If it could step the clock back, the next new query would
+// refill the bucket to its burst again, and a drain of the queue after a step of hub time
+// would leave the budget off (B1-r2-3). Only take, at the time of the current query, moves it.
+func (b *bucket) charge(n int64) {
 	b.tokens -= float64(n)
 	b.dayUsed += n
 }
@@ -65,7 +69,9 @@ func (b *bucket) advance(t time.Time) {
 	d := t.Unix() / 86400
 	if b.last != 0 && ns < b.last {
 		if b.last-ns > int64(maxLag) {
-			b.last, b.day = ns, d // the day count is kept: a step is no reason to forgive rows
+			// The day count is kept, and so is the day number: lowering it would reset the
+			// count when time crosses midnight again and forgive the rows (B1-r2-1).
+			b.last, b.day = ns, max(b.day, d)
 		}
 		return
 	}

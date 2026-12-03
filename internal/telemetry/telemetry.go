@@ -209,14 +209,14 @@ func (r *Recorder) countRefusal(e *dns.Event) {
 }
 
 // chargeRest takes the part of a row's cost beyond the 1 that Record took.
-func (r *Recorder) chargeRest(ep [16]byte, udp bool, at time.Time, extra int64) {
+func (r *Recorder) chargeRest(ep [16]byte, udp bool, extra int64) {
 	if extra <= 0 {
 		return
 	}
 	s := r.c.shardOf(ep)
 	s.mu.Lock()
 	if b := s.bud[ep]; b != nil {
-		b.of(udp).charge(at, extra)
+		b.of(udp).charge(extra)
 	}
 	s.mu.Unlock()
 }

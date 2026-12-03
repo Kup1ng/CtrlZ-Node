@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -486,5 +487,72 @@ func TestHostileDirectoriesAreBounded(t *testing.T) {
 	}
 	if len(w2.ls("bad")) > maxBadFiles {
 		t.Fatal("bad is not bounded")
+	}
+}
+
+// A directory with more files than the agent lists is a backlog, not tampering (B1-r2-2,
+// B1-r2-4): the oldest are deleted down to nine tenths of the bound, their rows are counted,
+// spool_full is raised and spool_bad_file is not, and the next listing is whole.
+func TestLongSpoolIsTrimmedNotCalledBad(t *testing.T) {
+	w := newWorld(t, nil)
+	w.s.scanLimit = 100
+	for i := range 130 {
+		w.logFile(ms(t0)+int64(i), 2, 50)
+	}
+	w.s.Scan()
+	if n := w.al.Count(alert.SpoolBadFile); n != 0 {
+		t.Fatalf("%d spool_bad_file for a long spool", n)
+	}
+	if n := w.al.Count(alert.SpoolFull); n != 1 {
+		t.Fatalf("%d spool_full, want 1", n)
+	}
+	if got := len(w.ls("log")); got >= 130 {
+		t.Fatalf("%d files left, nothing was trimmed", got)
+	}
+	if w.s.Stats().DroppedRows == 0 {
+		t.Fatal("the deleted rows were not counted")
+	}
+	if st := w.s.Stats(); st.Bytes < uint64(w.s.limit(KindLog)) {
+		t.Fatalf("a cut listing reported %d bytes, less than the cap", st.Bytes)
+	}
+	for range 4 { // the files that were not listed come into view and the directory settles inside the bound
+		w.s.Scan()
+	}
+	if got := len(w.ls("log")); got > 100 || got < 80 {
+		t.Fatalf("%d files after the scans, want between 80 and 100", got)
+	}
+}
+
+// On a full disk no marker can be written, and the counter file must still go (B1-r2-5): its
+// window is held in memory and the marker is written when there is room.
+func TestFullDiskStillFreesCounterFiles(t *testing.T) {
+	w := newWorld(t, func(c *Config) { c.MaxCntBytes = 200 })
+	full := true
+	real := w.s.mark
+	w.s.mark = func(start int64, window uint32) error {
+		if full {
+			return fmt.Errorf("create: %w", syscall.ENOSPC)
+		}
+		return real(start, window)
+	}
+	for i := range 6 {
+		s := t0.Add(-time.Duration(60-i*5) * time.Minute).Unix()
+		w.cntFile(s-s%300, 300)
+	}
+	w.s.Scan()
+	if got := len(w.ls("cnt")); got >= 6 {
+		t.Fatalf("nothing was freed on a full disk: %v", w.ls("cnt"))
+	}
+	if n := w.al.Count(alert.SpoolFull); n != 1 {
+		t.Fatalf("%d spool_full, want 1", n)
+	}
+	full = false
+	w.s.Scan()
+	// One entry for each of the 6 windows: a file that stayed, or the marker that took its place.
+	if got := len(w.ls("cnt")); got != 6 {
+		t.Fatalf("%d entries for 6 windows: %v", got, w.ls("cnt"))
+	}
+	if w.s.lostWaiting() {
+		t.Fatal("markers still wait after there was room")
 	}
 }

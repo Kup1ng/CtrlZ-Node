@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -72,9 +73,14 @@ const (
 	// that was taken over could make millions of entries; the agent lists twice a second and
 	// must neither run out of memory nor spend its time there. Past it the rest is left for the
 	// next scan, which has fewer: what is read and does not belong is deleted. A real spool
-	// holds a few hundred files (a trickle for 30 days would be about 500,000, the very worst).
+	// holds a few hundred files; a long outage of the hub with a trickle of small files can pass
+	// the bound, and then the oldest are deleted down to nine tenths of it (see trimCount).
 	maxScanEntries = 100_000
 	scanChunk      = 4096
+
+	// maxLostQueue bounds the lost windows held in memory while the disk has no room for their
+	// markers, the same bound the recorder keeps for its own.
+	maxLostQueue = 1500
 
 	// hiddenAge is how long a dot file (a name dns is still making, on a filesystem with no
 	// O_TMPFILE) may exist. dns writes a file in milliseconds, so what is older is the leftover
@@ -166,10 +172,20 @@ type Spool struct {
 	scanLimit int
 	mark      func(start int64, window uint32) error
 
+	// lost holds the windows of counter files that were deleted for want of room to write
+	// their markers (a full disk). The markers are written when there is room again.
+	lostMu sync.Mutex
+	lost   []lostWindow
+
 	badSeq     atomic.Int64
 	badAlertAt atomic.Int64 // unix nanoseconds of the last spool_bad_file
 
 	dropped atomic.Uint64
+}
+
+type lostWindow struct {
+	start  int64
+	window uint32
 }
 
 type flight struct {
@@ -237,8 +253,12 @@ func newID() uint64 {
 // age limit, and rebuilds the lists the upload streams take from. Run calls it every 500 ms.
 func (s *Spool) Scan() {
 	now := s.cfg.Now()
+	s.flushLost()
 	for _, k := range []Kind{KindLog, KindCnt} {
 		s.scanKind(k, now)
+	}
+	if s.lostWaiting() {
+		s.raiseFull(now, "the disk is full: counter files were deleted and the markers of their windows wait for room")
 	}
 	s.pruneBad(now)
 }
@@ -249,13 +269,14 @@ func (s *Spool) scanKind(k Kind, now time.Time) {
 		return
 	}
 	var ents []fs.DirEntry
-	failed := false
+	failed, cut := false, false
 	for {
 		chunk, err := d.ReadDir(scanChunk)
 		ents = append(ents, chunk...)
 		if len(ents) > s.scanLimit {
-			ents = ents[:s.scanLimit]
-			s.alertBad(now, "a spool directory holds more entries than the agent lists")
+			// Not a bad file: a spool that is simply too long. trimCount below brings it
+			// back inside the bound, so the next listing is whole.
+			ents, cut = ents[:s.scanLimit], true
 			break
 		}
 		if err != nil {
@@ -313,9 +334,17 @@ func (s *Spool) scanKind(k Kind, now time.Time) {
 
 	list, total = s.expire(k, list, total, now)
 	list, total = s.cap(k, list, total, now)
+	if cut {
+		list, total = s.trimCount(k, list, total, now)
+	}
 
 	s.mu.Lock()
 	s.bytes[k] = total
+	if cut {
+		// Files were left unseen, so total is a part. The directory is at least as full as its
+		// cap, and a Heartbeat that said less would hide the backlog.
+		s.bytes[k] = max(total, s.limit(k))
+	}
 	// A name that was acknowledged or refused is skipped until the directory no longer lists it,
 	// so a scan that runs between an Ack and the delete never offers the file again.
 	listed := make(map[string]bool, len(list))
@@ -415,7 +444,7 @@ func (s *Spool) cap(k Kind, list []entry, total int64, now time.Time) ([]entry, 
 	}
 	list = out
 	if over {
-		s.raiseFull(now)
+		s.raiseFull(now, "the analytics spool is over its cap and the oldest files were deleted")
 	}
 	return list, total
 }
@@ -442,19 +471,42 @@ func (s *Spool) limit(k Kind) int64 {
 	return int64(min(uint64(maxLogBytes), total/5))
 }
 
-func (s *Spool) raiseFull(now time.Time) {
+// trimCount runs when a listing was cut at scanLimit: the directory holds more files than the
+// agent can list, which is a backlog and no tampering (dns's own writes are what filled it).
+// The cap and the age limit were judged on the part that was listed, so the oldest of that
+// part are deleted down to nine tenths of the bound, as a byte cap would, and the next listing
+// is whole. A log file counts its rows as dropped; a counter file leaves its marker.
+func (s *Spool) trimCount(k Kind, list []entry, total int64, now time.Time) ([]entry, int64) {
+	keep := s.scanLimit / 10 * 9
+	out := list[:0]
+	for i, e := range list {
+		if len(list)-i > keep && !(k == KindCnt && s.isMarker(e)) && s.dropFile(k, e) {
+			total -= e.size
+			continue
+		}
+		out = append(out, e)
+	}
+	s.raiseFull(now, "the analytics spool holds more files than the agent lists and the oldest were deleted")
+	return out, total
+}
+
+func (s *Spool) raiseFull(now time.Time, detail string) {
 	if now.Sub(s.fullAt) < fullAlertEvery && !s.fullAt.IsZero() {
 		return
 	}
 	s.fullAt = now
-	s.cfg.Alert.Alert(alert.Alert{Code: alert.SpoolFull, Detail: "the analytics spool is over its cap and the oldest files were deleted"})
+	s.cfg.Alert.Alert(alert.Alert{Code: alert.SpoolFull, Detail: detail})
 }
 
 // dropFile deletes a file the node will not send and says whether it did. A log file's rows
 // are counted. A counter file is replaced by a lost marker of its window, and the marker is
-// written first: a crash or a full disk between the two steps would otherwise leave no trace of
-// the window, which the reader then shows as quiet. If the marker cannot be written the file
-// stays, and the next scan tries again.
+// written first: a crash between the two steps would otherwise leave no trace of the window,
+// which the reader then shows as quiet. If the marker cannot be written the file stays, and the
+// next scan tries again. The one exception is a disk with no room (ENOSPC, EDQUOT): there every
+// marker write fails, so waiting would keep the very bytes that fill the disk, and the counter
+// directory is the largest thing the agent can free. The window is held in memory and its marker
+// is written when there is room (flushLost); only a restart before that loses it, which the
+// reader shows as quiet for that one window.
 func (s *Spool) dropFile(k Kind, e entry) bool {
 	if k == KindLog {
 		s.remove(k, e.name)
@@ -462,10 +514,37 @@ func (s *Spool) dropFile(k Kind, e entry) bool {
 		return true
 	}
 	if err := s.mark(e.ts, e.win); err != nil {
-		return false
+		if !errors.Is(err, syscall.ENOSPC) && !errors.Is(err, syscall.EDQUOT) {
+			return false
+		}
+		s.lostMu.Lock()
+		if len(s.lost) < maxLostQueue {
+			s.lost = append(s.lost, lostWindow{e.ts, e.win})
+		}
+		s.lostMu.Unlock()
 	}
 	s.remove(k, e.name)
 	return true
+}
+
+// flushLost writes the markers that a full disk held back, oldest first, and stops at the first
+// failure: the disk still has no room, and the rest wait for the next scan.
+func (s *Spool) flushLost() {
+	s.lostMu.Lock()
+	defer s.lostMu.Unlock()
+	n := 0
+	for ; n < len(s.lost); n++ {
+		if s.mark(s.lost[n].start, s.lost[n].window) != nil {
+			break
+		}
+	}
+	s.lost = append(s.lost[:0], s.lost[n:]...)
+}
+
+func (s *Spool) lostWaiting() bool {
+	s.lostMu.Lock()
+	defer s.lostMu.Unlock()
+	return len(s.lost) > 0
 }
 
 func (s *Spool) remove(k Kind, name string) { _ = s.root.Remove(path.Join(k.dir(), name)) }
