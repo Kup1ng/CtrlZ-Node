@@ -112,7 +112,8 @@ func TestAHostFaultAtDNSSchedulesAResendWithABackoff(t *testing.T) {
 // raises the alert, the next good ack ends it, and a dns that is gone has acknowledged nothing.
 func TestCatalogAckIsTheHeartbeatVersion(t *testing.T) {
 	mem := &alert.Memory{}
-	a := &Agent{al: mem}
+	// Faults is set because Connected(false) clears the free-bind fault; New always builds it.
+	a := &Agent{al: mem, cfg: Config{Faults: NewFaults()}}
 	a.onCatalogAck(4, "")
 	if a.catAcked.Load() != 4 {
 		t.Fatal("an ack was not kept")

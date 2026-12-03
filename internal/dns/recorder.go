@@ -139,6 +139,9 @@ type recInfo struct {
 	flags      sharedpolicy.Flags
 	trafficCat uint16
 	capt       *capResolver
+	// catVer is the version of the catalogue set that the query loaded, so the row names the
+	// set that decided it and not one swapped in while an upstream lookup ran.
+	catVer uint64
 }
 
 func (r *recInfo) fromFinal(f *sharedpolicy.Final) {
@@ -192,13 +195,7 @@ func (h *Handler) record(req *listen.Request, id *ident, qn *names.Name, res *re
 	if m := res.rep.Msg; m != nil {
 		ev.RCode = uint16(m.Rcode)
 	}
-	if h.cfg.Catalog != nil {
-		// The set in force when the row is written, which can be a newer one than the query
-		// read if a swap landed in between; the row's version is for analytics, not a gate.
-		if cs := h.cfg.Catalog(); cs != nil {
-			ev.CatalogVersion = cs.Version
-		}
-	}
+	ev.CatalogVersion = ri.catVer
 	if c := ri.capt; c != nil && c.ans != nil {
 		for i := range c.ans.Chain {
 			ev.Chain = append(ev.Chain, c.ans.Chain[i].Wire())

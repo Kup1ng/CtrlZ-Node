@@ -247,7 +247,8 @@ func (h *Handler) route(ctx context.Context, req *listen.Request, set *Settings,
 			if id.st != nil && !g.refused() && r.answered {
 				if level, client := id.levelOf(); level >= commonv1.AnalyticsLevel_ANALYTICS_LEVEL_SOME {
 					r.rec = recInfo{on: true, level: level, client: client, action: sharedpolicy.ActionBypass,
-						stage: sharedpolicy.StageSystem, ref: sharedpolicy.Ref{Kind: sharedpolicy.RefSystem}}
+						stage: sharedpolicy.StageSystem, ref: sharedpolicy.Ref{Kind: sharedpolicy.RefSystem},
+						catVer: catalogVersion(h.catalogSet())}
 				}
 			}
 			return r
@@ -317,7 +318,8 @@ func (h *Handler) route(ctx context.Context, req *listen.Request, set *Settings,
 		if level >= commonv1.AnalyticsLevel_ANALYTICS_LEVEL_SOME {
 			// soft_disabled is recorded with its own stage, and the degraded mode of SC 9.7
 			// with stage default and the reference "degraded" (p5-analytics 3.1).
-			r.rec = recInfo{on: true, level: level, client: client, capt: capt, stage: sharedpolicy.StageSoftDisabled}
+			r.rec = recInfo{on: true, level: level, client: client, capt: capt, stage: sharedpolicy.StageSoftDisabled,
+				catVer: catalogVersion(h.catalogSet())}
 			r.rec.action, r.rec.trafficCat = f.Action, f.TrafficCat
 			if id.st.degraded {
 				r.rec.stage, r.rec.ref = sharedpolicy.StageDefault, sharedpolicy.Ref{Kind: sharedpolicy.RefDegraded}
@@ -328,7 +330,10 @@ func (h *Handler) route(ctx context.Context, req *listen.Request, set *Settings,
 
 	// Steps 5 to 9: SelectStack, Pre, the cache and router, Post.
 	stack, window := sharedpolicy.SelectStack(id.st.view, id.stackClient(), now.Unix())
-	env := h.envFor(sv, id.st)
+	// One load of the catalogue set serves the decision and the row (K6): a swap that lands
+	// while an upstream lookup is running must not change the version the row names.
+	cs := h.catalogSet()
+	env := h.envForSet(cs, sv, id.st)
 	final, pre := sharedpolicy.DecideWithPre(ctx, in, stack, &env, rs)
 	if final.WantGrant && h.grants != nil {
 		var early *result
@@ -338,7 +343,7 @@ func (h *Handler) route(ctx context.Context, req *listen.Request, set *Settings,
 	}
 	r := ans(fromAnswer(q, qn, final.Answer))
 	if level >= commonv1.AnalyticsLevel_ANALYTICS_LEVEL_SOME {
-		r.rec = recInfo{on: true, level: level, client: client, capt: capt, window: window, pids: stack.ProfileIDs}
+		r.rec = recInfo{on: true, level: level, client: client, capt: capt, window: window, pids: stack.ProfileIDs, catVer: catalogVersion(cs)}
 		r.rec.fromFinal(&final)
 	}
 	return r
@@ -377,7 +382,13 @@ func (h *Handler) grantStep(ctx context.Context, req *listen.Request, id *ident,
 // envFor is env with what a proxy node adds: its location view and, for the pair of
 // this Endpoint, the peer's address and whether it is usable (4.4).
 func (h *Handler) envFor(sv *Serving, st *epState) sharedpolicy.Env {
-	env := h.env()
+	return h.envForSet(h.catalogSet(), sv, st)
+}
+
+// envForSet is envFor with the catalogue set the caller loaded, so that the same set
+// decides the query and is named in its analytics row.
+func (h *Handler) envForSet(cs *sharedpolicy.CatalogSet, sv *Serving, st *epState) sharedpolicy.Env {
+	env := h.envOf(cs)
 	g := h.grants
 	if g == nil {
 		return env
@@ -391,12 +402,28 @@ func (h *Handler) envFor(sv *Serving, st *epState) sharedpolicy.Env {
 	return env
 }
 
-func (h *Handler) env() sharedpolicy.Env {
+func (h *Handler) env() sharedpolicy.Env { return h.envOf(h.catalogSet()) }
+
+// catalogSet loads the catalogue pointer; nil when the node has none.
+func (h *Handler) catalogSet() *sharedpolicy.CatalogSet {
+	if h.cfg.Catalog == nil {
+		return nil
+	}
+	return h.cfg.Catalog()
+}
+
+// catalogVersion is the version a row names for a set, 0 for no set.
+func catalogVersion(cs *sharedpolicy.CatalogSet) uint64 {
+	if cs == nil {
+		return 0
+	}
+	return cs.Version
+}
+
+func (h *Handler) envOf(cs *sharedpolicy.CatalogSet) sharedpolicy.Env {
 	env := sharedpolicy.Env{Geo: h.cfg.Geo, NeverProxied: h.cfg.NeverProxied}
-	if h.cfg.Catalog != nil {
-		if cs := h.cfg.Catalog(); cs != nil {
-			env.Cat = cs.Cat
-		}
+	if cs != nil {
+		env.Cat = cs.Cat
 	}
 	if h.cfg.Self != nil {
 		env.Self = h.cfg.Self()

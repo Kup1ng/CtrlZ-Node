@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -271,4 +272,25 @@ func TestRecorderNilIsFree(t *testing.T) {
 func wireOf(s string) []byte {
 	n := names.MustString(s)
 	return append([]byte(nil), n.Wire()...)
+}
+
+// A query loads the catalogue pointer once (K6), so its row names the set that decided it
+// and not a newer one swapped in before the row is written (IN3-r1-1, IN3-r1-2). The
+// Catalog func here returns a new version on every call: a second load would show as a
+// version or a call count above the one the query used.
+func TestRecorderRowNamesTheSetTheQueryLoaded(t *testing.T) {
+	w, l := recWorld(t)
+	var calls atomic.Uint64
+	w.h.cfg.Catalog = func() *sharedpolicy.CatalogSet {
+		return &sharedpolicy.CatalogSet{Version: calls.Add(1)}
+	}
+	w.plain(epB, "allow.example.com", dns.TypeA)
+	e := one(t, l, "first query")
+	if calls.Load() != 1 || e.CatalogVersion != 1 {
+		t.Fatalf("the query loaded the catalogue %d times and its row names version %d, want 1 and 1", calls.Load(), e.CatalogVersion)
+	}
+	w.plain(epB, "allow.example.com", dns.TypeA)
+	if e = one(t, l, "second query"); calls.Load() != 2 || e.CatalogVersion != 2 {
+		t.Fatalf("the second query: %d loads, version %d, want 2 and 2", calls.Load(), e.CatalogVersion)
+	}
 }
