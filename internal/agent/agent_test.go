@@ -556,7 +556,10 @@ func TestLostHubRaisesOneAlertAndClearsIt(t *testing.T) {
 		t.Fatalf("cleared %d times while the hub is still silent", n)
 	}
 	l.skew.Store(0)
-	_ = s.Send(serverTime())
+	// With the node clock back, the silence is over at once, whether or not the agent has
+	// taken the new ServerTime. Wait until it has, or the next skew would stamp it.
+	_ = s.Send(skewedServerTime())
+	eventually(t, "the ServerTime taken", func() bool { return l.alerts.Count("clock_skew") > 0 })
 	eventually(t, "cleared", func() bool { return l.alerts.Cleared("hub_unreachable") == 1 })
 	// a second loss is a second alert
 	l.skew.Store(40)
@@ -613,7 +616,10 @@ func TestSecondHubLossInsideTheMinuteIsWrittenWhenItEnds(t *testing.T) {
 	l.skew.Store(40)
 	eventually(t, "the first alert", func() bool { return strings.Contains(last(), "alert code=hub_unreachable") })
 	l.skew.Store(0)
-	_ = s.Send(serverTime())
+	// As in TestLostHubRaisesOneAlertAndClearsIt: the clear can come before the ServerTime
+	// is taken, so wait for its clock_skew line before the clock moves again.
+	_ = s.Send(skewedServerTime())
+	eventually(t, "the ServerTime taken", func() bool { return strings.Contains(strings.Join(j.lines(), "\n"), "clock_skew") })
 	eventually(t, "the clear", func() bool { return strings.Contains(last(), "alert_clear code=hub_unreachable") })
 
 	// the hub is lost again, inside the minute of the first alert

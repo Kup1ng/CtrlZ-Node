@@ -288,6 +288,15 @@ func serverTime() *hubv1.HubMessage {
 	return &hubv1.HubMessage{Body: &hubv1.HubMessage_ServerTime{ServerTime: &hubv1.ServerTime{Now: time.Now().Unix()}}}
 }
 
+// skewedServerTime is a ServerTime that the agent answers with a clock_skew alert, so a
+// test can tell that the agent has taken it. The agent stores the time of the ServerTime
+// before it raises the alert, and a test that moves the node clock right after Send would
+// otherwise race the receive loop: a ServerTime read at the moved clock is fresh, so a hub
+// the test means to lose is never lost.
+func skewedServerTime() *hubv1.HubMessage {
+	return &hubv1.HubMessage{Body: &hubv1.HubMessage_ServerTime{ServerTime: &hubv1.ServerTime{Now: time.Now().Unix() + 10}}}
+}
+
 func headNotice(seq uint64) *hubv1.HubMessage {
 	return &hubv1.HubMessage{Body: &hubv1.HubMessage_HeadNotice{HeadNotice: &hubv1.HeadNotice{Seq: seq, Class: commonv1.EntryClass_ENTRY_CLASS_POLICY}}}
 }
