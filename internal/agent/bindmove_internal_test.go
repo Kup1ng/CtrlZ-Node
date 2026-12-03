@@ -468,3 +468,87 @@ func TestASecondMoveAfterDNSLeftTheFirstOldAddress(t *testing.T) {
 		t.Fatalf("old dns %v, dns serves on 10.0.0.2", o)
 	}
 }
+
+// B10N-r3-1, B10N-r3-2: the free pair is exempt from "same but binds" only beside bind
+// addresses, and only when the stored config could not take it (it would give one address to
+// two roles). A free pair that changes alone is other content under the applied version.
+func TestSameButBindsTakesTheFreePairOnlyForAStandIn(t *testing.T) {
+	const A, B = "10.0.0.1", "10.0.0.2"
+	stored := addrCfg(5, A, B)
+	stored.FreeBindIp, stored.FreeAdvertisedIp = []byte{10, 0, 0, 3}, []byte{7, 7, 7, 7}
+
+	alone := addrCfg(5, A, B)
+	alone.FreeBindIp, alone.FreeAdvertisedIp = []byte{10, 0, 0, 4}, []byte{7, 7, 7, 8}
+	if sameButBinds(stored, alone) {
+		t.Fatal("a free pair that changed alone counts as a bind change")
+	}
+	moved := addrCfg(5, "10.0.0.9", B)
+	moved.FreeBindIp, moved.FreeAdvertisedIp = []byte{10, 0, 0, 4}, []byte{7, 7, 7, 8}
+	if sameButBinds(stored, moved) {
+		t.Fatal("a free pair that the stored config could carry counts as a stand-in's")
+	}
+	// The stand-in's case: the new free address is the one dns stays on.
+	standIn := addrCfg(5, A, B)
+	hub := addrCfg(5, "10.0.0.9", B)
+	hub.FreeBindIp, hub.FreeAdvertisedIp = netip.MustParseAddr(A).AsSlice(), []byte{7, 7, 7, 7}
+	if !sameButBinds(standIn, hub) {
+		t.Fatal("the stand-in with the old free pair is not the same config as the hub's")
+	}
+	// A move of the bind addresses with the free pair unchanged is the plain case.
+	if !sameButBinds(stored, func() *hubv1.NodeConfig {
+		c := addrCfg(5, "10.0.0.9", B)
+		c.FreeBindIp, c.FreeAdvertisedIp = stored.FreeBindIp, stored.FreeAdvertisedIp
+		return c
+	}()) {
+		t.Fatal("a bind move with the same free pair")
+	}
+}
+
+func TestAFreePairChangeAloneUnderTheAppliedVersionIsRefused(t *testing.T) {
+	const A, B = "10.0.0.1", "10.0.0.2"
+	applied := addrCfg(5, A, B)
+	applied.FreeBindIp, applied.FreeAdvertisedIp = []byte{10, 0, 0, 3}, []byte{7, 7, 7, 7}
+	a, _ := bindAgent(t, applied, A, B)
+	a.cfgVersion.Store(5)
+	al := a.al.(*nopAlerts)
+
+	resend := addrCfg(5, A, B)
+	resend.FreeBindIp, resend.FreeAdvertisedIp = []byte{10, 0, 0, 4}, []byte{7, 7, 7, 8}
+	a.onNodeConfig(context.Background(), resend)
+	if al.n != 1 {
+		t.Fatalf("alerts %d, want the refusal", al.n)
+	}
+	if cur := a.nodeCfg.Load(); cur != applied {
+		t.Fatal("a free pair changed under the applied version was applied")
+	}
+	// Nor is it kept for the retry to apply later.
+	a.bind.mu.Lock()
+	held := a.bind.held
+	a.bind.held = resend
+	a.bind.mu.Unlock()
+	if held != nil {
+		t.Fatal("the refused build was kept as the held config")
+	}
+	a.retryBind(context.Background())
+	if cur := a.nodeCfg.Load(); cur != applied {
+		t.Fatal("the retry applied a free pair changed under the applied version")
+	}
+}
+
+// B10N-r3-3: the address dns says it serves on is taken as the old one only when it is the
+// one the applied config before named; an address it makes up is not.
+func TestADNSBindThatIsNotAnAppliedAddressIsNeverTakenAsOld(t *testing.T) {
+	a, _ := bindAgent(t, bindCfg(1, 1, 1))
+	a.beginDNSMove(netip.MustParseAddr("10.0.0.1")) // 1 to 2, open
+	for _, bad := range []string{"0.0.0.0", "::", "224.0.0.1", "203.0.113.7"} {
+		a.onProxyState(&sock.Msg{Type: sock.TypeProxyState, ProxyState: &sock.ProxyState{DNSBind: bad, Listening: true}})
+		a.beginDNSMove(netip.MustParseAddr("10.0.0.2")) // 2 to 3 before the first was confirmed
+		if o, _ := a.bindOld(); o != netip.MustParseAddr("10.0.0.1") {
+			t.Fatalf("dns_bind %s became the old address: %v", bad, o)
+		}
+	}
+	// The unspecified and multicast ones are not even stored.
+	if b := a.bindRun.dnsBound.Load(); b == nil || b.String() != "203.0.113.7" {
+		t.Fatalf("stored dns_bind %v", b)
+	}
+}

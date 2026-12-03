@@ -85,19 +85,58 @@ func testCert(t *testing.T, names []string) (tls.Certificate, *x509.CertPool) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: k, Leaf: leaf}, pool
 }
 
-// freePort finds a port that is free for TCP and UDP on 127.0.0.1.
+// handed out keeps freePort from returning one port twice in the process: the listeners it
+// found free are closed before the next is asked for, so the OS may offer the same port again.
+var (
+	handedMu sync.Mutex
+	handed   = map[int]bool{}
+)
+
+// freePort finds a port that is free for TCP and UDP on every address of the fake node. The
+// fake binds the same port on 127.0.0.1 to 127.0.0.4 (the proxy on .2), and a port that was
+// free on 127.0.0.1 alone was found taken on 127.0.0.2 in CI, where other test processes run
+// beside this one and their sockets (an ephemeral source port on that address) hold ports of
+// the same range.
 func freePort(t *testing.T) int {
 	t.Helper()
-	for i := 0; i < 50; i++ {
+	hosts := []string{fDNS, fProxy, fFree, fFallback}
+	for i := 0; i < 200; i++ {
 		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
 		port := pc.LocalAddr().(*net.UDPAddr).Port
-		l, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
 		pc.Close()
-		if err == nil {
-			l.Close()
+		handedMu.Lock()
+		taken := handed[port]
+		handedMu.Unlock()
+		if taken {
+			continue
+		}
+		var held []io.Closer
+		ok := true
+		for _, h := range hosts {
+			a := net.JoinHostPort(h, strconv.Itoa(port))
+			l, err := net.Listen("tcp", a)
+			if err != nil {
+				ok = false
+				break
+			}
+			held = append(held, l)
+			u, err := net.ListenPacket("udp", a)
+			if err != nil {
+				ok = false
+				break
+			}
+			held = append(held, u)
+		}
+		for _, c := range held {
+			c.Close()
+		}
+		if ok {
+			handedMu.Lock()
+			handed[port] = true
+			handedMu.Unlock()
 			return port
 		}
 	}
@@ -112,11 +151,13 @@ func newFake(t *testing.T, names ...string) *fake {
 	f.cert, f.pool = testCert(t, all)
 	f.ports = Ports{Plain: freePort(t), DoT: freePort(t), DoH: freePort(t), DoQ: freePort(t), DoH3: freePort(t),
 		ProxyHTTP: freePort(t), ProxyTLS: freePort(t), ProxyQUIC: freePort(t)}
+	// Registered first: a listener that fails to open ends the test with Fatal, and the ones
+	// opened before it must still be closed.
+	t.Cleanup(f.close)
 	f.startDNS(fDNS, false)
 	f.startDNS(fFallback, false)
 	f.startDNS(fFree, true)
 	f.startProxy()
-	t.Cleanup(f.close)
 	return f
 }
 

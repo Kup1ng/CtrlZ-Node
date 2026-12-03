@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"net/netip"
@@ -305,13 +306,32 @@ func (a *Agent) servedTrail() (uint64, bool) {
 	return a.bind.trail, a.bind.trailOn
 }
 
-// sameButBinds says whether two configs differ in their bind addresses alone (and in the free
-// pair, which stands in with them when the two would collide, localize).
-func sameButBinds(x, y *hubv1.NodeConfig) bool {
-	cx, cy := proto.Clone(x).(*hubv1.NodeConfig), proto.Clone(y).(*hubv1.NodeConfig)
+// sameButBinds says whether two configs differ in their bind addresses alone: stored is the
+// config in use, kept the one that would replace it under the same version.
+//
+// The free pair may differ as well, but only with the bind addresses and only for the reason
+// localize freezes it: the stored stand-in could not take the hub's new free pair (it would
+// give one address to two roles), so the old pair was stored with it. A free pair that
+// differs alone, or beside bind addresses that the stored config could carry, is other
+// content under the applied version, and that is refused (N4-r2-3, B10N-r3-1, B10N-r3-2).
+// The reason is judged from the two configs, not from what the agent remembers, so it holds
+// after a restart too.
+func sameButBinds(stored, kept *hubv1.NodeConfig) bool {
+	cx, cy := proto.Clone(stored).(*hubv1.NodeConfig), proto.Clone(kept).(*hubv1.NodeConfig)
 	cx.DnsBindIp, cy.DnsBindIp, cx.ProxyBindIp, cy.ProxyBindIp = nil, nil, nil, nil
 	cx.FreeBindIp, cy.FreeBindIp, cx.FreeAdvertisedIp, cy.FreeAdvertisedIp = nil, nil, nil, nil
-	return proto.Equal(cx, cy)
+	if !proto.Equal(cx, cy) {
+		return false
+	}
+	if bytes.Equal(stored.FreeBindIp, kept.FreeBindIp) && bytes.Equal(stored.FreeAdvertisedIp, kept.FreeAdvertisedIp) {
+		return true
+	}
+	if effective(stored.DnsBindIp) == effective(kept.DnsBindIp) && effective(stored.ProxyBindIp) == effective(kept.ProxyBindIp) {
+		return false
+	}
+	probe := proto.Clone(stored).(*hubv1.NodeConfig)
+	probe.FreeBindIp, probe.FreeAdvertisedIp = kept.FreeBindIp, kept.FreeAdvertisedIp
+	return wire.ValidateNodeConfig(probe) != nil
 }
 
 // retryBind looks again at a config that was held back: an address that was not local, or
@@ -363,10 +383,12 @@ func (a *Agent) beginDNSMove(prev netip.Addr) {
 	a.bind.mu.Lock()
 	if !a.bindRun.dnsMoving.Load() || !a.bind.dnsOld.IsValid() {
 		a.bind.dnsOld, a.bind.dnsSince = prev, a.now()
-	} else if b := a.bindRun.dnsBound.Load(); b != nil && b.IsValid() {
-		// dns has said where it serves: that is the address the table must keep. It is no
-		// longer the one the first move began from once dns has left it (B10N-r2-6).
-		a.bind.dnsOld = *b
+	} else if b := a.bindRun.dnsBound.Load(); b != nil && *b == prev.Unmap() {
+		// dns has said it serves on the address the config applied before names: that is the
+		// address the table must keep, though the first move began from another one (B10N-r2-6).
+		// Only that address is taken: dns_bind is what the dns process says, and an address it
+		// makes up must not reach nftables, the Xray deny list or bind-old (B10N-r3-3).
+		a.bind.dnsOld = prev
 	}
 	a.bind.dnsGrace = time.Time{}
 	a.bind.mu.Unlock()
@@ -460,7 +482,7 @@ func (a *Agent) onProxyState(m *sock.Msg) {
 	s := m.ProxyState
 	a.bindRun.proxyUp.Store(s.Listening)
 	a.bindRun.proxyAt.Store(a.now().UnixNano())
-	if ip, err := netip.ParseAddr(s.DNSBind); err == nil {
+	if ip, err := netip.ParseAddr(s.DNSBind); err == nil && !ip.IsUnspecified() && !ip.IsMulticast() {
 		ip = ip.Unmap()
 		a.bindRun.dnsBound.Store(&ip)
 	}
