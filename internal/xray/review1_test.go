@@ -388,6 +388,7 @@ func TestConfigOnlyInTheDrainingSlotIsRemovedFromIt(t *testing.T) {
 	m.st.Version = "v26.11.9"
 	m.slotUp = true
 	rec := runRec{ID: hexID(1), Gen: 1, Port: 20001, Outs: 1, Hash: "h", Frag: []byte(vless("198.51.100.7"))}
+	m.stuck.countOK.Store(true) // reconcile does nothing while no count has worked (NX-r2-1)
 	m.st.Drain = &drainRec{Slot: "a", Version: "v26.11.9", Running: []runRec{rec}, Until: time.Now().Add(time.Hour).UnixNano()}
 	m.reconcile(context.Background())
 	if len(m.st.Drain.Running) != 0 {

@@ -615,14 +615,21 @@ func (m *Manager) removeFromOld(ctx context.Context, id string) {
 func (m *Manager) tick(ctx context.Context) {
 	now := m.opt.Now()
 	m.syncGuard(ctx)
-	if !m.guardOn {
+	switch {
+	case !m.guardOn:
 		m.enforceOff(ctx)
+	case m.socketsMissing():
+		m.enforceNoCount(ctx)
+	default:
+		m.stopFailed = false
 	}
 	if !m.retryAt.IsZero() && !now.Before(m.retryAt) {
 		m.retryAt = time.Time{}
 		m.step(ctx) // what a transient failure left undone (retryIn)
 	}
-	if m.guardOn {
+	// supervise reads slotUp from the unit: with the count missing, a slot that is up
+	// anyway (a stop that failed) must not be taken for a serving one.
+	if m.guardOn && !m.socketsMissing() {
 		m.supervise(ctx)
 	}
 	m.expireRetired(ctx, now)

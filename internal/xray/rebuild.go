@@ -196,7 +196,9 @@ func (m *Manager) runRebuild(ctx context.Context) {
 		return
 	}
 	if m.socketsMissing() {
-		m.rbFail(rb, "no socket count")
+		// The rebuild waits and costs no try: reconcile already refuses the wanted configs
+		// with noSocketsText, which a working count clears. Spending tries here would leave
+		// a refusal and a retry timer of five minutes behind a count that healed (NX-r3-2).
 		return
 	}
 	if m.st.Drain != nil {
@@ -723,7 +725,9 @@ func (m *Manager) recover(ctx context.Context) {
 	live, livePID := false, 0
 	if st, err := m.opt.Units.Status(ctx, m.st.Slot); err == nil && st.Active {
 		live, livePID = true, st.PID
-		if m.guardOn {
+		// With the count missing a live slot is one whose stop failed: it is not adopted as
+		// up, and the tick stops it again (enforceNoCount).
+		if m.guardOn && !m.socketsMissing() {
 			m.slotUp = true
 			m.watch = watchState{pid: st.PID, restarts: st.Restarts, known: true}
 		}

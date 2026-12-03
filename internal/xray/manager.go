@@ -358,8 +358,10 @@ func (m *Manager) Run(ctx context.Context) {
 		m.checkSockets(ctx, m.opt.Now())
 	}
 	if m.socketsMissing() {
-		// Slots that outlived an earlier agent would run with the bound off.
-		m.stopSlots(ctx)
+		// Slots that outlived an earlier agent would run with the bound off. A stop that
+		// fails here is retried by the tick (enforceNoCount), and recover does not take
+		// such a slot as up.
+		m.stopForMissingCount(ctx)
 	}
 	if m.opt.Guard != nil {
 		go m.watchGuard(ctx)
@@ -404,7 +406,17 @@ func (m *Manager) socketsMissing() bool {
 // What the slots held stays in the state, and the loop starts them again from it once
 // the count works.
 func (m *Manager) stopForMissingCount(ctx context.Context) {
-	m.stopSlots(ctx)
+	m.enforceNoCount(ctx)
+}
+
+// enforceNoCount is enforceOff for a missing count: on every tick while the count is
+// missing (and the guard on) it stops any slot that is still up, so that one stop job
+// that failed (a D-Bus timeout, a refused job, a polkit rule) does not leave a slot
+// serving with the bound off and the credential of a removed config live in it
+// (NX-r3-3). The loop's own picture is "down" whatever the units say, so nothing
+// publishes such a slot as up or healthy.
+func (m *Manager) enforceNoCount(ctx context.Context) {
+	m.stopUnits(ctx, "an Xray slot could not be stopped while the socket count is missing")
 	m.slotUp = false
 	m.watch = watchState{} // the stop is no end of the process
 	m.death = nil
@@ -420,18 +432,19 @@ func (m *Manager) clearNoSocketsRefusals() {
 	}
 }
 
-// refuseNoSockets gives every wanted config that no slot runs the refusal that the
-// admin sees (the same state and field as a failed rebuild, 7.5 step 5), so a node
-// that cannot start Xray says why instead of staying pending.
+// refuseNoSockets gives every wanted config the refusal that the admin sees (the same
+// state and field as a failed rebuild, 7.5 step 5), so a node that cannot start Xray
+// says why instead of staying pending. It covers the configs that still have a running
+// record too: the saved running set outlives the slots, and those slots are down (or
+// being stopped) while the count is missing, so such a config serves nothing
+// (NX-r3-1). clearNoSocketsRefusals ends it, and the next step shows them applied again.
 func (m *Manager) refuseNoSockets() {
 	for _, id := range m.order {
 		c := m.wanted[id]
 		if s := m.status[id]; s != nil && s.kind == kRefused && s.hash == c.hash && s.err == noSocketsText {
 			continue
 		}
-		if m.running(id) == nil {
-			m.setStatus(id, kRefused, noSocketsText, c.hash)
-		}
+		m.setStatus(id, kRefused, noSocketsText, c.hash)
 	}
 }
 
@@ -784,7 +797,8 @@ func (m *Manager) refreshView() {
 // guard is off, Xray is down or the remote is marked stuck (6.4, 5.5).
 func (m *Manager) effectiveHealthy(id string) bool {
 	h := m.hl[id]
-	return h != nil && h.healthy && m.guardOn && m.slotUp && !m.downFault && !m.stuck.marked(id)
+	return h != nil && h.healthy && m.guardOn && m.slotUp && !m.downFault && !m.stuck.marked(id) &&
+		!m.socketsMissing() // defense in depth: no slot is published healthy with the bound off (NX-r3-3)
 }
 
 type locAgg struct {
@@ -913,6 +927,12 @@ func (m *Manager) tickAlerts() {
 // every local uid with no nft rule in front of it (5.5; B5 r2-8). A failed stop is
 // alerted once per stretch.
 func (m *Manager) enforceOff(ctx context.Context) {
+	m.stopUnits(ctx, "an Xray slot could not be stopped while the guard is off")
+}
+
+// stopUnits stops every unit that is up (or restarting) and alerts once per stretch of
+// failed stops.
+func (m *Manager) stopUnits(ctx context.Context, detail string) {
 	failed := false
 	for _, slot := range []string{"a", "b"} {
 		st, err := m.opt.Units.Status(ctx, slot)
@@ -925,8 +945,8 @@ func (m *Manager) enforceOff(ctx context.Context) {
 			failed = true
 		}
 	}
-	if failed && !m.stopFailed {
-		m.opt.Alert.Alert(alert.Alert{Code: "xray_slot_stop_failed", Detail: "an Xray slot could not be stopped while the guard is off"})
+	if failed && !m.stopFailed && m.opt.Alert != nil {
+		m.opt.Alert.Alert(alert.Alert{Code: "xray_slot_stop_failed", Detail: detail})
 	}
 	m.stopFailed = failed
 }
