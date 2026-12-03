@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"runtime/debug"
 	"time"
@@ -150,6 +151,9 @@ type OpenOptions struct {
 	// start; dns does not, because the agent hashed the file before it named it and the only
 	// writer of the directory is the agent. gtable.Open still reads every byte of the file.
 	VerifyHash bool
+
+	// afterMap is a test seam, called with the path of each table just mapped.
+	afterMap func(path string)
 }
 
 // Open opens every table of ref from dir and builds the set. It runs under recover: whatever
@@ -192,6 +196,13 @@ func Open(dir string, ref *policyv1.CatalogRef, opt OpenOptions) (set *Set, err 
 				return nil, merr
 			}
 			maps = append(maps, m)
+			if opt.afterMap != nil {
+				opt.afterMap(PathOf(dir, h))
+			}
+			// gtable.Open reads every byte of the file but recovers every panic itself, and would
+			// turn a fault into CodeOpen: a good table set aside for good and reported as hostile.
+			// The first touch of each page is made here, where the fault is still a fault.
+			touchPages(m.data)
 			var oerr error
 			if t, oerr = gtable.Open(m.data); oerr != nil {
 				return nil, &Error{Code: CodeOpen, File: h, Reason: reason.CodeOf(oerr)}
@@ -227,6 +238,22 @@ func Open(dir string, ref *policyv1.CatalogRef, opt OpenOptions) (set *Set, err 
 		return nil, &Error{Code: CodeSet}
 	}
 	return &Set{Policy: cs, Ref: proto.Clone(ref).(*policyv1.CatalogRef), maps: maps}, nil
+}
+
+// touchPages reads one byte of every page of b. Under Open's panic-on-fault a page the disk cannot
+// give panics here, in code that classifies it as CodeFault (drop the file and fetch it again).
+//
+//go:noinline
+func touchPages(b []byte) uint32 {
+	var sum uint32
+	step := os.Getpagesize()
+	for i := 0; i < len(b); i += step {
+		sum += uint32(b[i])
+	}
+	if len(b) > 0 {
+		sum += uint32(b[len(b)-1])
+	}
+	return sum // returned so the reads are live
 }
 
 // isFault reports whether a recovered value is the panic of an access to an address the process

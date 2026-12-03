@@ -203,7 +203,9 @@ type Agent struct {
 	// the first image runs from there and not from the start of the agent, because a node may wait
 	// a long time for its first entry.
 	catWantedAt atomic.Int64
-	// imageServed is set when an image was handed to dns (or one was already on disk at start),
+	// imageServed is set when an image was handed to dns in this run (an image on disk at start proves
+	// nothing: Apply writes it before the gate decides, so a held first image is on disk too; a node
+	// that did serve one and has a stored set opens the gate when Start serves that set),
 	// and imageHeld when the gate kept one back, so the gate releases only what it held.
 	imageServed atomic.Bool
 	imageHeld   atomic.Bool
@@ -364,7 +366,6 @@ func New(cfg Config) (*Agent, error) {
 		return nil, fmt.Errorf("agent: open the applied state: %w", err)
 	}
 	a.app = app
-	a.imageServed.Store(a.currentImage() != "")
 	a.cat = a.newCatalogManager()
 	if len(rep.Load.Lost) > 0 {
 		a.al.Alert(alert.Alert{Code: alert.StateDamaged, Detail: "the applied state was repaired at start"})

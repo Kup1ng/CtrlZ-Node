@@ -100,6 +100,9 @@ const (
 type Manager struct {
 	cfg Config
 
+	// afterMap is a test seam handed to the judging Open; nil in production.
+	afterMap func(path string)
+
 	mu      sync.Mutex
 	target  *policyv1.CatalogRef // the reference of the log, what the node wants to serve
 	use     *policyv1.CatalogRef // what dns was told to serve
@@ -396,7 +399,7 @@ func (m *Manager) judge(ref *policyv1.CatalogRef, report bool) bool {
 		}
 	}
 	// Every file was just hashed (or was in this run), so the open does not hash them again.
-	set, err := Open(m.cfg.Dir, ref, OpenOptions{})
+	set, err := Open(m.cfg.Dir, ref, OpenOptions{afterMap: m.afterMap})
 	if err == nil {
 		_ = set.Close()
 		return true

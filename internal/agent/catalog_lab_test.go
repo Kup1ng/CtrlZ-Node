@@ -109,3 +109,36 @@ func TestFirstImageWaitsForASetThatDoesNotComeThenGoes(t *testing.T) {
 	// The gate is looked at on the sweep's 5 s tick.
 	eventuallyWithin(t, 30*time.Second, "the image after the wait", func() bool { return l.lastDNS(sock.TypeImage) != nil })
 }
+
+// An agent that restarts while the first image is held (its first set is still being fetched) must
+// hold it again. The image is already on disk, but dns never got it; serving it now would leave every
+// filter matching nothing until the fetch ends. When the set then arrives, it goes before the image.
+func TestARestartWhileTheFirstImageIsHeldHoldsItAgain(t *testing.T) {
+	l := newLab(t, func(l *lab) { l.cfg.FirstSetWait = time.Hour })
+	w := catalogtest.New(t, 5, 3) // the hub has none of its files yet
+	b1 := storetest.Blob(t, "a.example.com")
+	l.addEntry([][]byte{b1}, &policyv1.ConfigEntry{PutEndpoints: []*policyv1.EndpointRecord{storetest.Endpoint(1, b1)}, Catalog: w.Ref})
+	l.start()
+	l.attachDNS()
+	s := l.session()
+	_ = s.Send(serverTime())
+	_ = s.Send(headNotice(1))
+	eventually(t, "applied_seq", func() bool { return lastHB(s).AppliedSeq == 1 })
+
+	l.restart()
+	l.attachDNS()
+	time.Sleep(2 * time.Second) // the image, if it were going to be sent, is sent at the start
+	if l.lastDNS(sock.TypeImage) != nil {
+		t.Fatal("the held first image was served after a restart, with no set")
+	}
+
+	for h, b := range w.Files {
+		l.hub.SetBlob(h, b)
+	}
+	eventuallyWithin(t, 60*time.Second, "the set and the image", func() bool {
+		return l.lastDNS(sock.TypeCatalog) != nil && l.lastDNS(sock.TypeImage) != nil
+	})
+	if c, i := l.firstDNS(sock.TypeCatalog), l.firstDNS(sock.TypeImage); c < 0 || i < c {
+		t.Fatalf("the image (%d) came before the set (%d)", i, c)
+	}
+}
