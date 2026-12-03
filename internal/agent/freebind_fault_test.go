@@ -10,6 +10,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/alert"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/conf"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/telem"
 )
 
 const freeFault = hubv1.NodeFault_NODE_FAULT_FREE_BIND_FAILED
@@ -22,7 +23,9 @@ func freeBindAgent(free netip.Addr) (*Agent, *alert.Memory) {
 	if free.IsValid() {
 		ac.FreeBindIP, ac.FreeAdvertisedIP = free, free
 	}
-	return &Agent{cfg: Config{Conf: ac, Faults: NewFaults()}, al: al}, al
+	// act is set because the dns Stats handler (P5 B1) hands the agent's drop count to
+	// it on every Stats message; New always builds it, so a bare Agent must too.
+	return &Agent{cfg: Config{Conf: ac, Faults: NewFaults()}, al: al, act: telem.NewActivity(nil, time.Now, nil)}, al
 }
 
 func heartbeatHas(a *Agent) bool {

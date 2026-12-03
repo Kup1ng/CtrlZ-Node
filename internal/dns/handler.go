@@ -576,15 +576,16 @@ func (h *Handler) stepMyIP(q *dns.Msg, id *ident, src netip.Addr) result {
 	return ans(nodataMsg(q, zn))
 }
 
-// refusal is the answer to a query 4b stops: Plain DNS is dropped without a
-// reply, DoT and DoQ get REFUSED, DoH and DoH3 HTTP 403. Only a counter records
-// it (T-047).
+// refusalFor builds the refusal and also records it for analytics (T-047).
 func (h *Handler) refusalFor(req *listen.Request, id *ident, g gateResult, now time.Time) result {
 	r := h.refusal(req, g)
 	h.recordRefusal(req, id, g, now)
 	return r
 }
 
+// refusal is the answer to a query 4b stops: Plain DNS is dropped without a
+// reply, DoT and DoQ get REFUSED, DoH and DoH3 HTTP 403. Only a counter records
+// it (T-047).
 func (h *Handler) refusal(req *listen.Request, g gateResult) result {
 	// The counter follows the order of 4b: Require Authorized IPs first, then
 	// admin_state, then a revocation (p4n-W7-r2-1).
