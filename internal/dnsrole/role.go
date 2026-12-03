@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
+
+	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/cookie"
@@ -17,6 +20,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/store"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/image"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/nodecfg"
+	"github.com/Kup1ng/CtrlZ-Node/internal/store/rolehold"
 )
 
 // HandlerFactory builds the query path. It is the one seam between this package
@@ -43,6 +47,9 @@ type Config struct {
 	Drain *DrainTimes
 	// OnReady, when set, is called with the bound addresses once the listeners are up.
 	OnReady func(*listen.Server)
+	// OnFreeReady, when set, is called with the FREE_IP server each time it is opened
+	// (a NodeConfig that sets or moves free_bind_ip opens a new one).
+	OnFreeReady func(*listen.Server)
 }
 
 // RefuseHandler answers every Plain, DoT and DoQ query REFUSED and every DoH
@@ -74,6 +81,10 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("dnsrole: no address to bind: %w", err)
 	}
 	lcfg := listen.Config{Ports: cfg.Ports, Observer: cfg.Observer}
+	// The role-check hold starts from the record on disk and the config dns serves, the
+	// same two things the agent decides it from, so no query is answered in the gap before
+	// the agent's first message (SC 5.2b, S-r2-4). A record that does not read holds.
+	env.SetHeld(startHeld(filepath.Join(cfg.Root, store.DirConfig), serving.Config))
 	switch serving.Source {
 	case nodecfg.PlainOnly:
 		// No valid NodeConfig on disk: Plain UDP and TCP on the address the install
@@ -87,7 +98,7 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 		lcfg.Bind = ip
 		if b, err := marshalConfig(serving.Config); err == nil {
-			env.setConfig(b) // proof_key zeroed: the real one comes from the agent
+			env.setConfig(b)
 		}
 	}
 	if im, err := image.OpenCurrent(imagesDir); err == nil {
@@ -106,6 +117,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	go rotateCookies(ctx, jar)
 
+	var free atomic.Pointer[freeListeners]
 	drain := newDrainCtl(env)
 	if cfg.Drain != nil {
 		drain.times = *cfg.Drain
@@ -120,6 +132,13 @@ func Run(ctx context.Context, cfg Config) error {
 	cl = sock.NewClient(cfg.SockPath, sock.ClientHandlers{
 		Message: func(m *sock.Msg) {
 			env.apply(m, imagesDir, func(n string) { cl.Send(ackMsg(n)) }, exempt)
+			if m.Type == sock.TypeConfig {
+				// A NodeConfig that sets, moves or clears free_bind_ip opens, moves or closes
+				// the FREE_IP listeners alone, with no restart (p4-nodes 7.9a, Listeners).
+				if f := free.Load(); f != nil {
+					f.Set(freeBindOf(env.Config()))
+				}
+			}
 			if m.Type == sock.TypeTable {
 				drain.sync() // the drain rule follows drain_since (SC 8a.6)
 			}
@@ -131,16 +150,27 @@ func Run(ctx context.Context, cfg Config) error {
 
 	lcfg.Handler, lcfg.Verify = handler, verify
 	lcfg.Limits, lcfg.Exempt, lcfg.Cookies = set, exempt, jar
+	// rotateCookies is the only rotator of the jar: the FREE_IP servers are opened and
+	// moved at any time and would each start a ticker of their own (N-r1-2, N-r1-9).
+	lcfg.NoRotate = true
 	lcfg.GetCertificate = env.GetCertificate
 	srv, err := listen.Start(ctx, lcfg)
 	if err != nil {
 		return fmt.Errorf("dnsrole: listeners: %w", err)
 	}
 	drain.attach(srv)
+	// The FREE_IP listeners are a second server, opened after the DNS_IP one so a free
+	// bind that fails cannot stop the node's identified service.
+	fl := newFreeListeners(ctx, lcfg, sink, cfg.OnFreeReady)
+	free.Store(fl)
+	fl.Set(freeBindOf(env.Config()))
 	if cfg.OnReady != nil {
 		cfg.OnReady(srv)
 	}
 	<-ctx.Done()
+	if f := free.Load(); f != nil {
+		f.Close()
+	}
 	srv.Close()
 	return nil
 }
@@ -173,6 +203,10 @@ func (e *Env) apply(m *sock.Msg, imagesDir string, ack func(string), exempt *lim
 	case sock.TypeFacts:
 		if m.Facts != nil {
 			e.setFacts(*m.Facts)
+		}
+	case sock.TypeRoleHold:
+		if m.RoleHold != nil {
+			e.SetHeld(m.RoleHold.Held)
 		}
 	case sock.TypeConfig:
 		if m.Config != nil {
@@ -217,6 +251,13 @@ func openImage(imagesDir, name string) (*image.Image, error) {
 		return nil, errors.New("dnsrole: not an image name")
 	}
 	return image.Open(filepath.Join(imagesDir, name))
+}
+
+// startHeld is the hold dns starts with: the stored record against the config it serves.
+// A record that does not read comes back as a hold, which is why its error is not used.
+func startHeld(configDir string, cfg *hubv1.NodeConfig) bool {
+	rec, _ := rolehold.New(configDir, nil).Load()
+	return rolehold.Held(rec, cfg)
 }
 
 func rotateCookies(ctx context.Context, j *cookie.Jar) {

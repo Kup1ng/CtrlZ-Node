@@ -477,6 +477,12 @@ evil=1' '10.0.0.5 x' 'not-an-ip' ''; do
 	done
 	grep -q 'install/bundle' /var/log/stub/fetch.log 2>/dev/null && fail 'the bundle was fetched with a token for a bad address'
 	nothing_installed 'bad addresses, semantic'
+	# D82: the third address is both options or neither, and never another role's address.
+	for bad in '--free-bind-ip 10.0.0.7' '--free-advertised-ip 203.0.113.7' '--free-bind-ip 10.0.0.5 --free-advertised-ip 203.0.113.7' '--free-bind-ip 10.0.0.7 --free-advertised-ip 203.0.113.6' '--free-bind-ip 10.0.0.7 --free-advertised-ip 203.0.113.7 --free-outgoing-ip 10.0.0.7'; do
+		# shellcheck disable=SC2086
+		if printf %s "$TOKEN" | sh /tmp/ctrlz-node.sh --hub hub.example --pin "$PIN" --token-stdin --root "$ROOTSHA" \n			--dns-bind-ip 10.0.0.5 --dns-advertised-ip 203.0.113.5 --proxy-bind-ip 10.0.0.6 --proxy-advertised-ip 203.0.113.6 $bad >/tmp/out 2>&1; then fail "free addresses accepted: $bad"; fi
+	done
+	nothing_installed 'bad free addresses'
 	# And good ones, IPv6 among them, pass the check.
 	"$W/bin/verify-lab" addr 10.0.0.5 2001:db8::5 || fail 'good addresses refused'
 	echo "PASS $SCEN"

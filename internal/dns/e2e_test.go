@@ -106,6 +106,19 @@ type e2e struct {
 	srv   *listen.Server
 	ports listen.Ports
 	pool  *x509.CertPool
+	// onFree sends the Plain clients to the FREE_IP listener (freeBind) instead of DNS_IP.
+	onFree bool
+}
+
+// freeBind is the address of the test node's FREE_IP listeners (SC 5.2b), a second loopback
+// address with the same ports as DNS_IP, 127.0.0.1.
+const freeBind = "127.0.0.254"
+
+// free is e with its Plain clients on FREE_IP: a query there is never identified.
+func (e *e2e) free() *e2e {
+	c := *e
+	c.onFree = true
+	return &c
 }
 
 func newE2E(t *testing.T) *e2e { return newE2EWith(t, nil) }
@@ -153,10 +166,28 @@ func newE2EWith(t *testing.T, wrap func(listen.Handler) listen.Handler) *e2e {
 	}
 	e.srv = srv
 	t.Cleanup(srv.Close)
+
+	// The FREE_IP server: Plain UDP and TCP on its own address, its own limits, no
+	// name-form exemption, and every request marked Free (SC 5.2b, On FREE_IP).
+	fset, err := limits.NewSet(limits.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fsrv, err := listen.Start(context.Background(), listen.Config{
+		Bind: netip.MustParseAddr(freeBind), Ports: e.ports, Handler: handler, Limits: fset, Cookies: jar,
+		Transports: []listen.Transport{listen.UDP, listen.TCP}, Free: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(fsrv.Close)
 	return e
 }
 
 func (e *e2e) addr(t listen.Transport) string {
+	if e.onFree && (t == listen.UDP || t == listen.TCP) {
+		return fmt.Sprintf("%s:%d", freeBind, e.ports.DNS)
+	}
 	p := e.ports.DNS
 	switch t {
 	case listen.DoT, listen.DoQ:
@@ -635,7 +666,7 @@ func TestE2ERequireAuthorizedIPs(t *testing.T) {
 		t.Fatalf("doh: %d %v", st, err)
 	}
 	// The DoH refusal is the roaming case: reported as a learned address.
-	if _, l, _ := e.rep.counts(); l != 1 {
+	if l, _ := e.rep.counts(); l != 1 {
 		t.Fatalf("learned %d", l)
 	}
 	// F's list holds loopback.
@@ -708,20 +739,17 @@ func TestE2EVerifyPage(t *testing.T) {
 	}
 }
 
-// The proof over UDP and the observation it makes, on the wire.
-func TestE2EProofOverUDP(t *testing.T) {
+// Since D82 a TXT query to a verify name gets no proof code and reports nothing,
+// on the wire (SC 3.5 is withdrawn; 5.2b, No trace).
+func TestE2EVerifyTXTHasNoCode(t *testing.T) {
 	e := newE2E(t)
 	label := newLabel(t)
 	r, err := e.udp("127.0.0.3", q(verifyName(label), dns.TypeTXT))
-	if err != nil || len(r.Answer) != 1 {
+	if err != nil || len(r.Answer) != 0 {
 		t.Fatalf("%v %v", r, err)
 	}
-	want := identity.ProofCode(e.proof, label, netip.MustParseAddr("127.0.0.3"))
-	if r.Answer[0].(*dns.TXT).Txt[0] != want {
-		t.Fatal("proof code")
-	}
-	if p, _, _ := e.rep.counts(); p != 1 {
-		t.Fatalf("proofs %d", p)
+	if l, a := e.rep.counts(); l != 0 || a != 0 {
+		t.Fatalf("reports: learned %d activity %d", l, a)
 	}
 }
 

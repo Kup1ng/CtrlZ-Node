@@ -16,6 +16,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Shared/wire"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/alert"
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/control"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/zonekeys"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/nodecfg"
@@ -45,7 +46,6 @@ func (a *Agent) onServerTime(now int64) {
 }
 
 func (a *Agent) onHeadNotice(seq uint64, _ bool) {
-	a.facts.LearnHead(seq)
 	for {
 		cur := a.highHead.Load()
 		if seq <= cur || a.highHead.CompareAndSwap(cur, seq) {
@@ -384,6 +384,9 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 		a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: "a NodeConfig did not validate"})
 		return
 	}
+	// A hub from before D82 still puts its proof_key at field 12, which is reserved here and so is kept as an unknown
+	// field. It is dropped at the door, in place, so no part of the node (the store, dns, a part) ever holds it (S-r1-1).
+	nodecfg.DropUnknown(c)
 	// A NodeConfig is applied only above the highest version applied (L1), which is
 	// persisted with the config, so a replay of an older one changes nothing.
 	// What the agent keeps, and what dns gets, is the config without its Xray
@@ -392,72 +395,100 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 	kept := nodecfg.Strip(c)
 	cur := a.cfgVersion.Load()
 	if c.Version < cur {
+		// Never silent: the hub's version floor is its own record of what it sent (and the
+		// version the Heartbeat reports trails the applied one while a dns restart is owed),
+		// so a hub whose record was lost (its clock stepped back) sends configs this node
+		// will keep refusing, and the owner must see it (N4-r1-5).
+		a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: "a NodeConfig below the applied version was refused"})
 		return
 	}
 	if c.Version == cur {
-		// The config on disk carries a stand-in proof_key, so after a restart the hub's
-		// build of that same version (it resends a cached build to a new stream, and
-		// then only when the content changes) is the one message that holds the real
-		// key. Take it once per run, when nothing else has been taken and the content
-		// is what is stored; do not save or restart dns again.
-		old := a.nodeCfg.Load()
-		if a.cfgTaken.Load() || old == nil || !sameConfigButKey(old, c) {
+		// The hub resends its build of the stored version to a new stream. Nothing is
+		// stored or restarted for it, and dns needs nothing: its copy holds no secret
+		// and is what it already has. The parts have no other source for the Xray
+		// fragments after a restart of the agent that their own files could not give
+		// back, so they get the build once per run, when it is the content that is
+		// stored. It is the same version, which is why Part.Config must be idempotent.
+		stored := a.nodeCfg.Load()
+		if stored == nil {
+			return
+		}
+		// Compared before the once-per-run return: a hub that lost its record can build other
+		// content under the applied version at any time of the run, and it must see the refusal
+		// then too (N4-r2-3). Only an identical resend is silent.
+		if !proto.Equal(stored, kept) {
+			a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: "a NodeConfig with other content under the applied version was refused"})
+			return
+		}
+		if a.cfgTaken.Load() {
 			return
 		}
 		a.cfgTaken.Store(true)
+		a.partsConfig(c, kept)
+		return
+	}
+	a.cfgTaken.Store(true)
+	applied := a.storeNodeConfig(ctx, c, kept)
+	if !applied {
+		return
+	}
+	a.partsConfig(c, kept)
+	a.afterConfigCerts()
+	a.afterConfig(ctx)
+}
+
+// storeNodeConfig marks the owed restart, stores the config and makes it the applied one. It is a
+// function of its own so owedMu is released by defer: the control queue recovers a panicking
+// callback, and a lock left held would stall systemLoop (restart, nft, host checks) and every
+// later NodeConfig with no alert (N4-r2-2).
+func (a *Agent) storeNodeConfig(ctx context.Context, c, kept *hubv1.NodeConfig) bool {
+	// owedMu is held from the marker to the moment the config is the applied one, so
+	// restartDNSIfDue, which clears the marker, never sees the marker written and the flag not
+	// yet set (N4-r1-7).
+	a.owedMu.Lock()
+	defer a.owedMu.Unlock()
+	// The restart dns is owed is written down before the config is stored: if the
+	// agent dies after the store, the next run must not take the stored config for
+	// the one dns was started with (that is what dnsKey is computed from at start).
+	a.mu.Lock()
+	// A NoSystem agent (a lab run) has no systemLoop to make the restart and no unit to
+	// restart, so it can never pay the debt: it would hold every clear back for good.
+	owed := !a.cfg.NoSystem && dnsKeyOf(c) != a.dnsKey
+	a.mu.Unlock()
+	if owed {
+		a.markDNSRestartOwed()
+	}
+	// The hold the new addresses call for is on disk, and dns has it, before the config
+	// is stored or handed on, and the role lock is kept until the config is the applied
+	// one: a node must never open an address it is not holding for, and a clear for the
+	// old addresses must not land between the two (SC 5.2b, S-r2-4, N-r1-1).
+	return a.applyWithRole(kept, func() bool {
+		if err := a.ncs.Save(c); err != nil {
+			a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: "a NodeConfig could not be stored"})
+			return false
+		}
+		a.cfgVersion.Store(c.Version)
 		a.nodeCfg.Store(kept)
+		a.role.cfgSeq = control.SeqOf(ctx) // under role.mu, with the config
+		// dns binds its listeners once, at its start, from the NodeConfig on disk: a
+		// first config ends its Plain-only fallback, and a new bind address moves it. The
+		// restart is owed from the moment the config is the applied one, inside the role
+		// lock, so a clear handled right after the apply already sees it owed (N-r2-5).
+		a.mu.Lock()
+		if key := dnsKeyOf(c); key != a.dnsKey {
+			a.dnsKey = key
+			a.dnsRestart.Store(!a.cfg.NoSystem)
+		}
+		a.lastApplied = c.Version
+		a.syncServedLocked()
+		a.mu.Unlock()
 		if a.srv != nil {
 			if b, err := proto.Marshal(kept); err == nil {
 				_ = a.srv.Publish(&sock.Msg{Type: sock.TypeConfig, Config: &sock.Config{NodeConfig: b}})
 			}
 		}
-		// The parts have no other source for the fragments after a restart of the
-		// agent that their own files could not give back, so they get this build too.
-		// It is the same version, which is why Part.Config must be idempotent.
-		a.partsConfig(c, kept)
-		return
-	}
-	a.cfgTaken.Store(true)
-	// The restart dns is owed is written down before the config is stored: if the
-	// agent dies after the store, the next run must not take the stored config for
-	// the one dns was started with (that is what dnsKey is computed from at start).
-	a.mu.Lock()
-	owed := dnsKeyOf(c) != a.dnsKey
-	a.mu.Unlock()
-	if owed {
-		a.markDNSRestartOwed()
-	}
-	if err := a.ncs.Save(c); err != nil {
-		a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: "a NodeConfig could not be stored"})
-		return
-	}
-	a.cfgVersion.Store(c.Version)
-	a.nodeCfg.Store(kept)
-	if a.srv != nil {
-		if b, err := proto.Marshal(kept); err == nil {
-			_ = a.srv.Publish(&sock.Msg{Type: sock.TypeConfig, Config: &sock.Config{NodeConfig: b}})
-		}
-	}
-	a.partsConfig(c, kept)
-	// dns binds its listeners once, at its start, from the NodeConfig on disk: a
-	// first config ends its Plain-only fallback, and a new bind address moves it.
-	a.mu.Lock()
-	if key := dnsKeyOf(c); key != a.dnsKey {
-		a.dnsKey = key
-		a.dnsRestart.Store(true)
-	}
-	a.mu.Unlock()
-	a.afterConfigCerts()
-	a.afterConfig(ctx)
-}
-
-// sameConfigButKey reports whether two NodeConfigs are the same apart from the
-// proof_key, which the stored one holds only as a stand-in, and the Xray fragments,
-// which it does not hold at all.
-func sameConfigButKey(a, b *hubv1.NodeConfig) bool {
-	x, y := nodecfg.Strip(a), nodecfg.Strip(b)
-	x.ProofKey, y.ProofKey = nil, nil
-	return proto.Equal(x, y)
+		return true
+	})
 }
 
 // onCertBundle takes a CertBundle. The names of a bundle are checked against the
@@ -583,13 +614,15 @@ func (a *Agent) heartbeat() *hubv1.Heartbeat {
 		pvb = nil
 	}
 	hb := &hubv1.Heartbeat{
-		NodeTime:          a.now().Unix(),
-		AppliedSeq:        a.app.AppliedSeq(),
-		NodeVersion:       a.cfg.Version,
-		BlobMajorMax:      uint32(blob.Major),
-		Quarantined:       a.quarantined.Load(),
-		PeerView:          pvb,
-		NodeConfigVersion: a.cfgVersion.Load(),
+		NodeTime:     a.now().Unix(),
+		AppliedSeq:   a.app.AppliedSeq(),
+		NodeVersion:  a.cfg.Version,
+		BlobMajorMax: uint32(blob.Major),
+		Quarantined:  a.quarantined.Load(),
+		PeerView:     pvb,
+		// The version dns runs on, not the version applied: the hub reads a change of it as
+		// "the restart is done" and only then judges the new bind addresses afresh (N-r2-1, N-r2-2).
+		NodeConfigVersion: a.servedVersion.Load(),
 	}
 	if v := a.unbVersion.Load(); v != nil {
 		hb.UnboundVersion = *v

@@ -1,6 +1,6 @@
 // Package dnsrole is the dns role's process: it reads what the agent hands it
 // over the agent socket (the serving image, the zone table in use, the facts of
-// SC 5.2a (c), the zone keys, the NodeConfig with its real proof_key, the
+// SC 5.2a (c), the zone keys, the NodeConfig, the role hold, the
 // revocations in force), runs the six listeners of internal/dns/listen with the
 // step-1 limits, and gives the query path an Env to read all of it from.
 //
@@ -69,6 +69,9 @@ type Env struct {
 	revs        atomic.Pointer[[]sock.RevItem]
 	keys        atomic.Pointer[[]*keyCert]
 	linkUp      atomic.Bool
+	// held is the role-check hold (SC 5.2b): the Plain listeners answer only the role TXT
+	// and REFUSED while it is set.
+	held atomic.Bool
 	// downSince is the Unix nanosecond since which the agent socket has been down, 0
 	// while it is up. A dns that has never connected counts from its own start.
 	downSince atomic.Int64
@@ -154,43 +157,31 @@ func (e *Env) Tables() TableState {
 	return st
 }
 
+// Held says whether the role check holds both Plain listeners (SC 5.2b).
+func (e *Env) Held() bool { return e.held.Load() }
+
+// SetHeld sets the hold. The agent decides it and tells dns over the socket; dns
+// also starts from the record on disk, so no query is served between its start and
+// the first message.
+func (e *Env) SetHeld(v bool) { e.held.Store(v) }
+
 // FreeOK is the whole decision of SC 5.2a (a) and (c) as the agent's facts give
 // it, false while the agent socket is down or no facts have arrived since it
-// came up. The query path still judges (b), the hop guard, itself. imageSeq is the
-// seq of the image the query path identified the source with (see servesApplied).
-func (e *Env) FreeOK(imageSeq uint64) bool {
+// came up. The query path still judges (b), the hop guard, itself.
+func (e *Env) FreeOK() bool {
 	f := e.facts.Load()
-	return e.linkUp.Load() && f != nil && f.FreeOK() && servesApplied(f, imageSeq)
-}
-
-// servesApplied is the part of caught-up (SC 5.2a (c)) that the agent cannot judge:
-// the claims that tell a tenant's device from a stranger are those of the image the
-// query path serves, and the agent's applied seq moves at the state commit, before
-// the image swap. A swap that failed, or an image dns could not open, leaves dns on
-// an older image while the facts say caught up, and a device whose claim is only in
-// the newer entry would be answered as a free stranger. Until the image catches up
-// the free path is refused (not_caught_up), the safe answer.
-//
-// imageSeq comes from the Handler's own Serving, never from the Env's image: the Env
-// stores a new image before the query path has swapped to it, so judging by the Env
-// would open the gate for a window in which sources are still told apart by the old
-// claims, for good if the swap then fails (p4n-MD-r3-1).
-func servesApplied(f *sock.Facts, imageSeq uint64) bool {
-	if f.AppliedSeq == 0 {
-		return true // nothing applied, so no claim exists to be missing
-	}
-	return imageSeq >= f.AppliedSeq
+	return e.linkUp.Load() && f != nil && f.FreeOK()
 }
 
 // FreeGate is FreeOK in its two parts, for the counters of SC 5.2a, which name the
 // first of (a) and (c) that fails: on is (a) and caughtUp is (c). Both are false
 // while the agent socket is down or no facts have arrived since it came up.
-func (e *Env) FreeGate(imageSeq uint64) (on, caughtUp bool) {
+func (e *Env) FreeGate() (on, caughtUp bool) {
 	f := e.facts.Load()
 	if !e.linkUp.Load() || f == nil {
 		return false, false
 	}
-	return f.FreeOn(), f.FreeCaughtUp() && servesApplied(f, imageSeq)
+	return f.FreeOn(), f.FreeCaughtUp()
 }
 
 // FreeQPS is the qps of the free_dns value in force, the node-wide budget, 0 when
@@ -215,30 +206,8 @@ func (e *Env) setFacts(f sock.Facts) {
 	e.facts.Store(&f)
 }
 
-// Config is the latest NodeConfig, or nil. The key lives in this process's memory
-// only. Its proof_key is the real one only after the hub has delivered a NodeConfig
-// in this agent run: from start until then (the hub unreachable, say) it is the 16
-// zero bytes of the stored copy, which p4-nodes 7.2 says means no code. Use ProofKey
-// to read it, which returns nil for that stand-in.
+// Config is the latest NodeConfig, or nil.
 func (e *Env) Config() *hubv1.NodeConfig { return e.config.Load() }
-
-// ProofKey is the proof_key to compute UDP verify codes with, or nil when there is
-// none to use: no NodeConfig yet, or the all-zero stand-in the agent publishes from
-// a stored config (p4-nodes 7.2: an all-zero key means no code). A query path that
-// answered with the stand-in would hand out codes anyone can compute and that the
-// hub's txt_code_hash would never match.
-func (e *Env) ProofKey() []byte {
-	c := e.config.Load()
-	if c == nil {
-		return nil
-	}
-	for _, b := range c.ProofKey {
-		if b != 0 {
-			return c.ProofKey
-		}
-	}
-	return nil
-}
 
 // Zones are the live zones of the NodeConfig, parsed.
 func (e *Env) Zones() []names.Name {

@@ -4,7 +4,11 @@
 #
 #   printf %s '<token>' | sudo sh /tmp/ctrlz-node.sh --hub HOST --pin sha256//SPKI \
 #       --token-stdin --root SHA256 --dns-bind-ip A --dns-advertised-ip B \
-#       --proxy-bind-ip C --proxy-advertised-ip D
+#       --proxy-bind-ip C --proxy-advertised-ip D \
+#       [--free-bind-ip E --free-advertised-ip F]
+#
+# The optional third address (D82, shared contract 5.2b) serves free Plain DNS and nothing
+# else. Both of its options are given or neither: the script refuses one without the other.
 #
 # The command checked this script's own SHA-256 first. From here the order is the
 # design: refuse anything but Ubuntu 24.04 before any change; under the hub's key
@@ -62,6 +66,8 @@ DNS_BIND=
 DNS_ADV=
 PROXY_BIND=
 PROXY_ADV=
+FREE_BIND=
+FREE_ADV=
 FREE_OUT=
 PANEL_ADDRS=
 while [ $# -gt 0 ]; do
@@ -81,6 +87,8 @@ while [ $# -gt 0 ]; do
 	--dns-advertised-ip) DNS_ADV=$2 ;;
 	--proxy-bind-ip) PROXY_BIND=$2 ;;
 	--proxy-advertised-ip) PROXY_ADV=$2 ;;
+	--free-bind-ip) FREE_BIND=$2 ;;
+	--free-advertised-ip) FREE_ADV=$2 ;;
 	--free-outgoing-ip) FREE_OUT=$2 ;;
 	--panel-addrs) PANEL_ADDRS=$2 ;;
 	*) die 'unknown option (the token is read from stdin only)' ;;
@@ -109,6 +117,15 @@ is_ip() {
 for a in "$DNS_BIND" "$DNS_ADV" "$PROXY_BIND" "$PROXY_ADV"; do
 	is_ip "$a" || die 'the four addresses (--dns-bind-ip, --dns-advertised-ip, --proxy-bind-ip, --proxy-advertised-ip) must be IP addresses'
 done
+# The third address is both or neither (the hub refuses half a pair too), and it is never
+# one of the node's other addresses: the node tells the free listener from the identified
+# one by the address a packet arrives on.
+if [ -n "$FREE_BIND" ] || [ -n "$FREE_ADV" ]; then
+	[ -n "$FREE_BIND" ] && [ -n "$FREE_ADV" ] || die '--free-bind-ip and --free-advertised-ip are given together or not at all'
+	is_ip "$FREE_BIND" && is_ip "$FREE_ADV" || die 'the free addresses (--free-bind-ip, --free-advertised-ip) must be IP addresses'
+	[ "$FREE_BIND" != "$DNS_BIND" ] && [ "$FREE_BIND" != "$PROXY_BIND" ] && [ "$FREE_ADV" != "$DNS_ADV" ] && [ "$FREE_ADV" != "$PROXY_ADV" ] || die 'a free address equals a dns or proxy address'
+	[ "$FREE_OUT" != "$FREE_BIND" ] && [ "$FREE_OUT" != "$FREE_ADV" ] || die '--free-outgoing-ip is a free address'
+fi
 [ -z "$FREE_OUT" ] || is_ip "$FREE_OUT" || die 'bad --free-outgoing-ip'
 case $PANEL_ADDRS in *[!0-9a-fA-F:.,]*) die 'bad --panel-addrs' ;; esac
 
@@ -122,6 +139,7 @@ check_addrs() {
 	_v=$1
 	shift
 	set -- "$DNS_BIND" "$DNS_ADV" "$PROXY_BIND" "$PROXY_ADV"
+	[ -z "$FREE_BIND" ] || set -- "$@" "$FREE_BIND" "$FREE_ADV"
 	[ -z "$FREE_OUT" ] || set -- "$@" "$FREE_OUT"
 	if [ -n "$PANEL_ADDRS" ]; then
 		_ifs=$IFS
@@ -131,7 +149,7 @@ check_addrs() {
 		set -- "$@" $PANEL_ADDRS
 		IFS=$_ifs
 	fi
-	"$_v" addr "$@" || die 'an address is not one the node can run with (--dns-bind-ip, --dns-advertised-ip, --proxy-bind-ip, --proxy-advertised-ip, --free-outgoing-ip, --panel-addrs)'
+	"$_v" addr "$@" || die 'an address is not one the node can run with (--dns-bind-ip, --dns-advertised-ip, --proxy-bind-ip, --proxy-advertised-ip, --free-bind-ip, --free-advertised-ip, --free-outgoing-ip, --panel-addrs)'
 }
 
 # The address curl dials: host, host:port, [v6] or [v6]:port, and a bare IPv6 is bracketed.
@@ -265,6 +283,7 @@ set -- --stage "$STAGE" --version "$BUNDLE_VERSION" --hub "$HUB" --pin "$PIN" \
 	--root-json "$WORK/root.json" --node-ca "$WORK/node_ca.pem" --enroll-token-file "$TOK/token" \
 	--dns-bind-ip "$DNS_BIND" --dns-advertised-ip "${DNS_ADV:-$DNS_BIND}" \
 	--proxy-bind-ip "$PROXY_BIND" --proxy-advertised-ip "${PROXY_ADV:-$PROXY_BIND}"
+[ -z "$FREE_BIND" ] || set -- "$@" --free-bind-ip "$FREE_BIND" --free-advertised-ip "$FREE_ADV"
 [ -z "$FREE_OUT" ] || set -- "$@" --free-outgoing-ip "$FREE_OUT"
 [ -z "$PANEL_ADDRS" ] || set -- "$@" --panel-addrs "$PANEL_ADDRS"
 sh "$STAGE/packaging/install/apply.sh" install "$@"

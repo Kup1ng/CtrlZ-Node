@@ -167,20 +167,25 @@ func TestPlainClaimCases(t *testing.T) {
 	w := newWorld(t)
 	free := &fakeFree{}
 	w.h.cfg.Free = free
-	// A stranger goes to the free path when there is one.
+	// On DNS_IP a stranger is REFUSED and never reaches the free path (SC 5.2b).
 	r := w.call(qopt{t: listen.TCP, src: "127.0.0.3"}, "www.example.com", dns.TypeA)
+	if free.called || rcodeOf(r) != "REFUSED" {
+		t.Fatalf("a stranger on DNS_IP: called=%v %s", free.called, rcodeOf(r))
+	}
+	// On FREE_IP every source goes to the free path when there is one.
+	r = w.call(qopt{t: listen.TCP, src: "127.0.0.3", free: true}, "www.example.com", dns.TypeA)
 	if !free.called || r.Msg == nil || aAddrs(r.Msg)[0] != "192.0.2.123" {
 		t.Fatalf("free path not used: %+v", r)
 	}
 	// A node's own address is dropped before the free path is asked.
 	free.called = false
-	r = w.call(qopt{t: listen.TCP, src: "8.8.4.4"}, "www.example.com", dns.TypeA)
+	r = w.call(qopt{t: listen.TCP, src: "8.8.4.4", free: true}, "www.example.com", dns.TypeA)
 	if !r.Drop || free.called {
 		t.Fatalf("hop guard: %+v called=%v", r, free.called)
 	}
 	// A free path that does not take the query leaves REFUSED.
 	free.refuse = true
-	r = w.call(qopt{t: listen.TCP, src: "127.0.0.3"}, "www.example.com", dns.TypeA)
+	r = w.call(qopt{t: listen.TCP, src: "127.0.0.3", free: true}, "www.example.com", dns.TypeA)
 	if rcodeOf(r) != "REFUSED" {
 		t.Fatalf("%s", rcodeOf(r))
 	}

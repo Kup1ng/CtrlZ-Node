@@ -76,7 +76,7 @@ func TestSystemNamesWithNoIdentity(t *testing.T) {
 		}
 	}
 	// ...a free query on Plain DNS...
-	stranger := qopt{t: listen.TCP, src: "127.0.0.3"}
+	stranger := qopt{t: listen.TCP, src: "127.0.0.3", free: true}
 	r := w.call(stranger, "pick-any-name.metric.gstatic.com", dns.TypeA)
 	if !free.called || len(aAddrs(r.Msg)) != 1 || aAddrs(r.Msg)[0] != "192.0.2.123" {
 		t.Fatalf("free: %+v", r)
@@ -84,7 +84,7 @@ func TestSystemNamesWithNoIdentity(t *testing.T) {
 	// ...and what the identity gives when the free path does not take it: the
 	// silent drop for a node's address.
 	free.called = false
-	if r := w.call(qopt{t: listen.TCP, src: "8.8.4.4"}, "pick-any-name.metric.gstatic.com", dns.TypeA); !r.Drop || free.called {
+	if r := w.call(qopt{t: listen.TCP, src: "8.8.4.4", free: true}, "pick-any-name.metric.gstatic.com", dns.TypeA); !r.Drop || free.called {
 		t.Fatalf("hop guard on a wildcard name: %+v", r)
 	}
 	// A non-wildcard name from a stranger on Plain DNS does not use the free path.
@@ -114,7 +114,7 @@ func TestIsolatedSynth(t *testing.T) {
 	w.back.fail.Store(false)
 	w.cache.Purge(cache.Shared)
 	// Isolated mode.
-	w.h.SetSettings(NewSettings(w.settings.zones, w.settings.panel, w.settings.selfIP, w.proof, true))
+	w.h.SetSettings(NewSettings(w.settings.zones, w.settings.panel, w.settings.selfIP, true))
 	before := w.back.total.Load()
 	wantA(t, "isolated", w.dot(epA, name, dns.TypeA), selfDNSIP)
 	if w.back.total.Load() != before {
@@ -240,7 +240,7 @@ func TestMyIP(t *testing.T) {
 func TestTwoZones(t *testing.T) {
 	w := newWorld(t)
 	other := names.MustString("dns.other.test")
-	w.h.SetSettings(NewSettings(append(w.settings.zones, other), w.settings.panel, w.settings.selfIP, w.proof, false))
+	w.h.SetSettings(NewSettings(append(w.settings.zones, other), w.settings.panel, w.settings.selfIP, false))
 	apex := qopt{t: listen.DoT, sni: "dns.other.test"}
 	wantA(t, "name in the second zone", w.call(apex, rid(epA)+".dns.other.test", dns.TypeA), "8.8.8.8")
 	r := w.call(apex, "dns.other.test", dns.TypeSOA)
@@ -340,15 +340,15 @@ func TestRefusedIdentityGetsNoWildcardSystemNames(t *testing.T) {
 // no verify answer, no observation, and myip does not take it (p4n-W7-r3-2).
 func TestQnameWithPortSuffixIsOutOfZone(t *testing.T) {
 	w := newWorld(t)
-	apex := qopt{t: listen.UDP, src: "127.0.0.3"}
+	apex := qopt{t: listen.UDP, src: "127.0.0.3", free: true}
 	label := newLabel(t)
-	proofs, _, _ := w.rep.counts()
+	learned0, acts0 := w.rep.counts()
 	r := w.call(apex, label+".verify."+testZone+":80", dns.TypeA)
 	if r.Msg != nil && (r.Msg.Authoritative || len(r.Msg.Answer) != 0) {
 		t.Fatalf("answered as the zone: %v", r.Msg)
 	}
-	if p, _, _ := w.rep.counts(); p != proofs {
-		t.Fatal("an observation was reported")
+	if l, a := w.rep.counts(); l != learned0 || a != acts0 {
+		t.Fatal("a query of the out-of-zone verify name was reported")
 	}
 	// myip with a port is not the reserved name: with no identity it is a plain
 	// out-of-zone name for the free path, not the myip refusal.

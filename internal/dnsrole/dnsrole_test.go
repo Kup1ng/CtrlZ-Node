@@ -50,11 +50,12 @@ func eventually(t *testing.T, what string, f func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-func nodeConfig(t *testing.T, bind string, key []byte) *hubv1.NodeConfig {
+// key is a leftover of the proof key that D82 removed; it is ignored.
+func nodeConfig(t *testing.T, bind string) *hubv1.NodeConfig {
 	t.Helper()
 	ip := net.ParseIP(bind).To4()
 	return &hubv1.NodeConfig{Version: 1, DnsBindIp: ip, DnsAdvertisedIp: []byte{8, 8, 8, 8}, ProxyBindIp: ip, ProxyAdvertisedIp: []byte{8, 8, 8, 8},
-		Zones: []string{"dns.example.net"}, PanelHostnames: []string{"panel.example.net"}, Mode: commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE, ProofKey: key}
+		Zones: []string{"dns.example.net"}, PanelHostnames: []string{"panel.example.net"}, Mode: commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE}
 }
 
 // buildImage makes an image with n Endpoints whose resolver ids are rid0, rid1, ...
@@ -96,20 +97,20 @@ func zoneKey(t *testing.T, sans ...string) *sock.ZoneKey {
 
 func TestFreePathIsOffWhileTheLinkIsDown(t *testing.T) {
 	e := newEnv()
-	if e.FreeOK(0) {
+	if e.FreeOK() {
 		t.Fatal("free path on with no facts")
 	}
-	good := sock.Facts{ServerTimeSeen: true, CaughtUpOnce: true, LagOK: true, FreeSet: true, FreeEnabled: true, FreeQPS: 40, FreeVersion: 3}
+	good := sock.Facts{ServerTimeSeen: true, FreeSet: true, FreeEnabled: true, FreeQPS: 40, FreeVersion: 3}
 	e.apply(&sock.Msg{Type: sock.TypeFacts, Facts: &good}, "", func(string) {}, nil)
-	if e.FreeOK(0) {
+	if e.FreeOK() {
 		t.Fatal("facts without a link")
 	}
 	e.linkUp.Store(true)
-	if !e.FreeOK(0) || e.FreeQPS() != 40 {
+	if !e.FreeOK() || e.FreeQPS() != 40 {
 		t.Fatal("link up and facts good")
 	}
 	e.linkUp.Store(false)
-	if e.FreeOK(0) {
+	if e.FreeOK() {
 		t.Fatal("a dns cut off from the agent must not serve on facts nothing refreshes")
 	}
 	// the image is kept while the link is down: nothing here clears it
@@ -117,7 +118,7 @@ func TestFreePathIsOffWhileTheLinkIsDown(t *testing.T) {
 	bad := good
 	bad.OffFloor = 9
 	e.apply(&sock.Msg{Type: sock.TypeFacts, Facts: &bad}, "", func(string) {}, nil)
-	if e.FreeOK(0) {
+	if e.FreeOK() {
 		t.Fatal("the off floor is above the value in force")
 	}
 }
@@ -169,7 +170,7 @@ func TestCertificateProvider(t *testing.T) {
 	root := t.TempDir()
 	name := buildImage(t, root, 5, 2)
 	e := newEnv()
-	e.setConfig(mustMarshal(nodeConfig(t, "10.0.0.5", make([]byte, 16))))
+	e.setConfig(mustMarshal(nodeConfig(t, "10.0.0.5")))
 	im, err := image.Open(filepath.Join(root, store.DirImage, name))
 	if err != nil {
 		t.Fatal(err)
@@ -291,7 +292,7 @@ func TestRunWithTheAgentSocket(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, store.DirConfig), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := nodecfg.New(filepath.Join(root, store.DirConfig), nil).Save(nodeConfig(t, "127.0.0.1", storetest.RandomSecret(t, 32))); err != nil {
+	if err := nodecfg.New(filepath.Join(root, store.DirConfig), nil).Save(nodeConfig(t, "127.0.0.1")); err != nil {
 		t.Fatal(err)
 	}
 	name := buildImage(t, root, 3, 1)
@@ -313,10 +314,9 @@ func TestRunWithTheAgentSocket(t *testing.T) {
 	defer cancel()
 	go srv.Serve(ctx)
 	defer srv.Close()
-	realKey := storetest.RandomSecret(t, 32)
-	_ = srv.Publish(&sock.Msg{Type: sock.TypeConfig, Config: &sock.Config{NodeConfig: mustMarshal(nodeConfig(t, "127.0.0.1", realKey))}})
+	_ = srv.Publish(&sock.Msg{Type: sock.TypeConfig, Config: &sock.Config{NodeConfig: mustMarshal(nodeConfig(t, "127.0.0.1"))}})
 	_ = srv.Publish(&sock.Msg{Type: sock.TypeImage, Image: &sock.Image{Name: name}})
-	_ = srv.Publish(&sock.Msg{Type: sock.TypeFacts, Facts: &sock.Facts{ServerTimeSeen: true, CaughtUpOnce: true, LagOK: true, FreeSet: true, FreeEnabled: true, FreeQPS: 9, FreeVersion: 1}})
+	_ = srv.Publish(&sock.Msg{Type: sock.TypeFacts, Facts: &sock.Facts{ServerTimeSeen: true, FreeSet: true, FreeEnabled: true, FreeQPS: 9, FreeVersion: 1}})
 
 	var env *Env
 	var sink *Sink
@@ -345,9 +345,9 @@ func TestRunWithTheAgentSocket(t *testing.T) {
 			return false
 		}
 	})
-	eventually(t, "the free path on", func() bool { return env.FreeOK(0) })
-	if c := env.Config(); c == nil || !bytesEqual(c.ProofKey, realKey) {
-		t.Error("the real proof_key did not arrive from the agent")
+	eventually(t, "the free path on", func() bool { return env.FreeOK() })
+	if c := env.Config(); c == nil || c.Version != 1 {
+		t.Error("the NodeConfig did not arrive from the agent")
 	}
 	if im := env.Image(); im == nil || im.Seq() != 3 {
 		t.Error("image")
@@ -388,7 +388,7 @@ func TestRunWithTheAgentSocket(t *testing.T) {
 	})
 	// the link going down: the free path is off, the image stays
 	srv.Close()
-	eventually(t, "free path off", func() bool { return !env.FreeOK(0) })
+	eventually(t, "free path off", func() bool { return !env.FreeOK() })
 	if env.Image() == nil {
 		t.Error("the image was dropped with the link")
 	}
@@ -402,19 +402,19 @@ func bytesEqual(a, b []byte) bool { return string(a) == string(b) }
 // drop) clears them, so the free path stays off until the new run has sent its own.
 func TestReconnectClearsTheAgentsFacts(t *testing.T) {
 	e := newEnv()
-	good := sock.Facts{ServerTimeSeen: true, CaughtUpOnce: true, LagOK: true, FreeSet: true, FreeEnabled: true, FreeQPS: 40, FreeVersion: 3}
+	good := sock.Facts{ServerTimeSeen: true, FreeSet: true, FreeEnabled: true, FreeQPS: 40, FreeVersion: 3}
 	e.setLink(true)
 	e.apply(&sock.Msg{Type: sock.TypeFacts, Facts: &good}, "", func(string) {}, nil)
-	if !e.FreeOK(0) {
+	if !e.FreeOK() {
 		t.Fatal("link up and facts good")
 	}
 	e.setLink(false)
 	e.setLink(true) // the agent came back; its facts message has not arrived yet
-	if e.FreeOK(0) {
+	if e.FreeOK() {
 		t.Fatal("free queries answered on the previous run's facts")
 	}
 	e.apply(&sock.Msg{Type: sock.TypeFacts, Facts: &good}, "", func(string) {}, nil)
-	if !e.FreeOK(0) {
+	if !e.FreeOK() {
 		t.Fatal("the new facts must turn it on")
 	}
 }
@@ -423,7 +423,7 @@ func TestReconnectClearsTheAgentsFacts(t *testing.T) {
 // dns, which would otherwise keep offering it as the fallback.
 func TestConfigRetiresTheKeyOfAGoneZone(t *testing.T) {
 	e := newEnv()
-	two := nodeConfig(t, "10.0.0.5", make([]byte, 16))
+	two := nodeConfig(t, "10.0.0.5")
 	two.Zones = []string{"dns.example.net", "dns.old.example"}
 	e.setConfig(mustMarshal(two))
 	e.apply(&sock.Msg{Type: sock.TypeZoneKey, ZoneKey: zoneKey(t, "dns.example.net", "*.dns.example.net", "*.verify.dns.example.net")}, "", nil, nil)
@@ -431,7 +431,7 @@ func TestConfigRetiresTheKeyOfAGoneZone(t *testing.T) {
 	if n := len(*e.keys.Load()); n != 2 {
 		t.Fatalf("keys = %d", n)
 	}
-	one := nodeConfig(t, "10.0.0.5", make([]byte, 16))
+	one := nodeConfig(t, "10.0.0.5")
 	one.Version = 2
 	e.setConfig(mustMarshal(one))
 	ks := *e.keys.Load()
@@ -588,23 +588,6 @@ func TestAcmeChallengeIsJudgedInHubTime(t *testing.T) {
 	}
 }
 
-// p4n-W5b-r7-2: the stand-in proof_key of a stored config is no key.
-func TestProofKeyIsNilForTheStandIn(t *testing.T) {
-	e := newEnv()
-	if e.ProofKey() != nil {
-		t.Fatal("a key before any config")
-	}
-	e.config.Store(&hubv1.NodeConfig{ProofKey: make([]byte, 16)})
-	if e.ProofKey() != nil {
-		t.Fatal("the all-zero stand-in is returned as a key")
-	}
-	real := []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7}
-	e.config.Store(&hubv1.NodeConfig{ProofKey: real})
-	if string(e.ProofKey()) != string(real) {
-		t.Fatal("the real key is not returned")
-	}
-}
-
 // Merge B: the query path swaps to a new image before dns confirms it. The agent
 // ends a revocation on the confirmation, so a confirmation sent first would leave a
 // window in which the revocation is gone and the old image still serves.
@@ -631,66 +614,28 @@ func TestTheQueryPathSeesAnImageBeforeItIsConfirmed(t *testing.T) {
 }
 
 // FreeGate splits FreeOK in (a) and (c) for the counters, and is false in both
-// while the agent cannot be read.
+// while the agent cannot be read. (c) is the first ServerTime alone (SC 5.2b).
 func TestFreeGateSplitsTheFactsAndIsOffWhileTheLinkIsDown(t *testing.T) {
 	e := newEnv()
-	if on, caught := e.FreeGate(0); on || caught {
+	if on, caught := e.FreeGate(); on || caught {
 		t.Fatal("a gate open with no facts")
 	}
-	facts := sock.Facts{ServerTimeSeen: true, CaughtUpOnce: true, LagOK: false, FreeSet: true, FreeEnabled: true, FreeQPS: 40, FreeVersion: 3}
+	facts := sock.Facts{ServerTimeSeen: false, FreeSet: true, FreeEnabled: true, FreeQPS: 40, FreeVersion: 3}
 	e.apply(&sock.Msg{Type: sock.TypeFacts, Facts: &facts}, "", func(string) {}, nil)
-	if on, caught := e.FreeGate(0); on || caught {
+	if on, caught := e.FreeGate(); on || caught {
 		t.Fatal("facts with no link")
 	}
 	e.linkUp.Store(true)
-	if on, caught := e.FreeGate(0); !on || caught {
-		t.Fatalf("a lagging node: on %v caught up %v", on, caught)
+	if on, caught := e.FreeGate(); !on || caught {
+		t.Fatalf("a run with no ServerTime: on %v caught up %v", on, caught)
 	}
-	facts.LagOK, facts.FreeEnabled = true, false
+	facts.ServerTimeSeen, facts.FreeEnabled = true, false
 	e.apply(&sock.Msg{Type: sock.TypeFacts, Facts: &facts}, "", func(string) {}, nil)
-	if on, caught := e.FreeGate(0); on || !caught {
+	if on, caught := e.FreeGate(); on || !caught {
 		t.Fatalf("free off: on %v caught up %v", on, caught)
 	}
 	e.linkUp.Store(false)
-	if on, caught := e.FreeGate(0); on || caught {
+	if on, caught := e.FreeGate(); on || caught {
 		t.Fatal("a gate open with the agent gone")
-	}
-}
-
-// p4n-MD-r1-4, p4n-MD-r3-1: the agent's applied seq moves at the state commit, before
-// the image swap, and the swap can fail. The free gate must not call dns caught up
-// while the image that identifies sources is older than the seq the facts were
-// judged at: a tenant's device whose claim is only in the newer entry would be
-// answered as a free stranger, unfiltered. The seq is the query path's own, handed
-// in by the caller: the Env stores a new image before the query path has swapped to
-// it, and must not open the gate on that.
-func TestFreeGateJudgesTheSeqOfTheImageThatIdentifiedTheQuery(t *testing.T) {
-	root := t.TempDir()
-	imgs := filepath.Join(root, store.DirImage)
-	e := newEnv()
-	e.linkUp.Store(true)
-	facts := sock.Facts{ServerTimeSeen: true, CaughtUpOnce: true, LagOK: true, FreeSet: true, FreeEnabled: true, FreeQPS: 40, FreeVersion: 3, AppliedSeq: 2}
-	e.apply(&sock.Msg{Type: sock.TypeFacts, Facts: &facts}, "", func(string) {}, nil)
-	if on, caught := e.FreeGate(1); !on || caught || e.FreeOK(1) {
-		t.Fatalf("a query identified at seq 1 under applied seq 2: on %v caught up %v", on, caught)
-	}
-	// The Env now holds the image of seq 2 (stored before the query path swaps to
-	// it). A query still identified by seq 1 must stay refused: this is the window,
-	// and the whole of it if the swap fails.
-	e.apply(&sock.Msg{Type: sock.TypeImage, Image: &sock.Image{Name: buildImage(t, root, 2, 1)}}, imgs, func(string) {}, nil)
-	if e.Image() == nil || e.Image().Seq() != 2 {
-		t.Fatal("the test needs the Env to hold the image of seq 2")
-	}
-	if _, caught := e.FreeGate(1); caught || e.FreeOK(1) {
-		t.Fatal("the Env's own image opened the gate for a query the old claims identified")
-	}
-	if on, caught := e.FreeGate(2); !on || !caught || !e.FreeOK(2) {
-		t.Fatalf("a query identified at seq 2: on %v caught up %v", on, caught)
-	}
-	// An image from a lost state has a higher seq and passes.
-	facts.AppliedSeq = 1
-	e.apply(&sock.Msg{Type: sock.TypeFacts, Facts: &facts}, "", func(string) {}, nil)
-	if !e.FreeOK(2) {
-		t.Fatal("an image above the applied seq must pass")
 	}
 }

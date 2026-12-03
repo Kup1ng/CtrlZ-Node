@@ -74,7 +74,7 @@ func TestUDPSizeRuleAtEveryEdnsSize(t *testing.T) {
 				}
 			}
 			// Over TCP the same answers are whole.
-			tcp := qopt{t: listen.TCP, src: s.opt.src}
+			tcp := qopt{t: listen.TCP, src: s.opt.src, free: s.free}
 			if r := w.call(tcp, "huge.example.com", dns.TypeA); r.Msg == nil || r.Msg.Truncated || len(r.Msg.Answer) != 120 {
 				t.Errorf("TCP: the huge answer was cut or lost")
 			}

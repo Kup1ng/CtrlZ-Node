@@ -43,6 +43,7 @@ or two paths that differ only by case is an error.
 | `zone` | Endpoint hostname target and name servers, `Build`, the failover decision table as data (`Rows`, `Inputs`), the evaluator that runs it (`Unmet` and `TimerDue` say what keeps a node out of F3, for the admin page), the probe state machine, the flap, drain and `PeerDown` rules (contract 8a) |
 | `route` | Hybrid resolver rule schema and matcher |
 | `reason` | Failure codes shared by every decoder |
+| `ctrlzshared` (module root) | The contract version a binary was built with (`ContractVersion`, from `VERSION`) |
 | `wire` | Protobuf validators (pair table, push, peer view, free counters, activity), `ZoneInput`, entry hash chain, `DecodeEntry` |
 | `quarantine` | The apply transaction: a bad blob is set aside, the stream goes on |
 | `appleprofile` | Apple DNS profile: request validation, the stored params and their canonical JSON, the stable PayloadIdentifier and UUIDs (the builder is the panel's `internal/mobileconfig`) |
@@ -194,6 +195,21 @@ decides otherwise, and each is covered by a vector or a test.
   F3's S on the tick of the Release). A request's own kind is the `op` key of a
   `request` event in `zone-failover`, because `kind` is the event's. Build's
   errors are `*zone.BuildError` whose `Msg` is a stable phrase.
+
+- **D82, shared 1.11.0 (the third address).** `NodeEntry.free_ip`,
+  `NodeConfig.free_bind_ip` and `free_advertised_ip`, the same two on
+  `EnrollRequest`, and `HubMessage.role_hold` (`RoleHold { held }`) are new.
+  `NodeConfig.proof_key` and `NodeMessage.proof_observation` are gone with their
+  numbers and names reserved, and so is the `ProofObservation` message
+  (`wire.ValidateProofObservation` with it), which is why the buf baseline moved in
+  the same change. `identity.ProofCode` stays until the hub stops calling it.
+  `wire.ValidateFreeAddrs` is the one rule for both free addresses (both or
+  neither, no IPv4-embedding form, never equal to the node's own dns or proxy
+  address after Unmap); `ValidateNodeConfig` and `ValidateEnrollFreeAddrs` call it,
+  and `ValidatePairTable` refuses a `free_ip` equal to any dns_ip, proxy_ip or
+  other free_ip of the table, of an embedding form, or not public outside a lab
+  build. `wire.MinFreeIPNodeVersion` and `NodeVersionAtLeast` are the version gate
+  of SC 5.2b; `netclass.EmbedsIPv4` names the five forms.
 
 ## Not here yet
 

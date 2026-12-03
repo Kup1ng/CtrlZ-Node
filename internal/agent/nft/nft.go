@@ -3,10 +3,13 @@
 // 7.10).
 //
 // What the table holds, and what it never holds:
-//   - notrack for UDP and TCP to port 53 of DNS_IP and their replies, and for the
+//   - notrack for UDP and TCP to port 53 of DNS_IP and of FREE_IP (D82) and their replies, and for the
 //     UDP queries the free Unbound sends from its outgoing port range and their
 //     replies, so neither a spoofed flood to port 53 nor the fan-out of a free miss
 //     adds an entry to the connection-tracking table;
+//   - on FREE_IP, an input chain that accepts UDP and TCP port 53 and drops every other
+//     packet addressed to it, so the address serves free Plain DNS and nothing else (SC
+//     5.2b, p4-nodes 7.9a Host);
 //   - NTP (UDP 123) and NTS-KE (TCP 4460) out only to the panel host (7.10);
 //   - never a rate, a meter, a quota, a connection count, a set that grows with
 //     traffic or a per-source match on packets to DNS_IP. L13 clause 1 says the
@@ -36,6 +39,14 @@ const Table = "ctrlz_agent"
 type Params struct {
 	// DNSIP is DNS_IP, the address of the Plain DNS listeners.
 	DNSIP netip.Addr
+	// FreeIP is free_bind_ip (D82), the address of the free Plain listeners; invalid for a
+	// node with none. It may be of either family, whatever DNS_IP is.
+	FreeIP netip.Addr
+	// FreeOutgoing is agent.conf's free_outgoing_interface (T-561), invalid for none. The
+	// free Unbound sends from it, and free_in drops every new packet to FREE_IP, so the
+	// two must differ; a NodeConfig can set free_bind_ip later than agent.conf was read,
+	// which is why the table checks it too (N-r1-3).
+	FreeOutgoing netip.Addr
 	// PanelAddrs are the addresses of the panel host: the only place NTP and NTS-KE
 	// may go. The caller resolves the host (4.2 gives it as an address or a name).
 	PanelAddrs []netip.Addr
@@ -50,6 +61,19 @@ type Params struct {
 func (p Params) Validate() error {
 	if !p.DNSIP.IsValid() || p.DNSIP.IsUnspecified() || p.DNSIP.IsMulticast() {
 		return errors.New("nft: no DNS_IP")
+	}
+	if p.FreeIP.IsValid() {
+		if p.FreeIP.IsUnspecified() || p.FreeIP.IsMulticast() {
+			return errors.New("nft: bad FREE_IP")
+		}
+		// Two roles on one address would make the drop rule below judge DNS_IP's own
+		// packets, and the node tells the roles apart by address (SC 5.2b, Bind addresses).
+		if p.FreeOutgoing.IsValid() && p.FreeOutgoing.Unmap() == p.FreeIP.Unmap() {
+			return errors.New("nft: free_outgoing_interface is the FREE_IP address")
+		}
+		if p.FreeIP.Unmap() == p.DNSIP.Unmap() || p.Proxy != nil && p.FreeIP.Unmap() == p.Proxy.ProxyIP.Unmap() {
+			return errors.New("nft: FREE_IP is another role's address")
+		}
 	}
 	if len(p.PanelAddrs) == 0 {
 		return errors.New("nft: no panel address for NTP and NTS-KE")
@@ -71,6 +95,8 @@ func (p Params) Validate() error {
 type view struct {
 	Fam            string // ip or ip6, for DNS_IP
 	DNSIP          netip.Addr
+	FFam           string     // ip or ip6, for FREE_IP
+	FreeIP         netip.Addr // invalid when the node has none
 	Lo, Hi         int
 	Panel4, Panel6 []netip.Addr
 	Table          string
@@ -87,6 +113,10 @@ table inet {{.Table}} {
 		type filter hook prerouting priority raw; policy accept;
 		{{.Fam}} daddr {{.DNSIP}} udp dport 53 notrack
 		{{.Fam}} daddr {{.DNSIP}} tcp dport 53 notrack
+{{- if .FreeIP.IsValid}}
+		{{.FFam}} daddr {{.FreeIP}} udp dport 53 notrack
+		{{.FFam}} daddr {{.FreeIP}} tcp dport 53 notrack
+{{- end}}
 		udp sport 53 udp dport {{.Lo}}-{{.Hi}} notrack
 {{- if .P}}
 {{template "proxyraw" .P}}
@@ -96,11 +126,38 @@ table inet {{.Table}} {
 		type filter hook output priority raw; policy accept;
 		{{.Fam}} saddr {{.DNSIP}} udp sport 53 notrack
 		{{.Fam}} saddr {{.DNSIP}} tcp sport 53 notrack
+{{- if .FreeIP.IsValid}}
+		{{.FFam}} saddr {{.FreeIP}} udp sport 53 notrack
+		{{.FFam}} saddr {{.FreeIP}} tcp sport 53 notrack
+{{- end}}
 		udp sport {{.Lo}}-{{.Hi}} udp dport 53 notrack
 {{- if .P}}
 {{template "proxyraw" .P}}
 {{- end}}
 	}
+{{- if .FreeIP.IsValid}}
+	chain free_in {
+		type filter hook input priority filter; policy accept;
+		{{.FFam}} daddr {{.FreeIP}} udp dport 53 accept
+		{{.FFam}} daddr {{.FreeIP}} tcp dport 53 accept
+		# Replies to connections the host itself opened (the hub stream, NTS-KE, probes,
+		# apt) come back to FREE_IP when it is the host's source address (N-r1-7).
+		{{.FFam}} daddr {{.FreeIP}} ct state established,related accept
+		# The free Unbound's own UDP queries and their replies are notrack (raw_in and raw_out
+		# above), so their state is untracked and the rule above never matches them: without
+		# this line a node whose source address is FREE_IP drops every upstream reply and
+		# every free cache miss times out (N-r2-1, N-r2-7).
+		{{.FFam}} daddr {{.FreeIP}} udp sport 53 udp dport {{.Lo}}-{{.Hi}} accept
+		# Neighbour discovery and path-MTU signals are what FREE_IP needs to be reachable
+		# and to carry a large TCP answer (N-r1-8).
+{{- if eq .FFam "ip6"}}
+		icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, packet-too-big } ip6 daddr {{.FreeIP}} accept
+{{- else}}
+		icmp type destination-unreachable ip daddr {{.FreeIP}} accept
+{{- end}}
+		{{.FFam}} daddr {{.FreeIP}} drop
+	}
+{{- end}}
 	chain time_out {
 		type filter hook output priority filter; policy accept;
 {{- if .Panel4}}
@@ -134,6 +191,12 @@ func Render(p Params) (string, error) {
 	v := view{Fam: "ip", DNSIP: p.DNSIP.Unmap(), Lo: p.FreePortLo, Hi: p.FreePortHi, Table: Table}
 	if v.DNSIP.Is6() {
 		v.Fam = "ip6"
+	}
+	if p.FreeIP.IsValid() {
+		v.FreeIP, v.FFam = p.FreeIP.Unmap(), "ip"
+		if v.FreeIP.Is6() {
+			v.FFam = "ip6"
+		}
 	}
 	for _, a := range p.PanelAddrs {
 		a = a.Unmap()

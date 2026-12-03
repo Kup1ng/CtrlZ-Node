@@ -891,7 +891,6 @@ type NodeMessage struct {
 	//	*NodeMessage_RevocationAck
 	//	*NodeMessage_AcmeAck
 	//	*NodeMessage_LearnedIp
-	//	*NodeMessage_ProofObservation
 	//	*NodeMessage_BlockUnblockRequest
 	//	*NodeMessage_BlockKeyRequest
 	Body          isNodeMessage_Body `protobuf_oneof:"body"`
@@ -990,15 +989,6 @@ func (x *NodeMessage) GetLearnedIp() *LearnedIP {
 	return nil
 }
 
-func (x *NodeMessage) GetProofObservation() *ProofObservation {
-	if x != nil {
-		if x, ok := x.Body.(*NodeMessage_ProofObservation); ok {
-			return x.ProofObservation
-		}
-	}
-	return nil
-}
-
 func (x *NodeMessage) GetBlockUnblockRequest() *BlockUnblockRequest {
 	if x != nil {
 		if x, ok := x.Body.(*NodeMessage_BlockUnblockRequest); ok {
@@ -1045,10 +1035,6 @@ type NodeMessage_LearnedIp struct {
 	LearnedIp *LearnedIP `protobuf:"bytes,6,opt,name=learned_ip,json=learnedIp,proto3,oneof"`
 }
 
-type NodeMessage_ProofObservation struct {
-	ProofObservation *ProofObservation `protobuf:"bytes,7,opt,name=proof_observation,json=proofObservation,proto3,oneof"`
-}
-
 type NodeMessage_BlockUnblockRequest struct {
 	BlockUnblockRequest *BlockUnblockRequest `protobuf:"bytes,8,opt,name=block_unblock_request,json=blockUnblockRequest,proto3,oneof"`
 }
@@ -1068,8 +1054,6 @@ func (*NodeMessage_RevocationAck) isNodeMessage_Body() {}
 func (*NodeMessage_AcmeAck) isNodeMessage_Body() {}
 
 func (*NodeMessage_LearnedIp) isNodeMessage_Body() {}
-
-func (*NodeMessage_ProofObservation) isNodeMessage_Body() {}
 
 func (*NodeMessage_BlockUnblockRequest) isNodeMessage_Body() {}
 
@@ -2057,85 +2041,6 @@ func (x *LearnedIP) GetObservedAt() int64 {
 	return 0
 }
 
-type ProofObservation struct {
-	state      protoimpl.MessageState `protogen:"open.v1"`
-	Label      string                 `protobuf:"bytes,1,opt,name=label,proto3" json:"label,omitempty"`
-	SourceIp   []byte                 `protobuf:"bytes,2,opt,name=source_ip,json=sourceIp,proto3" json:"source_ip,omitempty"`
-	Protocol   v11.Protocol           `protobuf:"varint,3,opt,name=protocol,proto3,enum=ctrlz.common.v1.Protocol" json:"protocol,omitempty"`
-	ObservedAt int64                  `protobuf:"varint,4,opt,name=observed_at,json=observedAt,proto3" json:"observed_at,omitempty"`
-	// identity.RIDHash of the resolver identity the query arrived on: 16 bytes
-	// for an encrypted transport, empty for udp and tcp. The hub stores it so an
-	// encrypted proof counts only for the Endpoint it was made on (P3 1.1).
-	RidHash       []byte `protobuf:"bytes,5,opt,name=rid_hash,json=ridHash,proto3" json:"rid_hash,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ProofObservation) Reset() {
-	*x = ProofObservation{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[23]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ProofObservation) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ProofObservation) ProtoMessage() {}
-
-func (x *ProofObservation) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[23]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ProofObservation.ProtoReflect.Descriptor instead.
-func (*ProofObservation) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{23}
-}
-
-func (x *ProofObservation) GetLabel() string {
-	if x != nil {
-		return x.Label
-	}
-	return ""
-}
-
-func (x *ProofObservation) GetSourceIp() []byte {
-	if x != nil {
-		return x.SourceIp
-	}
-	return nil
-}
-
-func (x *ProofObservation) GetProtocol() v11.Protocol {
-	if x != nil {
-		return x.Protocol
-	}
-	return v11.Protocol(0)
-}
-
-func (x *ProofObservation) GetObservedAt() int64 {
-	if x != nil {
-		return x.ObservedAt
-	}
-	return 0
-}
-
-func (x *ProofObservation) GetRidHash() []byte {
-	if x != nil {
-		return x.RidHash
-	}
-	return nil
-}
-
 type BlockUnblockRequest struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	EndpointId []byte                 `protobuf:"bytes,1,opt,name=endpoint_id,json=endpointId,proto3" json:"endpoint_id,omitempty"`
@@ -2150,7 +2055,7 @@ type BlockUnblockRequest struct {
 
 func (x *BlockUnblockRequest) Reset() {
 	*x = BlockUnblockRequest{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[24]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2162,7 +2067,7 @@ func (x *BlockUnblockRequest) String() string {
 func (*BlockUnblockRequest) ProtoMessage() {}
 
 func (x *BlockUnblockRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[24]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2175,7 +2080,7 @@ func (x *BlockUnblockRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BlockUnblockRequest.ProtoReflect.Descriptor instead.
 func (*BlockUnblockRequest) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{24}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *BlockUnblockRequest) GetEndpointId() []byte {
@@ -2224,7 +2129,7 @@ type BlockKeyRequest struct {
 
 func (x *BlockKeyRequest) Reset() {
 	*x = BlockKeyRequest{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[25]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2236,7 +2141,7 @@ func (x *BlockKeyRequest) String() string {
 func (*BlockKeyRequest) ProtoMessage() {}
 
 func (x *BlockKeyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[25]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2249,7 +2154,7 @@ func (x *BlockKeyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BlockKeyRequest.ProtoReflect.Descriptor instead.
 func (*BlockKeyRequest) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{25}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *BlockKeyRequest) GetEndpointId() []byte {
@@ -2271,6 +2176,7 @@ type HubMessage struct {
 	//	*HubMessage_ServerTime
 	//	*HubMessage_PairTable
 	//	*HubMessage_FreeDnsOff
+	//	*HubMessage_RoleHold
 	Body          isHubMessage_Body `protobuf_oneof:"body"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -2278,7 +2184,7 @@ type HubMessage struct {
 
 func (x *HubMessage) Reset() {
 	*x = HubMessage{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[26]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2290,7 +2196,7 @@ func (x *HubMessage) String() string {
 func (*HubMessage) ProtoMessage() {}
 
 func (x *HubMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[26]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2303,7 +2209,7 @@ func (x *HubMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HubMessage.ProtoReflect.Descriptor instead.
 func (*HubMessage) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{26}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *HubMessage) GetBody() isHubMessage_Body {
@@ -2385,6 +2291,15 @@ func (x *HubMessage) GetFreeDnsOff() *FreeDnsOff {
 	return nil
 }
 
+func (x *HubMessage) GetRoleHold() *RoleHold {
+	if x != nil {
+		if x, ok := x.Body.(*HubMessage_RoleHold); ok {
+			return x.RoleHold
+		}
+	}
+	return nil
+}
+
 type isHubMessage_Body interface {
 	isHubMessage_Body()
 }
@@ -2426,6 +2341,13 @@ type HubMessage_FreeDnsOff struct {
 	FreeDnsOff *FreeDnsOff `protobuf:"bytes,8,opt,name=free_dns_off,json=freeDnsOff,proto3,oneof"`
 }
 
+type HubMessage_RoleHold struct {
+	// D82 (contract 5.2b, Role check): holds or releases the node's Plain
+	// listeners after the hub's role probe. Like FreeDnsOff it may come before a
+	// stream's first ServerTime.
+	RoleHold *RoleHold `protobuf:"bytes,9,opt,name=role_hold,json=roleHold,proto3,oneof"`
+}
+
 func (*HubMessage_HeadNotice) isHubMessage_Body() {}
 
 func (*HubMessage_Revocation) isHubMessage_Body() {}
@@ -2442,6 +2364,8 @@ func (*HubMessage_PairTable) isHubMessage_Body() {}
 
 func (*HubMessage_FreeDnsOff) isHubMessage_Body() {}
 
+func (*HubMessage_RoleHold) isHubMessage_Body() {}
+
 // version is the version of free_dns_settings. The free path stays off until the
 // node applies a free_dns value of that version or a later one. The node refuses
 // a version of 0.
@@ -2454,7 +2378,7 @@ type FreeDnsOff struct {
 
 func (x *FreeDnsOff) Reset() {
 	*x = FreeDnsOff{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[27]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2466,7 +2390,7 @@ func (x *FreeDnsOff) String() string {
 func (*FreeDnsOff) ProtoMessage() {}
 
 func (x *FreeDnsOff) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[27]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2479,7 +2403,7 @@ func (x *FreeDnsOff) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FreeDnsOff.ProtoReflect.Descriptor instead.
 func (*FreeDnsOff) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{27}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *FreeDnsOff) GetVersion() uint64 {
@@ -2487,6 +2411,78 @@ func (x *FreeDnsOff) GetVersion() uint64 {
 		return x.Version
 	}
 	return 0
+}
+
+// held true: the Plain listeners answer only the role TXT of step 4a and
+// REFUSED to everything else. The node keeps the last value on disk. With none
+// stored it starts held only when its applied NodeConfig carries a
+// free_bind_ip: a node with no third address has no second role to cross, and
+// a hub from before D82 never sends RoleHold, so holding such a node would
+// refuse all Plain DNS until the hub is upgraded (contract 5.2b, Role check).
+//
+// A stored held=false was decided for the four addresses of the NodeConfig
+// that was applied when it arrived. When the node applies a NodeConfig that
+// changes any of dns_bind_ip, dns_advertised_ip, free_bind_ip or
+// free_advertised_ip (wire.RoleAddrsChanged), it sets held=true on its own, at
+// once and on disk, and clears it only by a RoleHold{held:false} that arrives on
+// a stream after that config was applied. It never waits for the hub's
+// RoleHold{true}, which may be lost with the stream (S-r2-4).
+//
+// role_addrs_sha256 ties a decision to the addresses it was made for
+// (wire.RoleAddrsDigest of the NodeConfig the hub decided on). A held=false
+// carries it and the node clears its hold only when it equals the digest of the
+// NodeConfig it has applied, so a clear that was decided before an address edit
+// and arrives after it lifts nothing (S-r1-4). A held=true may leave it empty.
+type RoleHold struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Held            bool                   `protobuf:"varint,1,opt,name=held,proto3" json:"held,omitempty"`
+	RoleAddrsSha256 []byte                 `protobuf:"bytes,2,opt,name=role_addrs_sha256,json=roleAddrsSha256,proto3" json:"role_addrs_sha256,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *RoleHold) Reset() {
+	*x = RoleHold{}
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RoleHold) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RoleHold) ProtoMessage() {}
+
+func (x *RoleHold) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RoleHold.ProtoReflect.Descriptor instead.
+func (*RoleHold) Descriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *RoleHold) GetHeld() bool {
+	if x != nil {
+		return x.Held
+	}
+	return false
+}
+
+func (x *RoleHold) GetRoleAddrsSha256() []byte {
+	if x != nil {
+		return x.RoleAddrsSha256
+	}
+	return nil
 }
 
 type HeadNotice struct {
@@ -2769,7 +2765,6 @@ type NodeConfig struct {
 	Upstreams         []*Upstream            `protobuf:"bytes,9,rep,name=upstreams,proto3" json:"upstreams,omitempty"`
 	Groups            []*UpstreamGroup       `protobuf:"bytes,10,rep,name=groups,proto3" json:"groups,omitempty"`
 	Rules             []*ResolverRule        `protobuf:"bytes,11,rep,name=rules,proto3" json:"rules,omitempty"`
-	ProofKey          []byte                 `protobuf:"bytes,12,opt,name=proof_key,json=proofKey,proto3" json:"proof_key,omitempty"`
 	SpoolPublicKey    []byte                 `protobuf:"bytes,13,opt,name=spool_public_key,json=spoolPublicKey,proto3" json:"spool_public_key,omitempty"`
 	XraySchemaVersion string                 `protobuf:"bytes,14,opt,name=xray_schema_version,json=xraySchemaVersion,proto3" json:"xray_schema_version,omitempty"`
 	XrayConfigs       []*XrayConfig          `protobuf:"bytes,15,rep,name=xray_configs,json=xrayConfigs,proto3" json:"xray_configs,omitempty"`
@@ -2778,6 +2773,10 @@ type NodeConfig struct {
 	ProbeUrls        []string   `protobuf:"bytes,17,rep,name=probe_urls,json=probeUrls,proto3" json:"probe_urls,omitempty"` // 0 to 2
 	XrayFetchVersion string     `protobuf:"bytes,18,opt,name=xray_fetch_version,json=xrayFetchVersion,proto3" json:"xray_fetch_version,omitempty"`
 	BlockRootEpoch   []byte     `protobuf:"bytes,19,opt,name=block_root_epoch,json=blockRootEpoch,proto3" json:"block_root_epoch,omitempty"` // empty or 8 bytes
+	// D82 (contract 5.2b): the node's third address, free Plain DNS only. Both
+	// empty when the node has none, both set otherwise.
+	FreeBindIp       []byte `protobuf:"bytes,20,opt,name=free_bind_ip,json=freeBindIp,proto3" json:"free_bind_ip,omitempty"`
+	FreeAdvertisedIp []byte `protobuf:"bytes,21,opt,name=free_advertised_ip,json=freeAdvertisedIp,proto3" json:"free_advertised_ip,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -2889,13 +2888,6 @@ func (x *NodeConfig) GetRules() []*ResolverRule {
 	return nil
 }
 
-func (x *NodeConfig) GetProofKey() []byte {
-	if x != nil {
-		return x.ProofKey
-	}
-	return nil
-}
-
 func (x *NodeConfig) GetSpoolPublicKey() []byte {
 	if x != nil {
 		return x.SpoolPublicKey
@@ -2941,6 +2933,20 @@ func (x *NodeConfig) GetXrayFetchVersion() string {
 func (x *NodeConfig) GetBlockRootEpoch() []byte {
 	if x != nil {
 		return x.BlockRootEpoch
+	}
+	return nil
+}
+
+func (x *NodeConfig) GetFreeBindIp() []byte {
+	if x != nil {
+		return x.FreeBindIp
+	}
+	return nil
+}
+
+func (x *NodeConfig) GetFreeAdvertisedIp() []byte {
+	if x != nil {
+		return x.FreeAdvertisedIp
 	}
 	return nil
 }
@@ -3310,7 +3316,7 @@ const file_ctrlz_hub_v1_hub_proto_rawDesc = "" +
 	"\x11RenewCertResponse\x12\x19\n" +
 	"\bcert_der\x18\x01 \x01(\fR\acertDer\x12 \n" +
 	"\fca_chain_der\x18\x02 \x03(\fR\n" +
-	"caChainDer\"\x86\x05\n" +
+	"caChainDer\"\xd0\x04\n" +
 	"\vNodeMessage\x127\n" +
 	"\theartbeat\x18\x01 \x01(\v2\x17.ctrlz.hub.v1.HeartbeatH\x00R\theartbeat\x12>\n" +
 	"\fapply_result\x18\x02 \x01(\v2\x19.ctrlz.hub.v1.ApplyResultH\x00R\vapplyResult\x12M\n" +
@@ -3318,11 +3324,10 @@ const file_ctrlz_hub_v1_hub_proto_rawDesc = "" +
 	"\x0erevocation_ack\x18\x04 \x01(\v2\x1b.ctrlz.hub.v1.RevocationAckH\x00R\rrevocationAck\x122\n" +
 	"\bacme_ack\x18\x05 \x01(\v2\x15.ctrlz.hub.v1.AcmeAckH\x00R\aacmeAck\x128\n" +
 	"\n" +
-	"learned_ip\x18\x06 \x01(\v2\x17.ctrlz.hub.v1.LearnedIPH\x00R\tlearnedIp\x12M\n" +
-	"\x11proof_observation\x18\a \x01(\v2\x1e.ctrlz.hub.v1.ProofObservationH\x00R\x10proofObservation\x12W\n" +
+	"learned_ip\x18\x06 \x01(\v2\x17.ctrlz.hub.v1.LearnedIPH\x00R\tlearnedIp\x12W\n" +
 	"\x15block_unblock_request\x18\b \x01(\v2!.ctrlz.hub.v1.BlockUnblockRequestH\x00R\x13blockUnblockRequest\x12K\n" +
 	"\x11block_key_request\x18\t \x01(\v2\x1d.ctrlz.hub.v1.BlockKeyRequestH\x00R\x0fblockKeyRequestB\x06\n" +
-	"\x04body\"\xe8\x06\n" +
+	"\x04bodyJ\x04\b\a\x10\bR\x11proof_observation\"\xe8\x06\n" +
 	"\tHeartbeat\x12\x1b\n" +
 	"\tnode_time\x18\x01 \x01(\x03R\bnodeTime\x12\x1f\n" +
 	"\vapplied_seq\x18\x02 \x01(\x04R\n" +
@@ -3410,14 +3415,7 @@ const file_ctrlz_hub_v1_hub_proto_rawDesc = "" +
 	"\tsource_ip\x18\x02 \x01(\fR\bsourceIp\x125\n" +
 	"\bprotocol\x18\x03 \x01(\x0e2\x19.ctrlz.common.v1.ProtocolR\bprotocol\x12\x1f\n" +
 	"\vobserved_at\x18\x04 \x01(\x03R\n" +
-	"observedAt\"\xb8\x01\n" +
-	"\x10ProofObservation\x12\x14\n" +
-	"\x05label\x18\x01 \x01(\tR\x05label\x12\x1b\n" +
-	"\tsource_ip\x18\x02 \x01(\fR\bsourceIp\x125\n" +
-	"\bprotocol\x18\x03 \x01(\x0e2\x19.ctrlz.common.v1.ProtocolR\bprotocol\x12\x1f\n" +
-	"\vobserved_at\x18\x04 \x01(\x03R\n" +
-	"observedAt\x12\x19\n" +
-	"\brid_hash\x18\x05 \x01(\fR\aridHash\"\x9e\x01\n" +
+	"observedAt\"\x9e\x01\n" +
 	"\x13BlockUnblockRequest\x12\x1f\n" +
 	"\vendpoint_id\x18\x01 \x01(\fR\n" +
 	"endpointId\x12\x1d\n" +
@@ -3429,7 +3427,7 @@ const file_ctrlz_hub_v1_hub_proto_rawDesc = "" +
 	"profile_id\x18\x05 \x01(\fR\tprofileId\"2\n" +
 	"\x0fBlockKeyRequest\x12\x1f\n" +
 	"\vendpoint_id\x18\x01 \x01(\fR\n" +
-	"endpointId\"\x85\x04\n" +
+	"endpointId\"\xbc\x04\n" +
 	"\n" +
 	"HubMessage\x12;\n" +
 	"\vhead_notice\x18\x01 \x01(\v2\x18.ctrlz.hub.v1.HeadNoticeH\x00R\n" +
@@ -3447,11 +3445,15 @@ const file_ctrlz_hub_v1_hub_proto_rawDesc = "" +
 	"\n" +
 	"pair_table\x18\a \x01(\v2\x17.ctrlz.sign.v1.EnvelopeH\x00R\tpairTable\x12<\n" +
 	"\ffree_dns_off\x18\b \x01(\v2\x18.ctrlz.hub.v1.FreeDnsOffH\x00R\n" +
-	"freeDnsOffB\x06\n" +
+	"freeDnsOff\x125\n" +
+	"\trole_hold\x18\t \x01(\v2\x16.ctrlz.hub.v1.RoleHoldH\x00R\broleHoldB\x06\n" +
 	"\x04body\"&\n" +
 	"\n" +
 	"FreeDnsOff\x12\x18\n" +
-	"\aversion\x18\x01 \x01(\x04R\aversion\"k\n" +
+	"\aversion\x18\x01 \x01(\x04R\aversion\"J\n" +
+	"\bRoleHold\x12\x12\n" +
+	"\x04held\x18\x01 \x01(\bR\x04held\x12*\n" +
+	"\x11role_addrs_sha256\x18\x02 \x01(\fR\x0froleAddrsSha256\"k\n" +
 	"\n" +
 	"HeadNotice\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x121\n" +
@@ -3475,7 +3477,7 @@ const file_ctrlz_hub_v1_hub_proto_rawDesc = "" +
 	"expires_at\x18\x04 \x01(\x03R\texpiresAt\"\x1e\n" +
 	"\n" +
 	"ServerTime\x12\x10\n" +
-	"\x03now\x18\x01 \x01(\x03R\x03now\"\xba\x06\n" +
+	"\x03now\x18\x01 \x01(\x03R\x03now\"\xfe\x06\n" +
 	"\n" +
 	"NodeConfig\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\x04R\aversion\x12\x1e\n" +
@@ -3489,8 +3491,7 @@ const file_ctrlz_hub_v1_hub_proto_rawDesc = "" +
 	"\tupstreams\x18\t \x03(\v2\x16.ctrlz.hub.v1.UpstreamR\tupstreams\x123\n" +
 	"\x06groups\x18\n" +
 	" \x03(\v2\x1b.ctrlz.hub.v1.UpstreamGroupR\x06groups\x120\n" +
-	"\x05rules\x18\v \x03(\v2\x1a.ctrlz.hub.v1.ResolverRuleR\x05rules\x12\x1b\n" +
-	"\tproof_key\x18\f \x01(\fR\bproofKey\x12(\n" +
+	"\x05rules\x18\v \x03(\v2\x1a.ctrlz.hub.v1.ResolverRuleR\x05rules\x12(\n" +
 	"\x10spool_public_key\x18\r \x01(\fR\x0espoolPublicKey\x12.\n" +
 	"\x13xray_schema_version\x18\x0e \x01(\tR\x11xraySchemaVersion\x12;\n" +
 	"\fxray_configs\x18\x0f \x03(\v2\x18.ctrlz.hub.v1.XrayConfigR\vxrayConfigs\x129\n" +
@@ -3499,7 +3500,10 @@ const file_ctrlz_hub_v1_hub_proto_rawDesc = "" +
 	"\n" +
 	"probe_urls\x18\x11 \x03(\tR\tprobeUrls\x12,\n" +
 	"\x12xray_fetch_version\x18\x12 \x01(\tR\x10xrayFetchVersion\x12(\n" +
-	"\x10block_root_epoch\x18\x13 \x01(\fR\x0eblockRootEpoch\"\xad\x02\n" +
+	"\x10block_root_epoch\x18\x13 \x01(\fR\x0eblockRootEpoch\x12 \n" +
+	"\ffree_bind_ip\x18\x14 \x01(\fR\n" +
+	"freeBindIp\x12,\n" +
+	"\x12free_advertised_ip\x18\x15 \x01(\fR\x10freeAdvertisedIpJ\x04\b\f\x10\rR\tproof_key\"\xad\x02\n" +
 	"\bUpstream\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\fR\x02id\x121\n" +
 	"\x04kind\x18\x02 \x01(\x0e2\x1d.ctrlz.common.v1.UpstreamKindR\x04kind\x12\x18\n" +
@@ -3631,11 +3635,11 @@ var file_ctrlz_hub_v1_hub_proto_goTypes = []any{
 	(*RevocationAck)(nil),       // 27: ctrlz.hub.v1.RevocationAck
 	(*AcmeAck)(nil),             // 28: ctrlz.hub.v1.AcmeAck
 	(*LearnedIP)(nil),           // 29: ctrlz.hub.v1.LearnedIP
-	(*ProofObservation)(nil),    // 30: ctrlz.hub.v1.ProofObservation
-	(*BlockUnblockRequest)(nil), // 31: ctrlz.hub.v1.BlockUnblockRequest
-	(*BlockKeyRequest)(nil),     // 32: ctrlz.hub.v1.BlockKeyRequest
-	(*HubMessage)(nil),          // 33: ctrlz.hub.v1.HubMessage
-	(*FreeDnsOff)(nil),          // 34: ctrlz.hub.v1.FreeDnsOff
+	(*BlockUnblockRequest)(nil), // 30: ctrlz.hub.v1.BlockUnblockRequest
+	(*BlockKeyRequest)(nil),     // 31: ctrlz.hub.v1.BlockKeyRequest
+	(*HubMessage)(nil),          // 32: ctrlz.hub.v1.HubMessage
+	(*FreeDnsOff)(nil),          // 33: ctrlz.hub.v1.FreeDnsOff
+	(*RoleHold)(nil),            // 34: ctrlz.hub.v1.RoleHold
 	(*HeadNotice)(nil),          // 35: ctrlz.hub.v1.HeadNotice
 	(*CertBundle)(nil),          // 36: ctrlz.hub.v1.CertBundle
 	(*AcmeChallenge)(nil),       // 37: ctrlz.hub.v1.AcmeChallenge
@@ -3665,65 +3669,64 @@ var file_ctrlz_hub_v1_hub_proto_depIdxs = []int32{
 	27, // 4: ctrlz.hub.v1.NodeMessage.revocation_ack:type_name -> ctrlz.hub.v1.RevocationAck
 	28, // 5: ctrlz.hub.v1.NodeMessage.acme_ack:type_name -> ctrlz.hub.v1.AcmeAck
 	29, // 6: ctrlz.hub.v1.NodeMessage.learned_ip:type_name -> ctrlz.hub.v1.LearnedIP
-	30, // 7: ctrlz.hub.v1.NodeMessage.proof_observation:type_name -> ctrlz.hub.v1.ProofObservation
-	31, // 8: ctrlz.hub.v1.NodeMessage.block_unblock_request:type_name -> ctrlz.hub.v1.BlockUnblockRequest
-	32, // 9: ctrlz.hub.v1.NodeMessage.block_key_request:type_name -> ctrlz.hub.v1.BlockKeyRequest
-	23, // 10: ctrlz.hub.v1.Heartbeat.upstreams:type_name -> ctrlz.hub.v1.UpstreamHealth
-	24, // 11: ctrlz.hub.v1.Heartbeat.locations:type_name -> ctrlz.hub.v1.LocationHealth
-	18, // 12: ctrlz.hub.v1.Heartbeat.xray_configs:type_name -> ctrlz.hub.v1.XrayConfigState
-	19, // 13: ctrlz.hub.v1.Heartbeat.proxy:type_name -> ctrlz.hub.v1.ProxyState
-	2,  // 14: ctrlz.hub.v1.Heartbeat.faults:type_name -> ctrlz.hub.v1.NodeFault
-	20, // 15: ctrlz.hub.v1.Heartbeat.xray_upgrade:type_name -> ctrlz.hub.v1.XrayUpgradeState
-	3,  // 16: ctrlz.hub.v1.Heartbeat.bind_error:type_name -> ctrlz.hub.v1.BindError
-	1,  // 17: ctrlz.hub.v1.XrayConfigState.state:type_name -> ctrlz.hub.v1.XrayConfigStateKind
-	22, // 18: ctrlz.hub.v1.PeerView.peers:type_name -> ctrlz.hub.v1.PeerProbe
-	4,  // 19: ctrlz.hub.v1.PeerView.last_refusal:type_name -> ctrlz.hub.v1.PushRefusal
-	0,  // 20: ctrlz.hub.v1.QuarantineReport.scope:type_name -> ctrlz.hub.v1.Scope
-	45, // 21: ctrlz.hub.v1.LearnedIP.protocol:type_name -> ctrlz.common.v1.Protocol
-	45, // 22: ctrlz.hub.v1.ProofObservation.protocol:type_name -> ctrlz.common.v1.Protocol
-	35, // 23: ctrlz.hub.v1.HubMessage.head_notice:type_name -> ctrlz.hub.v1.HeadNotice
-	46, // 24: ctrlz.hub.v1.HubMessage.revocation:type_name -> ctrlz.policy.v1.Revocation
-	39, // 25: ctrlz.hub.v1.HubMessage.node_config:type_name -> ctrlz.hub.v1.NodeConfig
-	36, // 26: ctrlz.hub.v1.HubMessage.cert_bundle:type_name -> ctrlz.hub.v1.CertBundle
-	37, // 27: ctrlz.hub.v1.HubMessage.acme_challenge:type_name -> ctrlz.hub.v1.AcmeChallenge
-	38, // 28: ctrlz.hub.v1.HubMessage.server_time:type_name -> ctrlz.hub.v1.ServerTime
-	47, // 29: ctrlz.hub.v1.HubMessage.pair_table:type_name -> ctrlz.sign.v1.Envelope
-	34, // 30: ctrlz.hub.v1.HubMessage.free_dns_off:type_name -> ctrlz.hub.v1.FreeDnsOff
-	48, // 31: ctrlz.hub.v1.HeadNotice.class:type_name -> ctrlz.common.v1.EntryClass
-	44, // 32: ctrlz.hub.v1.CertBundle.kind:type_name -> ctrlz.sign.v1.Kind
-	5,  // 33: ctrlz.hub.v1.CertBundle.use:type_name -> ctrlz.hub.v1.CertUse
-	49, // 34: ctrlz.hub.v1.NodeConfig.mode:type_name -> ctrlz.common.v1.ResolveMode
-	40, // 35: ctrlz.hub.v1.NodeConfig.upstreams:type_name -> ctrlz.hub.v1.Upstream
-	41, // 36: ctrlz.hub.v1.NodeConfig.groups:type_name -> ctrlz.hub.v1.UpstreamGroup
-	42, // 37: ctrlz.hub.v1.NodeConfig.rules:type_name -> ctrlz.hub.v1.ResolverRule
-	43, // 38: ctrlz.hub.v1.NodeConfig.xray_configs:type_name -> ctrlz.hub.v1.XrayConfig
-	6,  // 39: ctrlz.hub.v1.NodeConfig.grant_width:type_name -> ctrlz.hub.v1.GrantWidth
-	50, // 40: ctrlz.hub.v1.Upstream.kind:type_name -> ctrlz.common.v1.UpstreamKind
-	16, // 41: ctrlz.hub.v1.NodeHub.Control:input_type -> ctrlz.hub.v1.NodeMessage
-	7,  // 42: ctrlz.hub.v1.NodeHub.FetchEntries:input_type -> ctrlz.hub.v1.FetchEntriesRequest
-	9,  // 43: ctrlz.hub.v1.NodeHub.GetHead:input_type -> ctrlz.hub.v1.GetHeadRequest
-	10, // 44: ctrlz.hub.v1.NodeHub.FetchBlob:input_type -> ctrlz.hub.v1.FetchBlobRequest
-	12, // 45: ctrlz.hub.v1.NodeHub.GetSnapshot:input_type -> ctrlz.hub.v1.GetSnapshotRequest
-	13, // 46: ctrlz.hub.v1.NodeHub.FetchBundle:input_type -> ctrlz.hub.v1.FetchBundleRequest
-	14, // 47: ctrlz.hub.v1.NodeHub.RenewCert:input_type -> ctrlz.hub.v1.RenewCertRequest
-	51, // 48: ctrlz.hub.v1.NodeHub.UploadLogs:input_type -> ctrlz.telemetry.v1.LogBatch
-	52, // 49: ctrlz.hub.v1.NodeHub.UploadCounters:input_type -> ctrlz.telemetry.v1.CountersBatch
-	53, // 50: ctrlz.hub.v1.NodeHub.ReportActivity:input_type -> ctrlz.telemetry.v1.ActivityBatch
-	33, // 51: ctrlz.hub.v1.NodeHub.Control:output_type -> ctrlz.hub.v1.HubMessage
-	8,  // 52: ctrlz.hub.v1.NodeHub.FetchEntries:output_type -> ctrlz.hub.v1.StoredEntry
-	47, // 53: ctrlz.hub.v1.NodeHub.GetHead:output_type -> ctrlz.sign.v1.Envelope
-	11, // 54: ctrlz.hub.v1.NodeHub.FetchBlob:output_type -> ctrlz.hub.v1.BlobChunk
-	11, // 55: ctrlz.hub.v1.NodeHub.GetSnapshot:output_type -> ctrlz.hub.v1.BlobChunk
-	11, // 56: ctrlz.hub.v1.NodeHub.FetchBundle:output_type -> ctrlz.hub.v1.BlobChunk
-	15, // 57: ctrlz.hub.v1.NodeHub.RenewCert:output_type -> ctrlz.hub.v1.RenewCertResponse
-	54, // 58: ctrlz.hub.v1.NodeHub.UploadLogs:output_type -> ctrlz.telemetry.v1.Ack
-	54, // 59: ctrlz.hub.v1.NodeHub.UploadCounters:output_type -> ctrlz.telemetry.v1.Ack
-	54, // 60: ctrlz.hub.v1.NodeHub.ReportActivity:output_type -> ctrlz.telemetry.v1.Ack
-	51, // [51:61] is the sub-list for method output_type
-	41, // [41:51] is the sub-list for method input_type
-	41, // [41:41] is the sub-list for extension type_name
-	41, // [41:41] is the sub-list for extension extendee
-	0,  // [0:41] is the sub-list for field type_name
+	30, // 7: ctrlz.hub.v1.NodeMessage.block_unblock_request:type_name -> ctrlz.hub.v1.BlockUnblockRequest
+	31, // 8: ctrlz.hub.v1.NodeMessage.block_key_request:type_name -> ctrlz.hub.v1.BlockKeyRequest
+	23, // 9: ctrlz.hub.v1.Heartbeat.upstreams:type_name -> ctrlz.hub.v1.UpstreamHealth
+	24, // 10: ctrlz.hub.v1.Heartbeat.locations:type_name -> ctrlz.hub.v1.LocationHealth
+	18, // 11: ctrlz.hub.v1.Heartbeat.xray_configs:type_name -> ctrlz.hub.v1.XrayConfigState
+	19, // 12: ctrlz.hub.v1.Heartbeat.proxy:type_name -> ctrlz.hub.v1.ProxyState
+	2,  // 13: ctrlz.hub.v1.Heartbeat.faults:type_name -> ctrlz.hub.v1.NodeFault
+	20, // 14: ctrlz.hub.v1.Heartbeat.xray_upgrade:type_name -> ctrlz.hub.v1.XrayUpgradeState
+	3,  // 15: ctrlz.hub.v1.Heartbeat.bind_error:type_name -> ctrlz.hub.v1.BindError
+	1,  // 16: ctrlz.hub.v1.XrayConfigState.state:type_name -> ctrlz.hub.v1.XrayConfigStateKind
+	22, // 17: ctrlz.hub.v1.PeerView.peers:type_name -> ctrlz.hub.v1.PeerProbe
+	4,  // 18: ctrlz.hub.v1.PeerView.last_refusal:type_name -> ctrlz.hub.v1.PushRefusal
+	0,  // 19: ctrlz.hub.v1.QuarantineReport.scope:type_name -> ctrlz.hub.v1.Scope
+	45, // 20: ctrlz.hub.v1.LearnedIP.protocol:type_name -> ctrlz.common.v1.Protocol
+	35, // 21: ctrlz.hub.v1.HubMessage.head_notice:type_name -> ctrlz.hub.v1.HeadNotice
+	46, // 22: ctrlz.hub.v1.HubMessage.revocation:type_name -> ctrlz.policy.v1.Revocation
+	39, // 23: ctrlz.hub.v1.HubMessage.node_config:type_name -> ctrlz.hub.v1.NodeConfig
+	36, // 24: ctrlz.hub.v1.HubMessage.cert_bundle:type_name -> ctrlz.hub.v1.CertBundle
+	37, // 25: ctrlz.hub.v1.HubMessage.acme_challenge:type_name -> ctrlz.hub.v1.AcmeChallenge
+	38, // 26: ctrlz.hub.v1.HubMessage.server_time:type_name -> ctrlz.hub.v1.ServerTime
+	47, // 27: ctrlz.hub.v1.HubMessage.pair_table:type_name -> ctrlz.sign.v1.Envelope
+	33, // 28: ctrlz.hub.v1.HubMessage.free_dns_off:type_name -> ctrlz.hub.v1.FreeDnsOff
+	34, // 29: ctrlz.hub.v1.HubMessage.role_hold:type_name -> ctrlz.hub.v1.RoleHold
+	48, // 30: ctrlz.hub.v1.HeadNotice.class:type_name -> ctrlz.common.v1.EntryClass
+	44, // 31: ctrlz.hub.v1.CertBundle.kind:type_name -> ctrlz.sign.v1.Kind
+	5,  // 32: ctrlz.hub.v1.CertBundle.use:type_name -> ctrlz.hub.v1.CertUse
+	49, // 33: ctrlz.hub.v1.NodeConfig.mode:type_name -> ctrlz.common.v1.ResolveMode
+	40, // 34: ctrlz.hub.v1.NodeConfig.upstreams:type_name -> ctrlz.hub.v1.Upstream
+	41, // 35: ctrlz.hub.v1.NodeConfig.groups:type_name -> ctrlz.hub.v1.UpstreamGroup
+	42, // 36: ctrlz.hub.v1.NodeConfig.rules:type_name -> ctrlz.hub.v1.ResolverRule
+	43, // 37: ctrlz.hub.v1.NodeConfig.xray_configs:type_name -> ctrlz.hub.v1.XrayConfig
+	6,  // 38: ctrlz.hub.v1.NodeConfig.grant_width:type_name -> ctrlz.hub.v1.GrantWidth
+	50, // 39: ctrlz.hub.v1.Upstream.kind:type_name -> ctrlz.common.v1.UpstreamKind
+	16, // 40: ctrlz.hub.v1.NodeHub.Control:input_type -> ctrlz.hub.v1.NodeMessage
+	7,  // 41: ctrlz.hub.v1.NodeHub.FetchEntries:input_type -> ctrlz.hub.v1.FetchEntriesRequest
+	9,  // 42: ctrlz.hub.v1.NodeHub.GetHead:input_type -> ctrlz.hub.v1.GetHeadRequest
+	10, // 43: ctrlz.hub.v1.NodeHub.FetchBlob:input_type -> ctrlz.hub.v1.FetchBlobRequest
+	12, // 44: ctrlz.hub.v1.NodeHub.GetSnapshot:input_type -> ctrlz.hub.v1.GetSnapshotRequest
+	13, // 45: ctrlz.hub.v1.NodeHub.FetchBundle:input_type -> ctrlz.hub.v1.FetchBundleRequest
+	14, // 46: ctrlz.hub.v1.NodeHub.RenewCert:input_type -> ctrlz.hub.v1.RenewCertRequest
+	51, // 47: ctrlz.hub.v1.NodeHub.UploadLogs:input_type -> ctrlz.telemetry.v1.LogBatch
+	52, // 48: ctrlz.hub.v1.NodeHub.UploadCounters:input_type -> ctrlz.telemetry.v1.CountersBatch
+	53, // 49: ctrlz.hub.v1.NodeHub.ReportActivity:input_type -> ctrlz.telemetry.v1.ActivityBatch
+	32, // 50: ctrlz.hub.v1.NodeHub.Control:output_type -> ctrlz.hub.v1.HubMessage
+	8,  // 51: ctrlz.hub.v1.NodeHub.FetchEntries:output_type -> ctrlz.hub.v1.StoredEntry
+	47, // 52: ctrlz.hub.v1.NodeHub.GetHead:output_type -> ctrlz.sign.v1.Envelope
+	11, // 53: ctrlz.hub.v1.NodeHub.FetchBlob:output_type -> ctrlz.hub.v1.BlobChunk
+	11, // 54: ctrlz.hub.v1.NodeHub.GetSnapshot:output_type -> ctrlz.hub.v1.BlobChunk
+	11, // 55: ctrlz.hub.v1.NodeHub.FetchBundle:output_type -> ctrlz.hub.v1.BlobChunk
+	15, // 56: ctrlz.hub.v1.NodeHub.RenewCert:output_type -> ctrlz.hub.v1.RenewCertResponse
+	54, // 57: ctrlz.hub.v1.NodeHub.UploadLogs:output_type -> ctrlz.telemetry.v1.Ack
+	54, // 58: ctrlz.hub.v1.NodeHub.UploadCounters:output_type -> ctrlz.telemetry.v1.Ack
+	54, // 59: ctrlz.hub.v1.NodeHub.ReportActivity:output_type -> ctrlz.telemetry.v1.Ack
+	50, // [50:60] is the sub-list for method output_type
+	40, // [40:50] is the sub-list for method input_type
+	40, // [40:40] is the sub-list for extension type_name
+	40, // [40:40] is the sub-list for extension extendee
+	0,  // [0:40] is the sub-list for field type_name
 }
 
 func init() { file_ctrlz_hub_v1_hub_proto_init() }
@@ -3738,11 +3741,10 @@ func file_ctrlz_hub_v1_hub_proto_init() {
 		(*NodeMessage_RevocationAck)(nil),
 		(*NodeMessage_AcmeAck)(nil),
 		(*NodeMessage_LearnedIp)(nil),
-		(*NodeMessage_ProofObservation)(nil),
 		(*NodeMessage_BlockUnblockRequest)(nil),
 		(*NodeMessage_BlockKeyRequest)(nil),
 	}
-	file_ctrlz_hub_v1_hub_proto_msgTypes[26].OneofWrappers = []any{
+	file_ctrlz_hub_v1_hub_proto_msgTypes[25].OneofWrappers = []any{
 		(*HubMessage_HeadNotice)(nil),
 		(*HubMessage_Revocation)(nil),
 		(*HubMessage_NodeConfig)(nil),
@@ -3751,6 +3753,7 @@ func file_ctrlz_hub_v1_hub_proto_init() {
 		(*HubMessage_ServerTime)(nil),
 		(*HubMessage_PairTable)(nil),
 		(*HubMessage_FreeDnsOff)(nil),
+		(*HubMessage_RoleHold)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

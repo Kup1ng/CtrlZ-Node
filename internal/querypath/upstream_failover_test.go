@@ -67,7 +67,7 @@ func failoverChecks(t *testing.T, s *fakehub.Session, proofKey []byte, fu2 *fake
 	host, port := splitHostPort(t, addrA)
 	a := newFakeUnbound(t, host, port, ipV1)
 
-	_ = s.Send(nodeConfigMsg(nodeConfig(cfgVersion, proofKey, commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM, up(idA, addrA), up(idB, fu2.addr))))
+	_ = s.Send(nodeConfigMsg(nodeConfig(cfgVersion, commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM, up(idA, addrA), up(idB, fu2.addr))))
 	eventually(t, 30*time.Second, "the failover NodeConfig", func() bool { return lastNodeVersion(s) == cfgVersion })
 
 	n := 0
@@ -185,6 +185,6 @@ func failoverChecks(t *testing.T, s *fakehub.Session, proofKey []byte, fu2 *fake
 	})
 
 	// The node goes on with the single upstream the later tests expect.
-	_ = s.Send(nodeConfigMsg(nodeConfig(cfgVersion+1, proofKey, commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM, up(idB, fu2.addr))))
+	_ = s.Send(nodeConfigMsg(nodeConfig(cfgVersion+1, commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM, up(idB, fu2.addr))))
 	eventually(t, 30*time.Second, "the NodeConfig after the failover checks", func() bool { return lastNodeVersion(s) == cfgVersion+1 })
 }

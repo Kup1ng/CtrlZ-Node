@@ -120,11 +120,13 @@ func (j *Join) loopSet(cfg *hubv1.NodeConfig) map[[16]byte]bool {
 	return out
 }
 
-// nodeAddrs are the node's own addresses: its bind and advertised addresses and
-// the dns_ip of every node of the table in the serving image.
+// nodeAddrs are the node's own addresses: its bind and advertised addresses, the
+// free ones included (SC 5.2a, Loops: an upstream at a FREE_IP would send a miss into
+// another free path, N-r2-8), and the dns_ip and free_ip of every node of the table in
+// the serving image.
 func (j *Join) nodeAddrs(cfg *hubv1.NodeConfig) []netip.Addr {
 	var out []netip.Addr
-	for _, b := range [][]byte{cfg.DnsBindIp, cfg.DnsAdvertisedIp} {
+	for _, b := range [][]byte{cfg.DnsBindIp, cfg.DnsAdvertisedIp, cfg.FreeBindIp, cfg.FreeAdvertisedIp} {
 		if a := addr(b); a.IsValid() {
 			out = append(out, a)
 		}
@@ -132,8 +134,10 @@ func (j *Join) nodeAddrs(cfg *hubv1.NodeConfig) []netip.Addr {
 	if img := j.env.Image(); img != nil {
 		if pt := img.PairTable(); pt != nil {
 			for _, n := range pt.Nodes {
-				if a := addr(n.DnsIp); a.IsValid() {
-					out = append(out, a)
+				for _, b := range [][]byte{n.DnsIp, n.FreeIp} {
+					if a := addr(b); a.IsValid() {
+						out = append(out, a)
+					}
 				}
 			}
 		}
@@ -190,8 +194,7 @@ func (j *Join) syncSettings() {
 		return
 	}
 	var panel []names.Name
-	var self netip.Addr
-	var key []byte
+	var self, freeSelf netip.Addr
 	if cfg != nil {
 		for _, p := range cfg.PanelHostnames {
 			if n, err := names.ParseUser(p); err == nil {
@@ -199,9 +202,9 @@ func (j *Join) syncSettings() {
 			}
 		}
 		self = addr(cfg.DnsAdvertisedIp)
-		key = j.env.ProofKey() // nil for the all-zero stand-in: no proof code (7.2)
+		freeSelf = addr(cfg.FreeAdvertisedIp)
 	}
-	j.Handler.SetSettings(dns.NewSettings(j.env.Zones(), panel, self, key, iso))
+	j.Handler.SetSettings(dns.NewSettings(j.env.Zones(), panel, self, iso).WithFreeIP(freeSelf))
 	j.setCfg, j.setIso, j.setDone = cfg, iso, true
 }
 
@@ -237,8 +240,7 @@ func (j *Join) shutdown() {
 
 // resolveKey fingerprints the part of a NodeConfig the Router is built from: the
 // mode, the upstreams, the groups and the rules. The agent hands the NodeConfig over
-// again on every dns reconnect and when it republishes a version with the real
-// proof_key, as a new object each time, and a Router rebuilt for those would drop the
+// again on every dns reconnect, as a new object each time, and a Router rebuilt for those would drop the
 // whole warm cache and make every upstream "up" again with its failure counts reset.
 // Only a difference in what the Router uses may do that. Marshalling is
 // deterministic, so equal content gives an equal key.

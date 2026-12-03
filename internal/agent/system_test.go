@@ -155,7 +155,7 @@ func TestUpstreamThatIsANodeAddressAlerts(t *testing.T) {
 	s := l.session()
 	_ = s.Send(serverTime())
 	id := func(n byte) []byte { b := make([]byte, 16); b[0] = n; return b }
-	nc := testNodeConfig(2, storetest.RandomSecret(t, 32))
+	nc := testNodeConfig(2)
 	nc.Mode = commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM
 	nc.Upstreams = []*hubv1.Upstream{
 		{Id: id(1), Kind: commonv1.UpstreamKind_UPSTREAM_KIND_UDP, Address: "9.9.9.9:53", TimeoutMs: 1000},

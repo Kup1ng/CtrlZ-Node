@@ -59,8 +59,10 @@ func nodeAddrList(ac conf.Agent, c *hubv1.NodeConfig, m *policyv1.PairTable) []n
 	}
 	add(ac.DNSBindIP)
 	add(ac.DNSAdvertisedIP)
+	add(ac.FreeBindIP)
+	add(ac.FreeAdvertisedIP)
 	if c != nil {
-		for _, b := range [][]byte{c.DnsBindIp, c.DnsAdvertisedIp} {
+		for _, b := range [][]byte{c.DnsBindIp, c.DnsAdvertisedIp, c.FreeBindIp, c.FreeAdvertisedIp} {
 			if ip, ok := addrOf(b); ok {
 				add(ip)
 			}
@@ -70,6 +72,9 @@ func nodeAddrList(ac conf.Agent, c *hubv1.NodeConfig, m *policyv1.PairTable) []n
 		for _, n := range m.Nodes {
 			if ip, ok := addrOf(n.DnsIp); ok {
 				add(ip)
+			}
+			if ip, ok := addrOf(n.FreeIp); ok {
+				add(ip) // D82: the free_ip of every node is in the do-not-query list too
 			}
 		}
 	}
@@ -97,6 +102,23 @@ func (a *Agent) dnsIP() netip.Addr {
 		}
 	}
 	return a.cfg.Conf.DNSBindIP
+}
+
+// freeIP is the free_bind_ip the free listeners are bound to and the nftables table is
+// written for: the NodeConfig's, else agent.conf's; invalid for a node with none.
+func (a *Agent) freeIP() netip.Addr { return freeOf(a.nodeCfg.Load(), a.cfg.Conf) }
+
+// freeOf is the free bind address of a NodeConfig, agent.conf's when the config has none
+// and the node has not yet had one (a config always wins once it exists, so a free address
+// removed by the admin stays removed).
+func freeOf(c *hubv1.NodeConfig, ac conf.Agent) netip.Addr {
+	if c == nil {
+		return ac.FreeBindIP
+	}
+	if ip, ok := addrOf(c.FreeBindIp); ok {
+		return ip
+	}
+	return netip.Addr{}
 }
 
 // syncProbeTargets points the prober at every other node of the applied
@@ -141,7 +163,6 @@ func (a *Agent) refreshAppliedViews() {
 			a.freeValue.Store(nil)
 		}
 	})
-	a.facts.Applied(a.app.AppliedSeq())
 }
 
 // recordLookup is telem.Records over the applied state.

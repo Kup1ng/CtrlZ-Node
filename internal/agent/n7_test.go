@@ -1,18 +1,18 @@
 package agent_test
 
 // N7 on the agent's side (p4-nodes 11.2, SC 5.2a No trace, Plan T-555): canary
-// proof_key, zone private key and node key go through the agent's error paths, and
+// a key an old hub puts at field 12, zone private key and node key go through the agent's error paths, and
 // none of them may be in what the agent says (the process's log output, its
 // alerts), in a file under its roots, or in a command it ran. The dns side of N7,
 // with names, addresses and DoH tokens, is internal/dns TestN7NoTraceOfCanaries.
 //
 // The error paths: a NodeConfig that does not validate (it carries the canary
-// proof_key), a CertBundle for a live zone whose wrapped key does not open (it is
+// key), a CertBundle for a live zone whose wrapped key does not open (it is
 // sealed to another key and holds a canary zone key), and a CertBundle that does
 // open, whose key must reach the socket and the sealed store and nothing else.
 // Linux only, like the other lab tests (skipWindows).
 //
-// Mutants: the agent logs a NodeConfig with %+v (the proof_key shows in the
+// Mutants: the agent logs a NodeConfig with %+v (the key shows in the
 // alert text or the log output); the CertBundle failure prints the unwrapped key or
 // the error text of the open (it can carry key bytes); a zone key stored in the
 // clear in keys/. Each is a line in onNodeConfig, the cert bundle handler or the
@@ -117,14 +117,14 @@ func TestN7AgentErrorPathsLeaveNoCanary(t *testing.T) {
 	s := l.session()
 	_ = s.Send(serverTime())
 
-	// 1. A NodeConfig that does not validate and carries the canary proof_key.
-	bad := testNodeConfig(1, proof)
+	// 1. A NodeConfig that does not validate.
+	bad := testNodeConfig(1)
 	bad.DnsBindIp = []byte{1, 2} // neither an IPv4 nor an IPv6 address
 	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: bad}})
 	eventually(t, "the refusal", func() bool { return l.alerts.Count(alert.ConfigFallback) > 0 })
 
-	// 2. A good one with the same key, so the zone is live.
-	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: testNodeConfig(2, proof)}})
+	// 2. A good one, so the zone is live.
+	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: testNodeConfig(2)}})
 	eventually(t, "the config", func() bool { return lastHB(s).NodeConfigVersion == 2 })
 
 	// 3. A CertBundle for the live zone that does not open: sealed to another key.

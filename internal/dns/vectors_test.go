@@ -55,7 +55,7 @@ func (z handlerZone) Answer(q *vectors.ZoneQuery) vectors.ZoneAnswerExpect {
 	if err != nil {
 		z.t.Fatal(err)
 	}
-	h.SetSettings(NewSettings([]names.Name{names.MustString("dns.ctrlz.test")}, nil, q.SelfIP, make([]byte, 32), false))
+	h.SetSettings(NewSettings([]names.Name{names.MustString("dns.ctrlz.test")}, nil, q.SelfIP, false))
 	h.SetImage(img)
 	h.SetZoneState(&ZoneState{Table: q.Table, Local: q.Local, Acme: func(fqdn string) []string { return q.Acme[fqdn] }})
 
@@ -127,7 +127,7 @@ func (e *glueEval) Evaluate(ctx context.Context, r *vectors.Request) (*vectors.O
 	if err != nil {
 		return nil, err
 	}
-	set := NewSettings(nil, e.panel, e.env.Self.DNSIP, nil, r.Isolated)
+	set := NewSettings(nil, e.panel, e.env.Self.DNSIP, r.Isolated)
 
 	if r.NoPolicy {
 		// The path with no profile (soft_disabled, degraded, the free path): the

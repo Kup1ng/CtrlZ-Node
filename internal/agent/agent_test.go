@@ -22,7 +22,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/storetest"
 )
 
-func TestHeartbeatFirstConfigAndProofKey(t *testing.T) {
+func TestHeartbeatFirstAndConfig(t *testing.T) {
 	l := newLab(t)
 	l.start()
 	l.attachDNS()
@@ -43,39 +43,27 @@ func TestHeartbeatFirstConfigAndProofKey(t *testing.T) {
 	}
 	_ = s.Send(serverTime())
 
-	proofKey := storetest.RandomSecret(t, 32)
-	_ = s.Send(nodeConfigMsg(5, proofKey))
+	_ = s.Send(nodeConfigMsg(5))
 	l.waitDNS("the NodeConfig at dns", func() bool {
 		m := l.lastDNS(sock.TypeConfig)
 		if m == nil {
 			return false
 		}
 		var nc hubv1.NodeConfig
-		return proto.Unmarshal(m.Config.NodeConfig, &nc) == nil && nc.Version == 5 && bytesEq(nc.ProofKey, proofKey)
+		return proto.Unmarshal(m.Config.NodeConfig, &nc) == nil && nc.Version == 5
 	})
 	eventually(t, "Heartbeat reports the version", func() bool { return lastHB(s).NodeConfigVersion == 5 })
-	// the real proof_key is in the memory of the two processes and on no disk
-	if storetest.Contains(t, l.dir, proofKey) {
-		t.Fatal("the real proof_key reached a file")
-	}
 	// a replay of an older NodeConfig changes nothing
-	_ = s.Send(nodeConfigMsg(3, storetest.RandomSecret(t, 32)))
+	_ = s.Send(nodeConfigMsg(3))
 	time.Sleep(300 * time.Millisecond)
 	if lastHB(s).NodeConfigVersion != 5 {
 		t.Error("an older NodeConfig was applied")
 	}
-	// after a restart the persisted config is the one in force, with no key
+	// after a restart the persisted config is the one in force
 	l.restart()
 	l.attachDNS()
 	s2 := l.session()
 	eventually(t, "restart keeps the version", func() bool { return lastHB(s2).NodeConfigVersion == 5 })
-	if m := l.lastDNS(sock.TypeConfig); m != nil {
-		var nc hubv1.NodeConfig
-		_ = proto.Unmarshal(m.Config.NodeConfig, &nc)
-		if bytesEq(nc.ProofKey, proofKey) {
-			t.Error("the proof_key survived a restart, it must come from the hub again")
-		}
-	}
 }
 
 func TestLogApplyImageAndFreeFacts(t *testing.T) {
@@ -106,7 +94,7 @@ func TestLogApplyImageAndFreeFacts(t *testing.T) {
 	}
 	l.waitDNS("free path facts", func() bool {
 		f := l.lastDNS(sock.TypeFacts).Facts
-		return f.FreeOK() && f.FreeVersion == 2 && f.AppliedSeq == 1 // p4n-MD-r1-4: dns judges the image against this
+		return f.FreeOK() && f.FreeVersion == 2
 	})
 	tbl := l.lastDNS(sock.TypeTable)
 	if tbl == nil || len(tbl.Table.Member) == 0 {
@@ -132,7 +120,7 @@ func TestLogApplyImageAndFreeFacts(t *testing.T) {
 	_ = s2.Send(serverTime())
 	l.waitDNS("facts after a ServerTime", func() bool {
 		f := l.lastDNS(sock.TypeFacts).Facts
-		return f.ServerTimeSeen && f.CaughtUpOnce && f.FreeOK()
+		return f.ServerTimeSeen && f.FreeOK()
 	})
 	// the image is the one the state names, read by dns from disk
 	if n := l.lastDNS(sock.TypeImage).Image.Name; n == "" {
@@ -342,8 +330,7 @@ func TestEachRoleHasAConnectionOfItsOwn(t *testing.T) {
 	}
 }
 
-// What dns may ask the agent to relay is the three kinds an outside party can
-// cause, and the agent checks them again.
+// What dns may ask the agent to relay is the kinds an outside party can cause, and the agent checks them again.
 func TestOutboundRelayIsLimitedAndValidated(t *testing.T) {
 	l := newLab(t)
 	l.start()
@@ -354,19 +341,20 @@ func TestOutboundRelayIsLimitedAndValidated(t *testing.T) {
 		b, _ := proto.Marshal(m)
 		l.dnsCl.Send(&sock.Msg{Type: sock.TypeOutbound, Outbound: &sock.Outbound{NodeMessage: b}})
 	}
-	label := "abcdefghijklmnopqrstuvwxyz"[:0] + "aaaaaaaaaaaaaaaaaaaaaaaaaa"
-	good := &hubv1.NodeMessage{Body: &hubv1.NodeMessage_ProofObservation{ProofObservation: &hubv1.ProofObservation{
-		Label: label, SourceIp: []byte{1, 2, 3, 4}, Protocol: commonv1.Protocol_PROTOCOL_UDP, ObservedAt: time.Now().Unix()}}}
+	learned := func(ep []byte, at int64) *hubv1.NodeMessage {
+		return &hubv1.NodeMessage{Body: &hubv1.NodeMessage_LearnedIp{LearnedIp: &hubv1.LearnedIP{
+			EndpointId: ep, SourceIp: []byte{1, 2, 3, 4}, Protocol: commonv1.Protocol_PROTOCOL_UDP, ObservedAt: at}}}
+	}
+	ep1, ep2 := bytes.Repeat([]byte{0x0a}, 16), bytes.Repeat([]byte{0x0b}, 16)
+	good := learned(ep1, time.Now().Unix())
 	send(good)
-	if _, err := s.Wait(3*time.Second, func(m *hubv1.NodeMessage) bool { return m.GetProofObservation().GetLabel() == label }); err != nil {
+	if _, err := s.Wait(3*time.Second, func(m *hubv1.NodeMessage) bool { return bytesEq(m.GetLearnedIp().GetEndpointId(), ep1) }); err != nil {
 		t.Fatal("a valid observation was not relayed")
 	}
-	// a repeat inside 60 s, an old observation, a bad label and the agent's own kinds are not
+	// a repeat inside 60 s, an old observation, a bad endpoint id and the agent's own kinds are not
 	send(good)
-	send(&hubv1.NodeMessage{Body: &hubv1.NodeMessage_ProofObservation{ProofObservation: &hubv1.ProofObservation{
-		Label: "bbbbbbbbbbbbbbbbbbbbbbbbbb", SourceIp: []byte{1, 2, 3, 4}, Protocol: commonv1.Protocol_PROTOCOL_UDP, ObservedAt: time.Now().Unix() - 7200}}})
-	send(&hubv1.NodeMessage{Body: &hubv1.NodeMessage_ProofObservation{ProofObservation: &hubv1.ProofObservation{
-		Label: "NOT A LABEL", SourceIp: []byte{1, 2, 3, 4}, Protocol: commonv1.Protocol_PROTOCOL_UDP, ObservedAt: time.Now().Unix()}}})
+	send(learned(ep2, time.Now().Unix()-7200))
+	send(learned([]byte("short"), time.Now().Unix()))
 	send(&hubv1.NodeMessage{Body: &hubv1.NodeMessage_ApplyResult{ApplyResult: &hubv1.ApplyResult{Seq: 99, Ok: true}}})
 	send(&hubv1.NodeMessage{Body: &hubv1.NodeMessage_Heartbeat{Heartbeat: &hubv1.Heartbeat{AppliedSeq: 999, BlobMajorMax: 1}}})
 	send(&hubv1.NodeMessage{Body: &hubv1.NodeMessage_RevocationAck{RevocationAck: &hubv1.RevocationAck{RevSeq: 1}}})
@@ -375,7 +363,7 @@ func TestOutboundRelayIsLimitedAndValidated(t *testing.T) {
 	n := 0
 	for _, m := range s.Messages() {
 		switch {
-		case m.GetProofObservation() != nil:
+		case m.GetLearnedIp() != nil:
 			n++
 		case m.GetApplyResult().GetSeq() == 99, m.GetRevocationAck() != nil, m.GetHeartbeat().GetAppliedSeq() == 999:
 			t.Errorf("dns made the agent send %T", m.Body)

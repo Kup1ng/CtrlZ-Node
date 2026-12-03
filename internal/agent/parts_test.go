@@ -215,21 +215,6 @@ func TestPartsConfigSurvivesAPanicInFragments(t *testing.T) {
 	}
 }
 
-// B1n-r2-5: the proof_key is the one secret P4 keeps off disk, and only dns uses
-// it, so no part gets it, a FragmentPart included.
-func TestPartsConfigHasNoProofKey(t *testing.T) {
-	plain, frag := &fakePart{}, &fragPart{}
-	a := &Agent{cfg: Config{Parts: []Part{plain, frag}}}
-	nc := &hubv1.NodeConfig{Version: 4, ProofKey: []byte("0123456789abcdef0123456789abcdef")}
-	a.partsConfig(nc, nodecfg.Strip(nc))
-	if len(plain.configs[0].ProofKey) != 0 || len(frag.configs[0].ProofKey) != 0 {
-		t.Fatal("a part got the proof_key")
-	}
-	if len(nc.ProofKey) == 0 {
-		t.Fatal("the agent's own config lost its proof_key")
-	}
-}
-
 // B1n-r2-2 and r2-7: a message that the server would refuse is refused before the
 // server exists too, so the answer does not depend on timing.
 func TestDNSPublishChecksBeforeBind(t *testing.T) {

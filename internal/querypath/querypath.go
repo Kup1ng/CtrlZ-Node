@@ -174,7 +174,7 @@ func New(env *dnsrole.Env, sink *dnsrole.Sink, opt Options) (*Join, error) {
 	h, err := dns.New(dns.Config{
 		Proxy: px, Resolver: res, Reporter: rep, Profiles: policy.NewProfiles(opt.Profiles),
 		NeverProxied: opt.NeverProxied, Geo: opt.GeoView, Now: j.now, CachedA: res.CachedA, GateClass: res.GateClass,
-		Self: j.self, Free: free,
+		Self: j.self, Free: free, Held: env.Held,
 	})
 	if err != nil {
 		return nil, err

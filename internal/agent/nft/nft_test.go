@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -163,5 +164,101 @@ func TestHoldsProxyChainsTrailingFieldIsStillListed(t *testing.T) {
 	}})
 	if _, known := g.HoldsProxyChains(context.Background()); known {
 		t.Error("a listed table with a trailing field was taken as absent")
+	}
+}
+
+// SC 5.2b, p4-nodes 7.9a Host: the table gives FREE_IP the same notrack rules as DNS_IP,
+// accepts only UDP and TCP port 53 addressed to it and drops every other packet to it, in
+// the family of the free address, whatever the family of DNS_IP.
+func TestRenderFreeIPRules(t *testing.T) {
+	for _, free := range []string{"198.51.100.5", "2001:db8::5"} {
+		p := params()
+		p.FreeIP = netip.MustParseAddr(free)
+		s, err := Render(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fam := "ip"
+		if p.FreeIP.Is6() {
+			fam = "ip6"
+		}
+		for _, want := range []string{
+			fam + " daddr " + free + " udp dport 53 notrack",
+			fam + " daddr " + free + " tcp dport 53 notrack",
+			fam + " saddr " + free + " udp sport 53 notrack",
+			fam + " saddr " + free + " tcp sport 53 notrack",
+			"chain free_in {",
+			"type filter hook input priority filter; policy accept;",
+			fam + " daddr " + free + " udp dport 53 accept",
+			fam + " daddr " + free + " tcp dport 53 accept",
+			fam + " daddr " + free + " drop",
+		} {
+			if !strings.Contains(s, want) {
+				t.Errorf("free %s: missing %q\n%s", free, want, s)
+			}
+		}
+		// The drop is the last rule of the chain, after both accepts, so port 53 is never dropped.
+		in := s[strings.Index(s, "chain free_in {"):]
+		in = in[:strings.Index(in, "\n\t}")]
+		if strings.Index(in, "accept\n\t\t"+fam+" daddr "+free+" tcp dport 53 accept") < 0 || !strings.HasSuffix(strings.TrimSpace(in), fam+" daddr "+free+" drop") {
+			t.Errorf("free_in is not accept, accept, drop:\n%s", in)
+		}
+		// Before the drop: replies to the host's own connections (a FREE_IP that is its
+		// source address must not cut the node off, N-r1-7) and neighbour discovery and
+		// path-MTU signals (N-r1-8).
+		dropAt := strings.LastIndex(in, fam+" daddr "+free+" drop")
+		est := fam + " daddr " + free + " ct state established,related accept"
+		if i := strings.Index(in, est); i < 0 || i > dropAt {
+			t.Errorf("free %s: %q is not before the drop:\n%s", free, est, in)
+		}
+		// The free Unbound's UDP replies are notrack, so "established" never matches them:
+		// they need a rule of their own before the drop (N-r2-1, N-r2-7). Lo and Hi are
+		// the free port range of the params.
+		reply := fam + " daddr " + free + " udp sport 53 udp dport " + strconv.Itoa(p.FreePortLo) + "-" + strconv.Itoa(p.FreePortHi) + " accept"
+		if i := strings.Index(in, reply); i < 0 || i > dropAt {
+			t.Errorf("free %s: %q is not before the drop:\n%s", free, reply, in)
+		}
+		icmp := "icmp type destination-unreachable ip daddr " + free + " accept"
+		if fam == "ip6" {
+			icmp = "icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, packet-too-big } ip6 daddr " + free + " accept"
+		}
+		if i := strings.Index(in, icmp); i < 0 || i > dropAt {
+			t.Errorf("free %s: %q is not before the drop:\n%s", free, icmp, in)
+		}
+	}
+	// A node with no free address has no such chain and no extra rule.
+	s, err := Render(params())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(s, "free_in") {
+		t.Error("a node with no FREE_IP got the free chain")
+	}
+}
+
+// FREE_IP must not be a node's other address: the drop rule would judge DNS_IP's packets.
+func TestFreeIPRefusesAnotherRolesAddress(t *testing.T) {
+	for _, bad := range []string{"203.0.114.9", "0.0.0.0", "224.0.0.1"} {
+		p := params()
+		p.FreeIP = netip.MustParseAddr(bad)
+		if _, err := Render(p); err == nil {
+			t.Errorf("FreeIP %s was rendered", bad)
+		}
+	}
+}
+
+// free_outgoing_interface equal to FREE_IP would have the table drop every reply the free
+// Unbound waits for; agent.conf cannot see a free_bind_ip that a NodeConfig sets later
+// (N-r1-3).
+func TestFreeOutgoingInterfaceIsNotFreeIP(t *testing.T) {
+	p := params()
+	p.FreeIP = netip.MustParseAddr("198.51.100.5")
+	p.FreeOutgoing = netip.MustParseAddr("198.51.100.5")
+	if _, err := Render(p); err == nil {
+		t.Fatal("a free_outgoing_interface equal to FREE_IP was rendered")
+	}
+	p.FreeOutgoing = netip.MustParseAddr("198.51.100.77")
+	if _, err := Render(p); err != nil {
+		t.Fatalf("another outgoing address was refused: %v", err)
 	}
 }

@@ -35,6 +35,7 @@ const (
 	PushRefused         = "push_refused"          // a pushed table was refused
 	StateDamaged        = "state_damaged"         // the applied state had to be repaired at start
 	ConfigFallback      = "config_fallback"       // the node serves from a previous or no NodeConfig
+	FreeBindFailed      = "free_bind_failed"      // dns could not open the FREE_IP listeners; DNS_IP keeps serving (SC 5.2b)
 	UnboundUnwanted     = "unbound_unwanted"      // the unwanted.replies counter of the identified Unbound rose
 	UnboundUnsupervised = "unbound_unsupervised"  // an Unbound unit is running that the agent refused to take over: it is not supervised
 	UnboundStale        = "unbound_stale"         // an Unbound ran from a binary or library that was replaced; it was restarted

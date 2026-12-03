@@ -98,7 +98,7 @@ func goodNodeConfig() *hubv1.NodeConfig {
 	ip := []byte{10, 0, 0, 1}
 	return &hubv1.NodeConfig{
 		DnsBindIp: ip, DnsAdvertisedIp: ip, ProxyBindIp: ip, ProxyAdvertisedIp: ip,
-		Zones: []string{"dns.ctrlz.test"}, Mode: 1, ProofKey: make([]byte, 32),
+		Zones: []string{"dns.ctrlz.test"}, Mode: 1,
 	}
 }
 

@@ -17,7 +17,6 @@ import (
 
 	commonv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/common/v1"
 	"github.com/Kup1ng/CtrlZ-Shared/identity"
-	"github.com/Kup1ng/CtrlZ-Shared/wire"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/listen"
 )
@@ -91,37 +90,19 @@ func TestVerifyNameAnswers(t *testing.T) {
 	wantA(t, "udp stranger", w.call(qopt{t: listen.UDP, src: "127.0.0.3"}, verifyName(newLabel(t)), dns.TypeA), selfDNSIP)
 }
 
-// The proof code over UDP (SC 3.5): the first 10 characters of the HMAC, for the
-// label and the source address. TCP and the encrypted transports have no code,
-// and a node with no proof key gives none.
-func TestProofCodeOverUDP(t *testing.T) {
+// D82 withdrew the proof code (SC 3.5): a TXT query to a verify name has an empty
+// answer on every transport, whatever the source.
+func TestVerifyTXTHasNoProofCode(t *testing.T) {
 	w := newWorld(t)
 	label := newLabel(t)
-	r := w.call(qopt{t: listen.UDP, src: "127.0.0.3"}, verifyName(label), dns.TypeTXT)
-	if len(r.Msg.Answer) != 1 {
-		t.Fatalf("%v", r.Msg)
-	}
-	got := r.Msg.Answer[0].(*dns.TXT).Txt[0]
-	want := identity.ProofCode(w.proof, label, mustAddr("127.0.0.3"))
-	if got != want || len(got) != 10 {
-		t.Fatalf("code %q want %q", got, want)
-	}
-	// A mapped source gives the same code as the plain one.
-	r = w.call(qopt{t: listen.UDP, src: "::ffff:127.0.0.3"}, verifyName(label), dns.TypeTXT)
-	if r.Msg.Answer[0].(*dns.TXT).Txt[0] != want {
-		t.Fatal("mapped source")
-	}
-	for _, o := range []qopt{{t: listen.TCP, src: "127.0.0.3"}, {t: listen.DoT, sni: testZone}, {t: listen.DoT, sni: rid(epA) + "." + testZone}} {
+	for _, o := range []qopt{
+		{t: listen.UDP, src: "127.0.0.3"}, {t: listen.UDP, src: "::ffff:127.0.0.3"}, {t: listen.TCP, src: "127.0.0.3"},
+		{t: listen.DoT, sni: testZone}, {t: listen.DoT, sni: rid(epA) + "." + testZone},
+	} {
 		r := w.call(o, verifyName(label), dns.TypeTXT)
-		if len(r.Msg.Answer) != 0 {
-			t.Errorf("%s: a code over a transport that needs none", o.t)
+		if r.Msg == nil || len(r.Msg.Answer) != 0 {
+			t.Errorf("%s: a TXT answer to a verify name: %v", o.t, r.Msg)
 		}
-	}
-	// No key, no code.
-	w.h.SetSettings(NewSettings(w.settings.zones, w.settings.panel, w.settings.selfIP, make([]byte, 32), false))
-	r = w.call(qopt{t: listen.UDP, src: "127.0.0.3"}, verifyName(label), dns.TypeTXT)
-	if len(r.Msg.Answer) != 0 {
-		t.Fatal("an all-zero key gave a code")
 	}
 }
 
@@ -260,74 +241,27 @@ func TestVerifyEndpointCORSAndMethods(t *testing.T) {
 	}
 }
 
-// A proof observation under exactly the conditions of 7.6 and SC 3.5, each case a
-// row, and every one that is reported passes the hub's validator.
-func TestProofObservationConditions(t *testing.T) {
+// The verify names stay answered on every transport after D82 removed the proof
+// observation (SC 5.2b, No trace): the node reports no proof, and the Reporter has
+// no method for one, so what is left to pin is that the setup probe still works.
+func TestVerifyNamesAnsweredOnEveryTransport(t *testing.T) {
 	w := newWorld(t)
-	label := newLabel(t)
-	name := verifyName(label)
-	ridA := identity.RIDHash(rid(epA))
-	post := func() *listen.HTTPInfo { return dohInfo("/"+tok(epA), rid(epA)+"."+testZone) }
-	with := func(f func(*listen.HTTPInfo)) *listen.HTTPInfo { h := post(); f(h); return h }
-
-	type row struct {
-		name string
-		o    qopt
-		qt   uint16
-		want bool
-		rid  []byte // expected rid_hash when reported
-		prot commonv1.Protocol
-	}
-	rows := []row{
-		{"udp TXT", qopt{t: listen.UDP, src: "127.0.0.3"}, dns.TypeTXT, true, nil, commonv1.Protocol_PROTOCOL_UDP},
-		{"udp A", qopt{t: listen.UDP, src: "127.0.0.3"}, dns.TypeA, false, nil, 0},
-		{"udp AAAA", qopt{t: listen.UDP, src: "127.0.0.3"}, dns.TypeAAAA, false, nil, 0},
-		{"udp HTTPS", qopt{t: listen.UDP, src: "127.0.0.3"}, dns.TypeHTTPS, false, nil, 0},
-		{"tcp TXT", qopt{t: listen.TCP, src: "127.0.0.3"}, dns.TypeTXT, true, nil, commonv1.Protocol_PROTOCOL_TCP},
-		{"tcp A", qopt{t: listen.TCP, src: "127.0.0.3"}, dns.TypeA, false, nil, 0},
-		{"udp TXT from a claim", qopt{t: listen.UDP, src: "127.0.0.2"}, dns.TypeTXT, true, nil, commonv1.Protocol_PROTOCOL_UDP},
-		{"dot A", qopt{t: listen.DoT, sni: rid(epA) + "." + testZone}, dns.TypeA, true, ridA[:], commonv1.Protocol_PROTOCOL_DOT},
-		{"dot AAAA", qopt{t: listen.DoT, sni: rid(epA) + "." + testZone}, dns.TypeAAAA, true, ridA[:], commonv1.Protocol_PROTOCOL_DOT},
-		{"dot no identity", qopt{t: listen.DoT, sni: testZone}, dns.TypeA, false, nil, 0},
-		{"dot malformed sni", qopt{t: listen.DoT, sni: "a.b." + testZone}, dns.TypeA, false, nil, 0},
-		{"doq A", qopt{t: listen.DoQ, sni: rid(epA) + "." + testZone}, dns.TypeA, true, ridA[:], commonv1.Protocol_PROTOCOL_DOQ},
-		{"doq no identity", qopt{t: listen.DoQ, sni: ""}, dns.TypeA, false, nil, 0},
-		{"doh POST", qopt{t: listen.DoH, http: post()}, dns.TypeA, true, ridA[:], commonv1.Protocol_PROTOCOL_DOH},
-		{"doh3 POST", qopt{t: listen.DoH3, http: post()}, dns.TypeA, true, ridA[:], commonv1.Protocol_PROTOCOL_DOH3},
-		{"doh GET", qopt{t: listen.DoH, http: with(func(h *listen.HTTPInfo) { h.Method, h.ContentType = "GET", "" })}, dns.TypeA, false, nil, 0},
-		{"doh3 GET", qopt{t: listen.DoH3, http: with(func(h *listen.HTTPInfo) { h.Method, h.ContentType = "GET", "" })}, dns.TypeA, false, nil, 0},
-		{"doh Origin", qopt{t: listen.DoH, http: with(func(h *listen.HTTPInfo) { h.HasOrigin = true })}, dns.TypeA, false, nil, 0},
-		{"doh Referer", qopt{t: listen.DoH, http: with(func(h *listen.HTTPInfo) { h.HasReferer = true })}, dns.TypeA, false, nil, 0},
-		{"doh Sec-Fetch-Site", qopt{t: listen.DoH3, http: with(func(h *listen.HTTPInfo) { h.HasSecFetchSite = true })}, dns.TypeA, false, nil, 0},
-		{"doh other media type", qopt{t: listen.DoH, http: with(func(h *listen.HTTPInfo) { h.ContentType = "text/plain" })}, dns.TypeA, false, nil, 0},
-		{"doh media type with a parameter", qopt{t: listen.DoH, http: with(func(h *listen.HTTPInfo) { h.ContentType = "application/dns-message; charset=x" })}, dns.TypeA, true, ridA[:], commonv1.Protocol_PROTOCOL_DOH},
-	}
-	for _, r := range rows {
-		t.Run(r.name, func(t *testing.T) {
-			w.rep.reset()
-			l := newLabel(t)
-			rep := w.call(r.o, verifyName(l), r.qt)
-			// The verify name is always answered, reported or not.
+	post := dohInfo("/"+tok(epA), rid(epA)+"."+testZone)
+	for name, o := range map[string]qopt{
+		"udp":  {t: listen.UDP, src: "127.0.0.3"},
+		"tcp":  {t: listen.TCP, src: "127.0.0.3"},
+		"dot":  {t: listen.DoT, sni: rid(epA) + "." + testZone},
+		"doq":  {t: listen.DoQ, sni: rid(epA) + "." + testZone},
+		"doh":  {t: listen.DoH, http: post},
+		"doh3": {t: listen.DoH3, http: post},
+	} {
+		for _, qt := range []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeTXT} {
+			rep := w.call(o, verifyName(newLabel(t)), qt)
 			if rep.Msg == nil || rep.Msg.Rcode != dns.RcodeSuccess {
-				t.Fatalf("not answered: %+v", rep)
+				t.Fatalf("%s %d: not answered: %+v", name, qt, rep)
 			}
-			p, _, _ := w.rep.counts()
-			if (p == 1) != r.want || p > 1 {
-				t.Fatalf("reported %d, want %v", p, r.want)
-			}
-			if !r.want {
-				return
-			}
-			o := w.rep.proofs[0]
-			if o.Label != l || o.Protocol != r.prot || !bytes.Equal(o.RidHash, r.rid) || len(o.SourceIp) != 4 {
-				t.Fatalf("%+v", o)
-			}
-			if err := wire.ValidateProofObservation(o, w.now().Unix()); err != nil {
-				t.Fatalf("the hub's validator refuses it: %v", err)
-			}
-		})
+		}
 	}
-	_ = name
 }
 
 func mustAddr(s string) netip.Addr { return netip.MustParseAddr(s).Unmap() }

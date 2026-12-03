@@ -39,6 +39,10 @@ type Config struct {
 	// answer; nil means none.
 	Self func() sharedpolicy.SelfAddrs
 	Free FreePath
+	// Held says whether the role check holds the Plain listeners (SC 5.2b, Role check):
+	// both answer only the role TXT and REFUSED while it is true. Nil means never held,
+	// which is a node with no hold to keep (tests, and nodes with no FREE_IP).
+	Held func() bool
 	// Proxy switches the proxy's Grants on (p4b-proxy 4). Nil is a node with no proxy:
 	// no Grant is written and the answer is the evaluator's own.
 	Proxy *ProxyOptions
@@ -154,9 +158,24 @@ func (h *Handler) ServeDNS(ctx context.Context, req *listen.Request) listen.Repl
 			shape = dns.RcodeFormatError
 		}
 	}
+	plain := req.Transport == listen.UDP || req.Transport == listen.TCP
+	if plain {
+		// The role check comes before identity and before the free order, and applies
+		// to both Plain listeners (SC 5.2b): no claim is read, nothing is logged, counted
+		// or learned for a query answered here.
+		if rep, ok := h.roleStep(req, set, qn, shape); ok {
+			return rep
+		}
+	}
 	now := h.now()
 
-	id := h.identify(req, set, sv, now)
+	// A query to FREE_IP is never identified (SC 5.2b, On FREE_IP item 3): no claim,
+	// Revocation or Endpoint record is read, whoever the source is. The listener the
+	// packet arrived on decides, never the packet.
+	var id ident
+	if !req.Free {
+		id = h.identify(req, set, sv, now)
+	}
 	if id.httpStatus != 0 {
 		// Before step 2: a DoH request that names nobody is 404 (SC 3.3).
 		return listen.Reply{Status: id.httpStatus}
@@ -166,7 +185,7 @@ func (h *Handler) ServeDNS(ctx context.Context, req *listen.Request) listen.Repl
 		switch {
 		case id.known() && g.refused():
 			return h.refusal(req, g).rep
-		case !id.known() && !id.claimNoRecord && (req.Transport == listen.UDP || req.Transport == listen.TCP) && sv.nodeIPs[req.Source.Addr().Unmap()]:
+		case !id.known() && !id.claimNoRecord && plain && sv.nodeIPs[req.Source.Addr().Unmap()]:
 			return listen.Reply{Drop: true}
 		}
 		return listen.Reply{Msg: rcodeMsg(q, shape)}
@@ -465,9 +484,9 @@ func syntheticSOA(qn names.Name, asked string, ttl uint32) dns.RR {
 	return rr
 }
 
-// stepVerify is step 4a. A is the node's own address with TTL 0, a UDP TXT query
-// gets the proof code, and every other type NODATA. The label goes into the LRU
-// that GET /v reads, and a proof query is reported under the conditions of 7.6.
+// stepVerify is step 4a. A is the node's own address with TTL 0 and every other
+// type NODATA. The label goes into the LRU that GET /v reads. Since D82 no query
+// gets a proof code and none is reported (SC 3.5 is withdrawn, 5.2b No trace).
 func (h *Handler) stepVerify(req *listen.Request, set *Settings, id *ident, g gateResult, label string, now time.Time) result {
 	q := req.Msg
 	qs := q.Question[0]
@@ -481,14 +500,7 @@ func (h *Handler) stepVerify(req *listen.Request, set *Settings, id *ident, g ga
 	} else {
 		h.verify.note(label, verifyEntry{proto: protocolOf(req.Transport), at: now})
 	}
-	h.proof(req, id, label, qs.Qtype, now)
 
-	if qs.Qtype == dns.TypeTXT && req.Transport == listen.UDP && set.hasProofKey() {
-		code := identity.ProofCode(set.proofKey, label, req.Source.Addr().Unmap())
-		m := authMsg(q)
-		m.Answer = []dns.RR{&dns.TXT{Hdr: dns.RR_Header{Name: qs.Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 0}, Txt: []string{code}}}
-		return ans(m)
-	}
 	if set.selfIP.IsValid() {
 		if m, ok := addrAnswer(q, 0, set.selfIP); ok {
 			return ans(m)
@@ -543,27 +555,28 @@ func (h *Handler) refusal(req *listen.Request, g gateResult) result {
 	return refuse(rcodeMsg(req.Msg, dns.RcodeRefused))
 }
 
-// noIdentity is step 4 for a query nobody owns. Over DoT and DoQ it is REFUSED.
-// On Plain DNS it is SC 5.2a: REFUSED when the claim's Endpoint record is not
-// held, the silent drop when the source is the dns_ip of a node (point (b)), then
-// the free path, then REFUSED. The free path is W9's, behind FreePath.
+// noIdentity is step 4 for a query nobody owns. Over DoT and DoQ it is REFUSED. On Plain
+// DNS it is SC 5.2b: on DNS_IP identity case 3 is REFUSED, or the silent drop when the
+// source is the dns_ip or free_ip of a node of the applied table (point (b)), and the
+// free path never sees it; a query to FREE_IP has no identity step, gets the same drop,
+// and goes to the free path (SC 5.2a points 1 to 10, behind FreePath) with REFUSED when
+// that path says no.
 func (h *Handler) noIdentity(ctx context.Context, req *listen.Request, sv *Serving, id *ident, fq FreeQuery, allowFree bool) result {
 	q := req.Msg
-	fq.ImageSeq = sv.img.Seq() // the image that found no claim for this source (p4n-MD-r3-1)
-	if req.Transport == listen.UDP || req.Transport == listen.TCP {
-		if !id.claimNoRecord {
-			fc, counts := h.cfg.Free.(FreeCases)
-			if sv.nodeIPs[req.Source.Addr().Unmap()] {
-				if counts {
-					fc.Hop(req)
-				}
-				return result{rep: listen.Reply{Drop: true}}
+	if (req.Transport == listen.UDP || req.Transport == listen.TCP) && !id.claimNoRecord {
+		fc, counts := h.cfg.Free.(FreeCases)
+		if sv.nodeIPs[req.Source.Addr().Unmap()] {
+			if counts && req.Free { // the counters of 5.2a are of FREE_IP queries only
+				fc.Hop(req)
 			}
+			return result{rep: listen.Reply{Drop: true}}
+		}
+		if req.Free {
 			if !allowFree {
 				// myip: never a free query, but the counter says which of (a) and (c) would
 				// have stopped the source anyway.
 				if counts {
-					fc.MyIP(req, fq.ImageSeq)
+					fc.MyIP(req)
 				}
 			} else if h.cfg.Free != nil {
 				if rep, ok := h.cfg.Free.Serve(ctx, req, fq); ok {

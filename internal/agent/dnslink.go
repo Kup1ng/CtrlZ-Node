@@ -74,6 +74,7 @@ func (a *Agent) publishAll() {
 	}
 	a.publishRevocations()
 	a.publishTableAndFacts()
+	a.publishRole()
 }
 
 // publishImage tells dns that image name is the one to serve from.
@@ -307,11 +308,7 @@ func (a *Agent) publishTableAndFacts() {
 	if seen {
 		off = a.hubOffset.Load()
 	}
-	f := &sock.Facts{ServerTimeSeen: fs.ServerTimeSeen, CaughtUpOnce: fs.CaughtUpOnce, LagOK: fs.LagOK, OffFloor: fs.OffFloor, HubOffset: off,
-		// The seq the facts were judged at, not the Applier's live one: that moves at each
-		// commit of a batch, before afterApply hands dns the images, and dns would count
-		// the node as not caught up (SC 5.2a (c)) for the whole batch.
-		AppliedSeq: fs.Applied}
+	f := &sock.Facts{ServerTimeSeen: fs.ServerTimeSeen, OffFloor: fs.OffFloor, HubOffset: off}
 	if v := a.freeValue.Load(); v != nil {
 		f.FreeSet, f.FreeEnabled, f.FreeQPS, f.FreeVersion = true, v.Enabled, v.Qps, v.Version
 	}
@@ -328,6 +325,19 @@ func (a *Agent) publishTableAndFacts() {
 	a.publish("facts", &sock.Msg{Type: sock.TypeFacts, Facts: f})
 	if off < 0 {
 		a.rebaseLoadedRevocations(off, seen)
+	}
+}
+
+// noteFreeBind raises the free_bind_failed alert while dns cannot open the FREE_IP
+// listeners and ends it when it can (SC 5.2b: the DNS_IP listeners keep serving).
+func (a *Agent) noteFreeBind(failed bool) {
+	if a.freeBindFailed.Swap(failed) == failed {
+		return
+	}
+	if failed {
+		a.al.Alert(alert.Alert{Code: alert.FreeBindFailed, Detail: "the FREE_IP listeners could not be opened; DNS_IP keeps serving"})
+	} else {
+		alert.Clear(a.al, alert.FreeBindFailed)
 	}
 }
 
@@ -400,6 +410,7 @@ func (a *Agent) sockHandlers() sock.Handlers {
 		},
 		Stats: func(s sock.Stats) {
 			a.dnsStats.Store(&statsAt{s: s, at: a.now()})
+			a.noteFreeBind(s.FreeBindFailed)
 		},
 		Outbound: func(b []byte) {
 			if len(b) == 0 || len(b) > 64<<10 {
@@ -409,11 +420,11 @@ func (a *Agent) sockHandlers() sock.Handlers {
 			if proto.Unmarshal(b, m) != nil {
 				return
 			}
-			// Only the three kinds an outside party can cause come this way; the
+			// Only the kinds an outside party can cause come this way; the
 			// agent's own messages are built here, never taken from dns. The message
 			// is checked again at the door the hub uses.
 			switch m.Body.(type) {
-			case *hubv1.NodeMessage_ProofObservation, *hubv1.NodeMessage_LearnedIp, *hubv1.NodeMessage_BlockUnblockRequest:
+			case *hubv1.NodeMessage_LearnedIp, *hubv1.NodeMessage_BlockUnblockRequest:
 			default:
 				return
 			}

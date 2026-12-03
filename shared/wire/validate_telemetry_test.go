@@ -265,7 +265,7 @@ func TestValidateCountersBatch(t *testing.T) {
 }
 
 // An IPv4-mapped source is a second spelling of an IPv4 source: it is refused
-// where the hub derives the proof code from it and where it learns an address.
+// where the hub learns an address.
 func TestSourceAddressIsNotIPv4Mapped(t *testing.T) {
 	mapped := append(append(make([]byte, 10), 0xff, 0xff), 5, 160, 0, 1)
 	plain4 := []byte{5, 160, 0, 1}
@@ -275,10 +275,6 @@ func TestSourceAddressIsNotIPv4Mapped(t *testing.T) {
 		ip []byte
 		ok bool
 	}{"4 bytes": {plain4, true}, "plain IPv6": {v6, true}, "mapped": {mapped, false}, "5 bytes": {append(plain4, 1), false}} {
-		p := &hubv1.ProofObservation{Label: goodLabel, SourceIp: c.ip, Protocol: commonv1.Protocol_PROTOCOL_UDP, ObservedAt: telNow}
-		if err := ValidateProofObservation(p, telNow); (err == nil) != c.ok {
-			t.Errorf("proof observation, %s: %v", name, err)
-		}
 		l := &hubv1.LearnedIP{EndpointId: make([]byte, 16), SourceIp: c.ip, Protocol: commonv1.Protocol_PROTOCOL_DOH, ObservedAt: telNow}
 		if err := ValidateLearnedIP(l, telNow); (err == nil) != c.ok {
 			t.Errorf("learned ip, %s: %v", name, err)

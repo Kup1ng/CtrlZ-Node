@@ -136,8 +136,8 @@ type Serving struct {
 	// image's), backed by the process-wide cache.
 	loader policy.ProfileLoader
 	eps    [epCacheShards]epShard
-	// nodeIPs are the dns_ip of every node of the applied PairTable, for the hop
-	// guard of SC 5.2a (b).
+	// nodeIPs are the dns_ip and free_ip of every node of the applied PairTable, for
+	// the hop guard of SC 5.2a (b).
 	nodeIPs map[netip.Addr]bool
 	// nodes are the entries of the applied PairTable by node id, built once per image
 	// so a query that needs its own entry and its peer's does not scan or copy the
@@ -164,6 +164,9 @@ func NewServing(img Image, profiles *policy.Profiles, old *Serving) *Serving {
 		}
 		if a, ok := netip.AddrFromSlice(n.GetDnsIp()); ok {
 			s.nodeIPs[a.Unmap()] = true
+		}
+		if a, ok := netip.AddrFromSlice(n.GetFreeIp()); ok {
+			s.nodeIPs[a.Unmap()] = true // D82: the hop guard covers FREE_IP too (SC 5.2b)
 		}
 	}
 	for i := range s.eps {

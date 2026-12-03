@@ -90,6 +90,7 @@ func (c *core) call(req *Request) (rep Reply) {
 		ctx, cancel = context.WithTimeout(ctx, c.set.HandlerTimeout)
 		defer cancel()
 	}
+	req.Free = c.cfg.Free
 	defer func() {
 		if recover() != nil {
 			if c.cfg.Observer.Panic != nil {

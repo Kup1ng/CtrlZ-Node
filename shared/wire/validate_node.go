@@ -8,7 +8,6 @@ import (
 	"regexp"
 	"unicode/utf8"
 
-	commonv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/common/v1"
 	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
 	policyv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/policy/v1"
 	"github.com/Kup1ng/CtrlZ-Shared/names"
@@ -36,7 +35,7 @@ const (
 
 	// MaxObservationAge and MaxObservationSkew bound the clock of an
 	// observation against the receiver's: older than an hour is a replay or a
-	// stuck queue (a proof challenge lives ten minutes), and more than five
+	// stuck queue, and more than five
 	// minutes ahead is a wrong clock.
 	MaxObservationAge  = 3600
 	MaxObservationSkew = 300
@@ -136,7 +135,7 @@ func validHTTPSURL(s string) error {
 // validSourceIP reports whether b is a client address in its one canonical
 // byte form: 4 bytes for IPv4, 16 for IPv6, and never an IPv4-mapped IPv6
 // address (::ffff:a.b.c.d). The mapped form is a second spelling of an IPv4
-// source, and anything computed over the address text, such as the proof code,
+// source, and anything keyed on the address text
 // would differ between a sender that unmaps and a receiver that does not.
 func validSourceIP(b []byte) bool {
 	a, ok := netip.AddrFromSlice(b)
@@ -150,50 +149,6 @@ func saneObservedAt(w string, t, now int64) error {
 		return bad(reason.BadEnum, w, "observed_at %d against the receiver's %d", t, now)
 	}
 	return nil
-}
-
-// ValidateProofObservation checks what a node reports for a query to a
-// proof label: the label grammar, a 4 or 16 byte source address, a known
-// transport and a plausible time. The hub derives the TXT code from exactly
-// these three values, so each is checked before it reaches the HMAC.
-func ValidateProofObservation(p *hubv1.ProofObservation, now int64) error {
-	const w = "proof_observation"
-	if p == nil {
-		return bad(reason.BadSection, w, "missing")
-	}
-	if !names.ValidVerifyLabel(p.Label) {
-		return bad(reason.BadName, w, "label is not [a-z2-7]{26}")
-	}
-	if !validSourceIP(p.SourceIp) {
-		return bad(reason.BadSection, w, "source_ip is not a 4-byte or 16-byte non-mapped address (%d bytes)", len(p.SourceIp))
-	}
-	if !validProtocol(p.Protocol) {
-		return bad(reason.BadEnum, w, "protocol %d", p.Protocol)
-	}
-	// rid_hash names the resolver identity an encrypted query arrived on, and
-	// plain DNS has none. Accepting the wrong shape for a protocol would let a
-	// node (or a bug) make the hub's identity check pass or fail by omission.
-	// A node never sends an encrypted observation for a connection that has no
-	// identity (SC 3.5): it drops that report instead of padding rid_hash, and
-	// the hub drops one that fails here and keeps the stream open.
-	if encryptedProtocol(p.Protocol) {
-		if err := lenIs(w, "rid_hash", p.RidHash, 16); err != nil {
-			return err
-		}
-	} else if len(p.RidHash) != 0 {
-		return bad(reason.BadSection, w, "rid_hash is %d bytes for a plain protocol, want none", len(p.RidHash))
-	}
-	return saneObservedAt(w, p.ObservedAt, now)
-}
-
-// encryptedProtocol reports whether a query on p carries a resolver identity.
-// DoH3 carries the same resolver identity as DoH (D51, T-548).
-func encryptedProtocol(p commonv1.Protocol) bool {
-	switch p {
-	case commonv1.Protocol_PROTOCOL_DOH, commonv1.Protocol_PROTOCOL_DOH3, commonv1.Protocol_PROTOCOL_DOT, commonv1.Protocol_PROTOCOL_DOQ:
-		return true
-	}
-	return false
 }
 
 // ValidateLearnedIP checks an address a node learned for an Endpoint.
@@ -345,8 +300,6 @@ func ValidateNodeMessage(m *hubv1.NodeMessage, now int64) error {
 		return nil
 	case *hubv1.NodeMessage_LearnedIp:
 		return ValidateLearnedIP(b.LearnedIp, now)
-	case *hubv1.NodeMessage_ProofObservation:
-		return ValidateProofObservation(b.ProofObservation, now)
 	case *hubv1.NodeMessage_BlockUnblockRequest:
 		return ValidateBlockUnblockRequest(b.BlockUnblockRequest, now)
 	case *hubv1.NodeMessage_BlockKeyRequest:

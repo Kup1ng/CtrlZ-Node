@@ -201,7 +201,7 @@ func TestWriteCorpus(t *testing.T) {
 func FuzzValidateNodeConfig(f *testing.F) {
 	ok := &hubv1.NodeConfig{
 		DnsBindIp: []byte{198, 51, 100, 1}, DnsAdvertisedIp: []byte{198, 51, 100, 1}, ProxyBindIp: []byte{198, 51, 100, 2}, ProxyAdvertisedIp: []byte{198, 51, 100, 2},
-		Zones: []string{"dns.example.com"}, Mode: commonv1.ResolveMode_RESOLVE_MODE_HYBRID, ProofKey: b(32, 1),
+		Zones: []string{"dns.example.com"}, Mode: commonv1.ResolveMode_RESOLVE_MODE_HYBRID,
 		Upstreams: []*hubv1.Upstream{{Id: b(16, 1), Kind: commonv1.UpstreamKind_UPSTREAM_KIND_DOH, Address: "dns.example.net", BootstrapIp: []byte{192, 0, 2, 1}, TimeoutMs: 2000}},
 		Groups:    []*hubv1.UpstreamGroup{{Name: "g", UpstreamIds: [][]byte{b(16, 1)}}},
 		Rules:     []*hubv1.ResolverRule{{Order: 1, MatchType: "suffix", MatchValue: "example.ir", Group: "g"}},
@@ -211,6 +211,17 @@ func FuzzValidateNodeConfig(f *testing.F) {
 		f.Fatalf("seed config invalid: %v", err)
 	}
 	f.Add(raw)
+	// D82: the same node with a third address, and one with a lone free bind.
+	free := proto.Clone(ok).(*hubv1.NodeConfig)
+	free.FreeBindIp, free.FreeAdvertisedIp = []byte{198, 51, 100, 3}, []byte{198, 51, 100, 3}
+	if err := ValidateNodeConfig(free); err != nil {
+		f.Fatalf("free seed config invalid: %v", err)
+	}
+	rawFree, _ := proto.Marshal(free)
+	f.Add(rawFree)
+	free.FreeAdvertisedIp = nil
+	rawLone, _ := proto.Marshal(free)
+	f.Add(rawLone)
 	f.Add([]byte{})
 	f.Fuzz(func(t *testing.T, data []byte) {
 		var c hubv1.NodeConfig

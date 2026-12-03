@@ -132,7 +132,7 @@ func (m *Msg) hasP4bField() bool {
 
 func (m *Msg) hasP4Field() bool {
 	return m.Hello != nil || m.Image != nil || m.Table != nil || m.Facts != nil ||
-		m.ZoneKey != nil || m.Config != nil || m.Revocations != nil || m.Acme != nil ||
+		m.ZoneKey != nil || m.Config != nil || m.Revocations != nil || m.Acme != nil || m.RoleHold != nil ||
 		m.ImageAck != nil || m.FreeCounts != nil || m.Activity != nil ||
 		m.Stats != nil || m.Outbound != nil
 }

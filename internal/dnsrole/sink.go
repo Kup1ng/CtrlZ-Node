@@ -29,6 +29,10 @@ type Sink struct {
 	activity []sock.ActivityItem
 	stats    func() sock.Stats
 	dropped  uint64
+	// freeBind is the state of the FREE_IP listeners: freeBindSeen once the role has
+	// reported it at all, freeBindFailed while the bind fails (SC 5.2b). It rides on the
+	// stats message, which is the one way dns has to tell the agent a condition.
+	freeBindSeen, freeBindFailed bool
 }
 
 type freeKey struct {
@@ -64,7 +68,7 @@ func (s *Sink) Activity(endpoint [16]byte, label string, claim, sourceIPHash []b
 	s.activity = append(s.activity, sock.ActivityItem{Endpoint: endpoint[:], Label: label, Claim: claim, SourceIPHash: sourceIPHash, Proto: int32(p), At: at.Unix()})
 }
 
-// Proof reports a ProofObservation, LearnedIP or BlockUnblockRequest for the
+// Outbound reports a LearnedIP, BlockUnblockRequest or BlockKeyRequest for the
 // agent to relay. The agent validates it again and drops what it must.
 func (s *Sink) Outbound(m *hubv1.NodeMessage) {
 	b, err := proto.Marshal(m)
@@ -91,6 +95,14 @@ func (s *Sink) SetStats(f func() sock.Stats) {
 	s.mu.Unlock()
 }
 
+// SetFreeBindFailed records whether the FREE_IP listeners could not be opened, for the
+// agent to raise or end its free_bind_failed alert with the next stats message.
+func (s *Sink) SetFreeBindFailed(failed bool) {
+	s.mu.Lock()
+	s.freeBindSeen, s.freeBindFailed = true, failed
+	s.mu.Unlock()
+}
+
 // Dropped is how many reports were dropped.
 func (s *Sink) Dropped() uint64 {
 	s.mu.Lock()
@@ -112,10 +124,14 @@ func (s *Sink) run(ctx context.Context) {
 		s.flush()
 		if n++; n%5 == 0 {
 			s.mu.Lock()
-			f := s.stats
+			f, seen, failed := s.stats, s.freeBindSeen, s.freeBindFailed
 			s.mu.Unlock()
-			if f != nil {
-				st := f()
+			if f != nil || seen {
+				var st sock.Stats
+				if f != nil {
+					st = f()
+				}
+				st.FreeBindFailed = failed
 				s.send(&sock.Msg{Type: sock.TypeStats, Stats: &st})
 			}
 		}

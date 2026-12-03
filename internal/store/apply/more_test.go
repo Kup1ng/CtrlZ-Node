@@ -247,15 +247,14 @@ func TestRetryCursorSurvivesARestart(t *testing.T) {
 // ---- secrets ----
 
 // After a full cycle of every kind of write, no file under the root holds the
-// real proof_key or the DNS cookie secret (SC 8a.3, 7.2).
+// DNS cookie secret (SC 8a.3, 7.2).
 func TestSecretsNeverReachDisk(t *testing.T) {
 	skipWindows(t)
 	e := newEnv(t)
-	proofKey := storetest.RandomSecret(t, 32)
 	cookie := storetest.RandomSecret(t, 32)
 
 	nc := nodecfg.New(e.root.Path(store.DirConfig), e.root.W)
-	nodeConfig := newNodeConfig(proofKey)
+	nodeConfig := newNodeConfig()
 	if err := nc.Save(nodeConfig); err != nil {
 		t.Fatal(err)
 	}
@@ -278,14 +277,13 @@ func TestSecretsNeverReachDisk(t *testing.T) {
 	e.a.Retry(context.Background())
 	e.reopen()
 
-	for name, secret := range map[string][]byte{"proof_key": proofKey, "dns cookie secret": cookie} {
+	for name, secret := range map[string][]byte{"dns cookie secret": cookie} {
 		if storetest.Contains(t, e.dir, secret) {
 			t.Fatalf("the %s reached a file under the root", name)
 		}
 	}
-	// The config on disk holds the 16 zero bytes.
 	got, err := nc.LoadServing("/nonexistent")
-	if err != nil || !bytes.Equal(got.Config.ProofKey, make([]byte, 16)) {
+	if err != nil || got.Config.Version != 2 {
 		t.Fatalf("%+v %v", got, err)
 	}
 }
@@ -432,10 +430,11 @@ func withExpiry(pt *policyv1.PairTable, at int64) *policyv1.PairTable {
 	return pt
 }
 
-func newNodeConfig(proofKey []byte) *hubv1.NodeConfig {
+// The argument is a leftover of the proof key that D82 removed; it is ignored.
+func newNodeConfig() *hubv1.NodeConfig {
 	return &hubv1.NodeConfig{
 		Version: 1, DnsBindIp: []byte{10, 0, 0, 5}, DnsAdvertisedIp: []byte{8, 8, 8, 8}, ProxyBindIp: []byte{10, 0, 0, 5}, ProxyAdvertisedIp: []byte{8, 8, 8, 8},
 		Zones: []string{"ctrlz.example"}, PanelHostnames: []string{"panel.example"},
-		Mode: commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE, ProofKey: proofKey,
+		Mode: commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE,
 	}
 }

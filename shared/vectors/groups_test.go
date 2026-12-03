@@ -22,7 +22,7 @@ var requiredGroups = map[string]int{
 	"auto-random": 13, "route": 18, "upload": 8, "blob": 37, "gtable": 23, "quarantine": 14, "no-redirect": 36,
 	// P4 W1 (SC 8a.10): the zone package. zone-failover is written by
 	// sharedtool failover-vectors and nobody edits it.
-	"zone-answer": 65, "zone-failover": 124, "pair-table-validate": 67,
+	"zone-answer": 65, "zone-failover": 124, "pair-table-validate": 83,
 	// P4 gate (T-541, T-545): the node's apply rules, run by a reference model here and
 	// by the node's table writer there.
 	"pair-table-apply": 30,

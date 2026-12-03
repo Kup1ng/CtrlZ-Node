@@ -1,10 +1,12 @@
 package wire
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"testing"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	commonv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/common/v1"
@@ -74,95 +76,6 @@ func TestValidateBlockPage(t *testing.T) {
 	// Characters, not bytes: 120 Persian letters are 240 bytes and fit.
 	if err := ValidateBlockPage(&policyv1.BlockPage{ProfileId: make([]byte, 16), Title: strings.Repeat("س", 120), UnblockMode: policyv1.UnblockMode_UNBLOCK_MODE_NONE}); err != nil {
 		t.Errorf("120 characters: %v", err)
-	}
-}
-
-func TestValidateProofObservation(t *testing.T) {
-	const now = 1_800_000_000
-	good := func() *hubv1.ProofObservation {
-		return &hubv1.ProofObservation{Label: goodLabel, SourceIp: []byte{192, 0, 2, 1}, Protocol: commonv1.Protocol_PROTOCOL_UDP, ObservedAt: now - 5}
-	}
-	if err := ValidateProofObservation(good(), now); err != nil {
-		t.Fatalf("a good observation: %v", err)
-	}
-	p := good()
-	p.SourceIp = make([]byte, 16)
-	if err := ValidateProofObservation(p, now); err != nil {
-		t.Errorf("a 16-byte source: %v", err)
-	}
-	mut := map[string]func(*hubv1.ProofObservation){
-		"upper case label": func(p *hubv1.ProofObservation) { p.Label = strings.ToUpper(goodLabel) },
-		"25 characters":    func(p *hubv1.ProofObservation) { p.Label = goodLabel[:25] },
-		"27 characters":    func(p *hubv1.ProofObservation) { p.Label = goodLabel + "a" },
-		"digit 1":          func(p *hubv1.ProofObservation) { p.Label = "1" + goodLabel[1:] },
-		"hyphen":           func(p *hubv1.ProofObservation) { p.Label = "a-" + goodLabel[2:] },
-		"dot":              func(p *hubv1.ProofObservation) { p.Label = "a." + goodLabel[2:] },
-		"empty label":      func(p *hubv1.ProofObservation) { p.Label = "" },
-		"3 byte source":    func(p *hubv1.ProofObservation) { p.SourceIp = []byte{1, 2, 3} },
-		"5 byte source":    func(p *hubv1.ProofObservation) { p.SourceIp = []byte{1, 2, 3, 4, 5} },
-		"no source":        func(p *hubv1.ProofObservation) { p.SourceIp = nil },
-		"no protocol":      func(p *hubv1.ProofObservation) { p.Protocol = 0 },
-		"protocol 9":       func(p *hubv1.ProofObservation) { p.Protocol = 9 },
-		"time zero":        func(p *hubv1.ProofObservation) { p.ObservedAt = 0 },
-		"time negative":    func(p *hubv1.ProofObservation) { p.ObservedAt = -1 },
-		"time too old":     func(p *hubv1.ProofObservation) { p.ObservedAt = now - MaxObservationAge - 1 },
-		"time in future":   func(p *hubv1.ProofObservation) { p.ObservedAt = now + MaxObservationSkew + 1 },
-	}
-	for name, f := range mut {
-		p := good()
-		f(p)
-		if ValidateProofObservation(p, now) == nil {
-			t.Errorf("%s was accepted", name)
-		}
-	}
-	if ValidateProofObservation(nil, now) == nil {
-		t.Error("nil accepted")
-	}
-}
-
-// TestValidateProofObservationRidHash pins the SC 3.5 rule per protocol: an
-// encrypted transport carries exactly the 16 bytes of identity.RIDHash, plain
-// DNS carries none.
-func TestValidateProofObservationRidHash(t *testing.T) {
-	const now = 1_800_000_000
-	// The bytes are arbitrary: wire checks the length, the hub compares the value.
-	rid := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
-	cases := []struct {
-		name      string
-		protocol  commonv1.Protocol
-		encrypted bool
-	}{
-		{"udp", commonv1.Protocol_PROTOCOL_UDP, false},
-		{"tcp", commonv1.Protocol_PROTOCOL_TCP, false},
-		{"doh", commonv1.Protocol_PROTOCOL_DOH, true},
-		{"doh3", commonv1.Protocol_PROTOCOL_DOH3, true},
-		{"dot", commonv1.Protocol_PROTOCOL_DOT, true},
-		{"doq", commonv1.Protocol_PROTOCOL_DOQ, true},
-	}
-	for _, c := range cases {
-		mk := func(h []byte) *hubv1.ProofObservation {
-			return &hubv1.ProofObservation{Label: goodLabel, SourceIp: []byte{192, 0, 2, 1}, Protocol: c.protocol, ObservedAt: now - 5, RidHash: h}
-		}
-		if c.encrypted {
-			if err := ValidateProofObservation(mk(rid), now); err != nil {
-				t.Errorf("%s with a 16-byte rid_hash: %v", c.name, err)
-			}
-			for _, bad := range [][]byte{nil, {}, rid[:15], append(append([]byte{}, rid...), 0), make([]byte, 32)} {
-				if ValidateProofObservation(mk(bad), now) == nil {
-					t.Errorf("%s with a %d-byte rid_hash was accepted", c.name, len(bad))
-				}
-			}
-			continue
-		}
-		if err := ValidateProofObservation(mk(nil), now); err != nil {
-			t.Errorf("%s with no rid_hash: %v", c.name, err)
-		}
-		if ValidateProofObservation(mk(rid), now) == nil {
-			t.Errorf("%s with a rid_hash was accepted", c.name)
-		}
-		if ValidateProofObservation(mk([]byte{1}), now) == nil {
-			t.Errorf("%s with a 1-byte rid_hash was accepted", c.name)
-		}
 	}
 }
 
@@ -273,10 +186,10 @@ func TestEveryNodeMessageMemberHasAValidator(t *testing.T) {
 		t.Error("nil accepted")
 	}
 	// And the dispatch reaches the member validators.
-	obs := &hubv1.NodeMessage{Body: &hubv1.NodeMessage_ProofObservation{ProofObservation: &hubv1.ProofObservation{
-		Label: "BAD", SourceIp: []byte{1, 2, 3, 4}, Protocol: 1, ObservedAt: 100}}}
+	obs := &hubv1.NodeMessage{Body: &hubv1.NodeMessage_LearnedIp{LearnedIp: &hubv1.LearnedIP{
+		EndpointId: []byte{1}, SourceIp: []byte{1, 2, 3, 4}, Protocol: 1, ObservedAt: 100}}}
 	if ValidateNodeMessage(obs, 100) == nil {
-		t.Error("a bad label passed through ValidateNodeMessage")
+		t.Error("a bad endpoint id passed through ValidateNodeMessage")
 	}
 }
 
@@ -285,7 +198,7 @@ func TestEveryNodeMessageMemberHasAValidator(t *testing.T) {
 // https link or none.
 func FuzzValidateNodeMessage(f *testing.F) {
 	for _, m := range []*hubv1.NodeMessage{
-		{Body: &hubv1.NodeMessage_ProofObservation{ProofObservation: &hubv1.ProofObservation{Label: goodLabel, SourceIp: []byte{1, 2, 3, 4}, Protocol: 1, ObservedAt: 100}}},
+		{Body: &hubv1.NodeMessage_LearnedIp{LearnedIp: &hubv1.LearnedIP{EndpointId: make([]byte, 16), SourceIp: []byte{1, 2, 3, 4}, Protocol: 1, ObservedAt: 100}}},
 		{Body: &hubv1.NodeMessage_Heartbeat{Heartbeat: &hubv1.Heartbeat{NodeTime: 5, NodeVersion: "1", BlobMajorMax: 1}}},
 		{Body: &hubv1.NodeMessage_BlockUnblockRequest{BlockUnblockRequest: &hubv1.BlockUnblockRequest{EndpointId: make([]byte, 16), ProfileId: make([]byte, 16), QnameWire: []byte{1, 'a', 0}, At: 1}}},
 		{Body: &hubv1.NodeMessage_BlockKeyRequest{BlockKeyRequest: &hubv1.BlockKeyRequest{EndpointId: make([]byte, 16)}}},
@@ -321,4 +234,46 @@ func FuzzValidateBlockPage(f *testing.F) {
 			t.Fatalf("accepted the link %q", link)
 		}
 	})
+}
+
+// S-r1-3: a node from before D82 sends its proof as field 7 of NodeMessage. That field is reserved, so the bytes become an
+// unknown field and the body stays empty, and the hub refuses the message instead of reading a proof from it.
+func TestPreD82ProofObservationIsRefused(t *testing.T) {
+	var raw []byte
+	raw = protowire.AppendTag(raw, 7, protowire.BytesType)
+	raw = protowire.AppendBytes(raw, []byte("a proof observation of a pre-D82 node"))
+	var m hubv1.NodeMessage
+	if err := proto.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.Body != nil {
+		t.Fatalf("field 7 decoded into a body: %T", m.Body)
+	}
+	if err := ValidateNodeMessage(&m, 1_000_000); err == nil {
+		t.Fatal("a message carrying only field 7 was accepted")
+	}
+}
+
+// S-r1-1 (contract 5.2b, Mixed versions): a pre-D82 hub puts its proof_key at field 12 of NodeConfig. The field is reserved,
+// so it arrives as an unknown field, which validation does not refuse; the receiver is the one that must drop it before it
+// stores the config. The test pins the half the receiver relies on: the bytes are kept as unknown fields, where a node
+// can find and drop them.
+func TestPreD82ProofKeyArrivesAsAnUnknownField(t *testing.T) {
+	raw, err := proto.Marshal(goodFreeConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := bytes.Repeat([]byte{0xAB}, 32)
+	raw = protowire.AppendTag(raw, 12, protowire.BytesType)
+	raw = protowire.AppendBytes(raw, key)
+	var c hubv1.NodeConfig
+	if err := proto.Unmarshal(raw, &c); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateNodeConfig(&c); err != nil {
+		t.Fatalf("a config with an unknown field 12: %v", err)
+	}
+	if !bytes.Contains(c.ProtoReflect().GetUnknown(), key) {
+		t.Fatal("the key bytes are not kept as an unknown field: the node cannot be told to drop them")
+	}
 }

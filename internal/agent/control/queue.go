@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	policyv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/policy/v1"
 )
@@ -25,6 +26,9 @@ type queue[T any] struct {
 	held      int
 	dropped   atomic.Uint64
 	wake      chan struct{}
+	// active counts the items run has popped and not finished: waitIdle needs it, since
+	// an empty queue with an item still in its worker has not settled.
+	active int
 }
 
 func newQueue[T any](capN int, dropOldest bool) *queue[T] {
@@ -97,6 +101,48 @@ func (q *queue[T]) len() int {
 	return len(q.items)
 }
 
+// popRun is pop for run: the item counts as active until finish.
+func (q *queue[T]) popRun() (v T, ok bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.items) == 0 {
+		return v, false
+	}
+	v = q.items[0]
+	if q.weigh != nil {
+		q.held -= q.weigh(v)
+	}
+	q.items = q.items[1:]
+	q.active++
+	return v, true
+}
+
+func (q *queue[T]) finish() {
+	q.mu.Lock()
+	q.active--
+	q.mu.Unlock()
+}
+
+// waitIdle waits until nothing is queued or running, for at most max, and reports
+// whether the queue settled. It exists for one caller, the receive loop, which lets a
+// RoleHold that came before a ServerTime take effect first (N-r2-4); the bound keeps a
+// worker stuck on a slow apply from stalling the loop.
+func (q *queue[T]) waitIdle(max time.Duration) bool {
+	deadline := time.Now().Add(max)
+	for {
+		q.mu.Lock()
+		idle := len(q.items) == 0 && q.active == 0
+		q.mu.Unlock()
+		if idle {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // run drains the queue into fn on its own goroutine until ctx ends. A panic in
 // fn costs that item. Because each kind of HubMessage has a queue and a
 // goroutine of its own, a stall in one (a fetch that never ends, an apply a hook
@@ -104,11 +150,12 @@ func (q *queue[T]) len() int {
 func (q *queue[T]) run(ctx context.Context, fn func(context.Context, T)) {
 	for {
 		for {
-			v, ok := q.pop()
+			v, ok := q.popRun()
 			if !ok {
 				break
 			}
 			func() {
+				defer q.finish()
 				defer func() { _ = recover() }()
 				fn(ctx, v)
 			}()

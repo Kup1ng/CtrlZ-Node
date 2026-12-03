@@ -66,7 +66,7 @@ func TestMergeBTheWholeNodeAnswersThroughTheRealPath(t *testing.T) {
 	}
 	proofKey := storetest.RandomSecret(t, 32)
 	_ = s.Send(serverTime())
-	_ = s.Send(nodeConfigMsg(nodeConfig(1, proofKey, commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE)))
+	_ = s.Send(nodeConfigMsg(nodeConfig(1, commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE)))
 	_ = s.Send(headNotice(1))
 	if _, err := s.Wait(60*time.Second, func(m *hubv1.NodeMessage) bool { return m.GetApplyResult().GetSeq() == 1 && m.GetApplyResult().Ok }); err != nil {
 		t.Fatal(err)
@@ -183,7 +183,7 @@ func TestMergeBTheWholeNodeAnswersThroughTheRealPath(t *testing.T) {
 	fu2 := newFakeUnbound(t, "127.0.0.5", 5311, ipV2)
 	t.Run("resolve change and upstream loop", func(t *testing.T) {
 		loopID, okID := strings.Repeat("\x11", 16), strings.Repeat("\x22", 16)
-		cfg := nodeConfig(3, proofKey, commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM,
+		cfg := nodeConfig(3, commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM,
 			&hubv1.Upstream{Id: []byte(loopID), Kind: commonv1.UpstreamKind_UPSTREAM_KIND_UDP, Address: "8.8.8.8:53", TimeoutMs: 3000, HealthIntervalS: 1},
 			&hubv1.Upstream{Id: []byte(okID), Kind: commonv1.UpstreamKind_UPSTREAM_KIND_UDP, Address: fu2.addr, TimeoutMs: 3000, HealthIntervalS: 1})
 		_ = s.Send(nodeConfigMsg(cfg))
@@ -227,7 +227,7 @@ func TestMergeBTheWholeNodeAnswersThroughTheRealPath(t *testing.T) {
 		up := func(id, addr string) *hubv1.Upstream {
 			return &hubv1.Upstream{Id: []byte(id), Kind: commonv1.UpstreamKind_UPSTREAM_KIND_UDP, Address: addr, TimeoutMs: 3000, HealthIntervalS: 1}
 		}
-		_ = s.Send(nodeConfigMsg(nodeConfig(4, proofKey, commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM, up(loopID, "8.8.8.8:53"))))
+		_ = s.Send(nodeConfigMsg(nodeConfig(4, commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM, up(loopID, "8.8.8.8:53"))))
 		eventually(t, 30*time.Second, "the looping-only NodeConfig", func() bool { return lastNodeVersion(s) == 4 })
 		eventually(t, 30*time.Second, "SERVFAIL with no path", func() bool {
 			r, err := resolve(byName["dot"], 1, "nopath.example.com")
@@ -242,7 +242,7 @@ func TestMergeBTheWholeNodeAnswersThroughTheRealPath(t *testing.T) {
 			}
 			return false
 		})
-		_ = s.Send(nodeConfigMsg(nodeConfig(5, proofKey, commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM, up(loopID, "8.8.8.8:53"), up(okID, fu2.addr))))
+		_ = s.Send(nodeConfigMsg(nodeConfig(5, commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM, up(loopID, "8.8.8.8:53"), up(okID, fu2.addr))))
 		eventually(t, 30*time.Second, "the path back", func() bool {
 			r, err := resolve(byName["dot"], 1, "nopath.example.com")
 			return err == nil && hasA(r, ipV2)
@@ -308,7 +308,7 @@ func TestMergeBTheWholeNodeAnswersThroughTheRealPath(t *testing.T) {
 			return false
 		}
 		// From the table that is already in the image.
-		_ = s.Send(nodeConfigMsg(nodeConfig(6, proofKey, commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM, up(peerID, "1.1.1.1:53"), up(okID, fu2.addr))))
+		_ = s.Send(nodeConfigMsg(nodeConfig(6, commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM, up(peerID, "1.1.1.1:53"), up(okID, fu2.addr))))
 		eventually(t, 30*time.Second, "the NodeConfig with a peer's address", func() bool { return lastNodeVersion(s) == 6 })
 		eventually(t, 30*time.Second, "the peer upstream left out", func() bool { return n.join.Looping() == 1 })
 		eventually(t, 40*time.Second, "the peer upstream reported down", func() bool { return heartbeatDown(peerID) })
@@ -321,7 +321,7 @@ func TestMergeBTheWholeNodeAnswersThroughTheRealPath(t *testing.T) {
 		// An image that adds the peer later: the upstream is a member of the Router
 		// until the image arrives, and leaves it when the image does.
 		newID := strings.Repeat("\x44", 16)
-		_ = s.Send(nodeConfigMsg(nodeConfig(7, proofKey, commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM, up(newID, "9.9.9.9:53"), up(okID, fu2.addr))))
+		_ = s.Send(nodeConfigMsg(nodeConfig(7, commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM, up(newID, "9.9.9.9:53"), up(okID, fu2.addr))))
 		eventually(t, 30*time.Second, "the NodeConfig before the image", func() bool { return lastNodeVersion(s) == 7 })
 		eventually(t, 30*time.Second, "no upstream left out before the image", func() bool { return n.join.Looping() == 0 })
 		before := n.join.Switched()
