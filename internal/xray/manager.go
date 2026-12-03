@@ -385,7 +385,19 @@ const noSocketsText = "the socket count of the Xray slots is not running"
 
 // socketsMissing is true when no slot may start: the count of 5.5 rule 2 is not wired
 // and this is not a test or lab build.
-func (m *Manager) socketsMissing() bool { return m.opt.Sockets == nil && !m.opt.AllowNoSockets }
+func (m *Manager) socketsMissing() bool {
+	return (m.opt.Sockets == nil && !m.opt.AllowNoSockets) || m.stuck.countBroken.Load()
+}
+
+// clearNoSocketsRefusals ends the refusals that a broken count caused, so the next step
+// looks at those configs again (a refusal otherwise waits for a new fragment).
+func (m *Manager) clearNoSocketsRefusals() {
+	for id, s := range m.status {
+		if s.kind == kRefused && s.err == noSocketsText {
+			delete(m.status, id)
+		}
+	}
+}
 
 // refuseNoSockets gives every wanted config that no slot runs the refusal that the
 // admin sees (the same state and field as a failed rebuild, 7.5 step 5), so a node

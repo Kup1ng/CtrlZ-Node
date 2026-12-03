@@ -141,6 +141,9 @@ func (s *udpServer) packet(b []byte, from netip.AddrPort) {
 		if rep.Msg == nil { // a Status means nothing on Plain DNS
 			rep.Msg = ServFail(m)
 		}
+		if rep.NoCookie {
+			ck = cookieOpt{}
+		}
 		s.send(rep.Msg, m, from, ck)
 	}()
 }

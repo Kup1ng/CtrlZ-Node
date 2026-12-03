@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
@@ -52,21 +53,24 @@ func (b backoff) end() time.Time { return b.start.Add(b.dur) }
 type stuckState struct {
 	mu sync.Mutex // the resolver goroutine writes `resolved`
 
-	resolved    map[string][]netip.Addr
-	resolveAt   time.Time
-	resolving   bool
-	sig         string
-	cfgRemotes  map[string][]string // config id -> remotes
-	secure      map[string]bool     // remote -> every config reaches it over tls or reality
-	streak      map[string]int
-	markedR     map[string]bool
-	bo          map[string]backoff
-	rebuilding  bool
-	allStreak   int
-	allMarked   map[string]bool
-	allRebuild  bool
-	lastCount   time.Time
-	countFails  int
+	resolved   map[string][]netip.Addr
+	resolveAt  time.Time
+	resolving  bool
+	sig        string
+	cfgRemotes map[string][]string // config id -> remotes
+	secure     map[string]bool     // remote -> every config reaches it over tls or reality
+	streak     map[string]int
+	markedR    map[string]bool
+	bo         map[string]backoff
+	rebuilding bool
+	allStreak  int
+	allMarked  map[string]bool
+	allRebuild bool
+	lastCount  time.Time
+	countFails int
+	// countBroken is set once the count failed countFailLimit times in a row. Only the
+	// manager's loop writes it; an atomic so a test may look from outside.
+	countBroken atomic.Bool
 	rebuildNote map[string]bool
 }
 
@@ -184,6 +188,17 @@ func (m *Manager) refreshRemotes(ctx context.Context, now time.Time) {
 	s.secure = secure
 }
 
+// countFailLimit is how many failed counts in a row make the count as good as missing.
+const countFailLimit = 3
+
+// nudge asks the loop for one more step; a request already pending is enough.
+func (m *Manager) nudge() {
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+}
+
 // checkSockets is one count of 5.5 rule 2, every SocketEvery.
 func (m *Manager) checkSockets(ctx context.Context, now time.Time) {
 	s := &m.stuck
@@ -194,14 +209,26 @@ func (m *Manager) checkSockets(ctx context.Context, now time.Time) {
 	m.refreshRemotes(ctx, now)
 	c, err := m.opt.Sockets.Count(ctx)
 	if err != nil {
-		// A count that keeps failing leaves the bound off just as a missing one does, so
-		// it is said once the third try in a row has failed (and again after a good one).
-		if s.countFails++; s.countFails == 3 && m.opt.Alert != nil {
-			m.opt.Alert.Alert(alert.Alert{Code: "xray_sockets_unbounded", Detail: "the socket count of the Xray slots keeps failing"})
+		// A count that cannot produce a result leaves the bound off exactly as a missing
+		// one does, so after countFailLimit failures in a row it is treated the same: no
+		// slot starts and the wanted configs are refused (socketsMissing), instead of
+		// slots running unbounded behind one alert line.
+		if s.countFails++; s.countFails == countFailLimit {
+			s.countBroken.Store(true)
+			if m.opt.Alert != nil {
+				m.opt.Alert.Alert(alert.Alert{Code: "xray_sockets_unbounded", Detail: "the socket count of the Xray slots keeps failing"})
+			}
+			m.nudge() // reconcile now, so the configs that run no slot say why
 		}
 		return
 	}
 	s.countFails = 0
+	if s.countBroken.Swap(false) {
+		// The count works again: the refusals it caused end, and the loop starts what
+		// they held back.
+		m.clearNoSocketsRefusals()
+		m.nudge()
+	}
 	s.mu.Lock()
 	secure := s.secure
 	s.mu.Unlock()

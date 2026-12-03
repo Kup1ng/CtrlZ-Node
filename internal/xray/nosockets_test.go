@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -54,4 +55,25 @@ func TestSlotLeftRunningIsStoppedWithoutTheSocketCount(t *testing.T) {
 	r.m = New(r.opts)
 	r.start()
 	r.eventually("the slot is stopped", func() bool { return !r.units.get("a").active && !r.units.get("b").active })
+}
+
+// A count that is wired but keeps failing is no better than a missing one (NX-r1-1): after
+// three failures in a row no further config gets a slot place and the admin sees why, and
+// when the count works again the refusal ends and the config applies.
+func TestBrokenSocketCountIsAsGoodAsMissing(t *testing.T) {
+	r := newRig(t, nil)
+	r.start()
+	r.config(xc(1, 7, 1, vless("198.51.100.7")))
+	r.waitState(1, kApplied)
+
+	r.sockets.fail(errors.New("netlink refused"))
+	r.eventually("the alert", func() bool { return r.alerts.Count("xray_sockets_unbounded") >= 1 })
+	r.config(xc(1, 7, 1, vless("198.51.100.7")), xc(2, 8, 1, vless("198.51.100.8")))
+	r.waitState(2, kRefused)
+	if _, e := r.stateOf(2); e != noSocketsText {
+		t.Fatalf("the error is %q", e)
+	}
+
+	r.sockets.fail(nil)
+	r.waitState(2, kApplied)
 }

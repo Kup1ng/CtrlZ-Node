@@ -12,6 +12,7 @@ import (
 	"net/http/httptrace"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -237,5 +238,37 @@ func TestFreeServerIsPlainOnlyAndMarksItsRequests(t *testing.T) {
 	c.call(&Request{Msg: new(dns.Msg), Transport: UDP, Free: true}) // a forged mark is overwritten
 	if seen {
 		t.Fatal("a request to the DNS_IP server was marked Free")
+	}
+}
+
+// A reply marked NoCookie leaves the UDP listener with no cookie option, so it is never
+// larger than a query that carried only a client cookie (NX-r1-2, NX-r1-4); an unmarked
+// reply to the same query gets the server cookie as always.
+func TestNoCookieReplyIsNotLargerThanItsQuery(t *testing.T) {
+	var marked atomic.Bool
+	f := newFixture(t, withHandler(HandlerFunc(func(_ context.Context, r *Request) Reply {
+		return Reply{Msg: Truncated(r.Msg), NoCookie: marked.Load()}
+	})))
+	q := mkq("role.verify.example.org.", dns.TypeTXT)
+	q.SetEdns0(1232, false)
+	q.IsEdns0().Option = append(q.IsEdns0().Option, &dns.EDNS0_COOKIE{Code: dns.EDNS0COOKIE, Cookie: "0102030405060708"})
+	qb, err := q.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl := &dns.Client{Net: "udp", Timeout: time.Second}
+	for _, mark := range []bool{false, true} {
+		marked.Store(mark)
+		r, _, err := cl.Exchange(q, f.addr(UDP))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rb, _ := r.Pack()
+		if mark && (len(rb) > len(qb) || r.IsEdns0() != nil) {
+			t.Fatalf("marked reply: %d bytes for a query of %d, opt %v", len(rb), len(qb), r.IsEdns0())
+		}
+		if !mark && len(rb) <= len(qb) {
+			t.Fatalf("unmarked reply has no server cookie: %d bytes for a query of %d", len(rb), len(qb))
+		}
 	}
 }

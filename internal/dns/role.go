@@ -45,9 +45,10 @@ func (h *Handler) roleStep(req *listen.Request, set *Settings, qn names.Name, sh
 	if shape < 0 && set.isRoleName(qn) {
 		qs := q.Question[0]
 		if req.Transport == listen.UDP {
-			// listen.Truncated holds the header only, so the reply is smaller than the
-			// query and a spoofed source gains nothing, and it leaves no trace as before.
-			return listen.Reply{Msg: listen.Truncated(q)}, true
+			// listen.Truncated holds the header and the question only, and NoCookie keeps the
+			// listener from adding a server cookie, so the reply is never larger than the
+			// query and a spoofed source gains nothing.
+			return listen.Reply{Msg: listen.Truncated(q), NoCookie: true}, true
 		}
 		zn, _ := set.zoneFor(qn)
 		if qs.Qtype != dns.TypeTXT {

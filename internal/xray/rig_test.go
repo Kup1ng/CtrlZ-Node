@@ -243,17 +243,23 @@ func (g *fakeGuard) Changed() <-chan bool { return g.ch }
 func (g *fakeGuard) set(v bool)           { g.on.Store(v); g.ch <- v }
 
 type fakeSockets struct {
-	mu sync.Mutex
-	c  SockCounts
+	mu  sync.Mutex
+	c   SockCounts
+	err error // when set, Count fails with it
 }
 
 func (f *fakeSockets) Count(context.Context) (SockCounts, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.err != nil {
+		return SockCounts{}, f.err
+	}
 	return f.c, nil
 }
 
 func (f *fakeSockets) set(c SockCounts) { f.mu.Lock(); f.c = c; f.mu.Unlock() }
+
+func (f *fakeSockets) fail(err error) { f.mu.Lock(); f.err = err; f.mu.Unlock() }
 
 type pubBox struct {
 	mu   sync.Mutex

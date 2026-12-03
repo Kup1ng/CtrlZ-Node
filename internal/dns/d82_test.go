@@ -153,7 +153,7 @@ func TestRoleTXTNamesTheListenersRole(t *testing.T) {
 						q.SetEdns0(4096, true)
 					}
 					rep := w.callMsg(qopt{t: listen.UDP, src: stranger, validated: vptr(false), free: free}, q)
-					if rep.Msg == nil || !rep.Msg.Truncated || len(rep.Msg.Answer)+len(rep.Msg.Ns)+len(rep.Msg.Extra) != 0 || rep.Msg.Rcode != dns.RcodeSuccess {
+					if !rep.NoCookie || rep.Msg == nil || !rep.Msg.Truncated || len(rep.Msg.Answer)+len(rep.Msg.Ns)+len(rep.Msg.Extra) != 0 || rep.Msg.Rcode != dns.RcodeSuccess {
 						t.Fatalf("held=%v UDP free=%v type %d edns=%v: %v", h, free, typ, edns, rep.Msg)
 					}
 					if in, out := q.Len(), rep.Msg.Len(); out > in {

@@ -41,6 +41,12 @@ func NewKernelSockets() *KernelSockets { return &KernelSockets{User: sock.UserXr
 // (90 s) and the 10 s of the exit leg that outlives its place (5.5 rule 2).
 const silentAge = 100 * time.Second
 
+// counted says whether the count looks at the socket: ESTABLISHED, of the uid, and not a
+// dial to a loopback address (no exit).
+func (s diagSock) counted(uid uint32) bool {
+	return s.uid == uid && s.state == tcpEstablished && s.remote.IsValid() && !s.remote.Addr().Unmap().IsLoopback()
+}
+
 // diagSock is the part of one inet_diag_msg and its tcp_info that the count reads.
 type diagSock struct {
 	uid, inode uint32
@@ -58,15 +64,26 @@ func (k *KernelSockets) Count(ctx context.Context) (SockCounts, error) {
 	if err != nil {
 		return SockCounts{}, err
 	}
+	// Only the sockets the count looks at are kept, so a host with many client sockets
+	// (the listeners, the proxy and its loopback legs) does not build a large slice every
+	// 5 s in the manager's loop.
 	var all []diagSock
 	for _, fam := range []uint8{afInet, afInet6} {
 		if err := dumpTCP(ctx, fam, func(chunk []byte) error {
-			var perr error
-			all, perr = parseDiag(chunk, all)
+			socks, perr := parseDiag(chunk, nil)
+			for _, s := range socks {
+				if !s.counted(uid) {
+					continue
+				}
+				all = append(all, s)
+			}
 			return perr
 		}); err != nil {
 			return SockCounts{}, err
 		}
+	}
+	if err := requireInfo(all); err != nil {
+		return SockCounts{}, err
 	}
 	now := time.Now()
 	if k.Now != nil {
@@ -104,7 +121,7 @@ func (k *KernelSockets) tally(all []diagSock, uid uint32, now time.Time) SockCou
 	seen := make(map[uint32]time.Time, len(k.first))
 	c := SockCounts{Silent: map[string]int{}, Open: map[string]int{}}
 	for _, s := range all {
-		if s.uid != uid || s.state != tcpEstablished || !s.remote.IsValid() || s.remote.Addr().Unmap().IsLoopback() {
+		if !s.counted(uid) {
 			continue
 		}
 		at, ok := k.first[s.inode]
@@ -235,4 +252,21 @@ func diagRequest(family uint8, seq uint32) []byte {
 	r[2] = 1 << (inetDiagInfo - 1)                   // idiag_ext: the tcp_info attribute
 	nativeEndian.PutUint32(r[4:], 1<<tcpEstablished) // idiag_states
 	return b
+}
+
+// requireInfo fails a dump whose sockets of the account carry no tcp_info at all. That
+// means the kernel did not honour the extension (a wrong idiag_ext, a seccomp or kernel
+// difference), so every socket would read as not silent and the silent bounds would be
+// off for good with no alert. As an error it counts as a failed count, and a count that
+// keeps failing is treated as a missing one (stuck.go).
+func requireInfo(mine []diagSock) error {
+	for _, s := range mine {
+		if s.known {
+			return nil
+		}
+	}
+	if len(mine) > 0 {
+		return errors.New("socket count: the dump carries no tcp_info")
+	}
+	return nil
 }

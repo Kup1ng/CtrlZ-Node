@@ -99,6 +99,12 @@ type Reply struct {
 	// because those have a stream or a request to end.
 	Drop bool
 
+	// NoCookie sends the reply on Plain UDP without the cookie option, whatever cookie the
+	// query carried. It is for a reply that must never be larger than its query (the
+	// empty TC reply of the role name), which a fresh server cookie would grow by 16
+	// bytes. It is ignored on every other transport.
+	NoCookie bool
+
 	// Status, on DoH and DoH3 only, is an HTTP status with no DNS message
 	// (403 for a hard-disabled Endpoint, 404 for an unknown path or token). On
 	// other transports it is ignored and Msg is used.

@@ -89,7 +89,8 @@ dropped when the source is the `dns_ip` or `free_ip` of a node. `FREE_IP` and `D
 told apart by the socket a packet arrives on.
 
 The role check: `role.verify.<zone>` answers a TXT of `dns <address>` or `free <address>`
-on Plain DNS, held or not. While the node is held (the hub's `RoleHold`, and the node's own
+over TCP on Plain DNS, held or not (over UDP the name gets an empty TC reply with no
+cookie, never larger than the query, so test it with `dig +tcp`). While the node is held (the hub's `RoleHold`, and the node's own
 hold when a `NodeConfig` changes one of the four role addresses) both Plain listeners answer
 only that TXT and REFUSED. The hold is kept in `config/role-hold` with the digest of the
 addresses it was decided for. The old proof query (`ProofObservation`, `proof_key`) is gone.

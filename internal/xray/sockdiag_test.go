@@ -141,3 +141,42 @@ func TestKernelSocketsUnknownAccountFails(t *testing.T) {
 		t.Fatal("the count ran for an account that is not there")
 	}
 }
+
+// A dump whose sockets of the account carry no tcp_info is an error, not a count of zero
+// silent sockets (NX-r1-5); one socket with the info, or no socket at all, is fine.
+func TestKernelSocketsDumpWithoutTcpInfoFails(t *testing.T) {
+	mk := func(known bool) diagSock {
+		return diagSock{uid: 1005, state: tcpEstablished, remote: netip.MustParseAddrPort("198.51.100.7:443"), known: known}
+	}
+	if err := requireInfo([]diagSock{mk(false), mk(false)}); err == nil {
+		t.Error("a dump with no tcp_info passed")
+	}
+	if err := requireInfo([]diagSock{mk(false), mk(true)}); err != nil {
+		t.Errorf("one socket with tcp_info: %v", err)
+	}
+	if err := requireInfo(nil); err != nil {
+		t.Errorf("no socket of the account: %v", err)
+	}
+}
+
+// counted is what Count keeps of a dump (NX-r1-6): only the account's established,
+// non-loopback sockets, so the rest of the host is never held.
+func TestKernelSocketsCountedFilter(t *testing.T) {
+	base := diagSock{uid: 1005, state: tcpEstablished, remote: netip.MustParseAddrPort("198.51.100.7:443")}
+	if !base.counted(1005) {
+		t.Fatal("a socket of the account is not counted")
+	}
+	other := base
+	other.uid = 1
+	lo := base
+	lo.remote = netip.MustParseAddrPort("127.0.0.1:1080")
+	lo6 := base
+	lo6.remote = netip.MustParseAddrPort("[::ffff:127.0.0.1]:1080")
+	closing := base
+	closing.state = 8
+	for name, s := range map[string]diagSock{"other uid": other, "loopback": lo, "mapped loopback": lo6, "not established": closing, "no remote": {uid: 1005, state: tcpEstablished}} {
+		if s.counted(1005) {
+			t.Errorf("%s was counted", name)
+		}
+	}
+}

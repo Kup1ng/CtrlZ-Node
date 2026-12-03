@@ -631,6 +631,10 @@ func (m *Manager) tick(ctx context.Context) {
 		m.launchProbes(ctx, now)
 		m.hangCheck(ctx, now)
 		m.checkSockets(ctx, now)
+	} else if m.guardOn && m.stuck.countBroken.Load() {
+		// No slot runs while the count is broken, so this is the only place that tries it
+		// again; without it the count would stay broken for good.
+		m.checkSockets(ctx, now)
 	}
 	m.pollCandidate(ctx, now)
 	if now.Sub(maxTime(m.lastEnd, m.lastQuiet)) >= m.t.QuietHour {
