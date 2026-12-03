@@ -287,11 +287,18 @@ func (c *Config) reconnectTick(ctx context.Context, q *Querier, p Proto) string 
 	if len(a) == 0 {
 		return "fail:lookup_empty"
 	}
+	// The line's resolver may poison or inject the host name. The tool then reports
+	// the class and never dials it: an address that was not given must not get a
+	// ClientHello with the Endpoint name in its SNI.
+	cl := c.classOf(a[:1])
+	if cl == "other" {
+		return "fail:other_address"
+	}
 	r := q.Ask(ctx, p, a[0], c.DNSName)
 	if !r.OK() {
 		return "fail:" + r.Kind
 	}
-	return c.classOf(a[:1])
+	return cl
 }
 
 // heldClient keeps one session to the primary and asks on it every tick until it

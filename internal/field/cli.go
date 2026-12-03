@@ -31,6 +31,20 @@ func Main(args []string, stdin io.Reader, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "ctrlz-field: %v\n\n%s", err, Usage)
 		return ExitUsage
 	}
+	out := c.Out
+	if out == "" {
+		out = DefaultOut(time.Now())
+	}
+	// A run can take an hour at a line with marks read out to us: find a bad --out or
+	// a secret that matches ordinary report text now, not after the data is taken.
+	if err := c.Preflight(out); err != nil {
+		if errors.Is(err, ErrLeak) {
+			fmt.Fprintln(stderr, "ctrlz-field: a name, label or --line given matches ordinary report text; change it and run again. Nothing was run.")
+			return ExitLeak
+		}
+		fmt.Fprintln(stderr, "ctrlz-field: the report file could not be written there. Nothing was run.")
+		return ExitWrite
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
@@ -39,10 +53,6 @@ func Main(args []string, stdin io.Reader, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "ctrlz-field: %v\n", err)
 		return ExitLeak
-	}
-	out := c.Out
-	if out == "" {
-		out = DefaultOut(time.Now())
 	}
 	if err := WriteFile(out, data); err != nil {
 		fmt.Fprintln(stderr, "ctrlz-field: the report file could not be written")

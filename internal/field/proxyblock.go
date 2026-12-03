@@ -38,6 +38,7 @@ type ProxyBlockReport struct {
 	Phases       []PBPhase `json:"phases"`
 	ProxyDark    bool      `json:"proxy_dark_while_dropped"`
 	DNSUnchanged bool      `json:"dns_unchanged_while_dropped"`
+	Notes        []string  `json:"notes,omitempty"`
 }
 
 type pbSnap struct {
@@ -97,5 +98,10 @@ func (c *Config) RunProxyBlock(ctx context.Context, m *marker) *ProxyBlockReport
 		}
 	}
 	rep.Phases = []PBPhase{before.phase, during.phase, after.phase}
+	if c.BlockedName == "" {
+		// Without it the comparison covers the plain name only: say so, or a reader
+		// takes dns_unchanged as proof that Block answers survived the drop.
+		rep.Notes = append(rep.Notes, "no --blocked-name: the Block answer was not measured, dns_unchanged covers the plain name only")
+	}
 	return rep
 }

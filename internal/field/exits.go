@@ -9,7 +9,7 @@ type ExitRow struct {
 	Label     string `json:"label"`
 	Kind      string `json:"kind"`
 	Port      int    `json:"port"`
-	Result    string `json:"result"` // blocked, byte_back, not_redirected or query_failed
+	Result    string `json:"result"` // blocked, byte_back, no_connect, not_redirected or query_failed
 	Outcome   string `json:"outcome,omitempty"`
 	BytesBack int    `json:"bytes_back"`
 	First     string `json:"first,omitempty"`
@@ -52,6 +52,14 @@ func (c *Config) RunExits(ctx context.Context) []ExitRow {
 			}
 			if bc != nil {
 				row.BytesBack = bc.n
+			}
+			// A probe that never connected cannot say the exit refused the private
+			// address: it says only that PROXY_IP did not answer, so the row is not a
+			// pass of the test (a dead port would look like a block otherwise).
+			if bc == nil {
+				row.Result = "no_connect"
+				rows = append(rows, row)
+				continue
 			}
 			row.Result = "blocked"
 			if row.BytesBack > 0 {

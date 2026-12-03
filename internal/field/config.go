@@ -253,7 +253,10 @@ func (c *Config) Secrets() []string {
 		first, _, _ := strings.Cut(n, ".")
 		// A short first label is not an id and would match inside report labels.
 		if len(first) >= 6 {
-			s = append(s, first, strings.TrimSuffix(first, "-client"))
+			s = append(s, first)
+			if id := strings.TrimSuffix(first, "-client"); len(id) >= 6 {
+				s = append(s, id)
+			}
 		}
 	}
 	if c.DoHPath != "" && c.DoHPath != DefaultDoHPath {
