@@ -399,7 +399,7 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 	// A new bind address that is not on this host is applied as the old one (9.1): the rest of
 	// the config goes in, and bind_error says what waits. held is what the hub sent.
 	held := c
-	c, dnsNL, proxyNL := a.localize(held)
+	c, bv := a.localize(held)
 	kept := nodecfg.Strip(c)
 	cur := a.cfgVersion.Load()
 	if c.Version < cur {
@@ -421,13 +421,15 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 		if stored == nil {
 			return
 		}
-		a.noteBindHeld(held, dnsNL, proxyNL)
-		if !proto.Equal(stored, kept) && sameButBinds(stored, kept) {
+		if !proto.Equal(stored, kept) && sameButBinds(stored, kept) && !bv.whole {
 			// The same config whose new bind address was not local when it was stored (or the
 			// agent restarted since) and is now: apply it with the address.
-			a.applyBound(ctx, c, kept)
+			a.applyBound(ctx, held, c, kept, bv)
 			return
 		}
+		// Nothing is stored for this resend, but what is held and what bind_error says follow
+		// it. The version served before a stand-in is not known after a restart: none.
+		a.noteBindHeldNow(held, bv, 0)
 		// Compared before the once-per-run return: a hub that lost its record can build other
 		// content under the applied version at any time of the run, and it must see the refusal
 		// then too (N4-r2-3). Only an identical resend is silent.
@@ -442,14 +444,21 @@ func (a *Agent) onNodeConfig(ctx context.Context, c *hubv1.NodeConfig) {
 		a.partsConfig(c, kept)
 		return
 	}
-	a.noteBindHeld(held, dnsNL, proxyNL)
-	a.applyBound(ctx, c, kept)
+	if bv.whole {
+		// Not even a stand-in can be stored (it would not validate, or dns and proxy would
+		// share an address): the config waits whole, and bind_error says so. The retry loop
+		// looks again every 30 s.
+		a.noteBindHeldNow(held, bv, 0)
+		return
+	}
+	a.applyBound(ctx, held, c, kept, bv)
 }
 
 // applyBound stores a NodeConfig, makes it the applied one and hands it to the parts.
-func (a *Agent) applyBound(ctx context.Context, c, kept *hubv1.NodeConfig) {
+// held is the hub's config, bv what localize found in it.
+func (a *Agent) applyBound(ctx context.Context, held, c, kept *hubv1.NodeConfig, bv bindVerdict) {
 	a.cfgTaken.Store(true)
-	if !a.storeNodeConfig(ctx, c, kept) {
+	if !a.storeNodeConfig(ctx, held, c, kept, bv) {
 		return
 	}
 	a.partsConfig(c, kept)
@@ -461,7 +470,7 @@ func (a *Agent) applyBound(ctx context.Context, c, kept *hubv1.NodeConfig) {
 // function of its own so owedMu is released by defer: the control queue recovers a panicking
 // callback, and a lock left held would stall systemLoop (restart, nft, host checks) and every
 // later NodeConfig with no alert (N4-r2-2).
-func (a *Agent) storeNodeConfig(ctx context.Context, c, kept *hubv1.NodeConfig) bool {
+func (a *Agent) storeNodeConfig(ctx context.Context, held, c, kept *hubv1.NodeConfig, bv bindVerdict) bool {
 	// owedMu is held from the marker to the moment the config is the applied one, so
 	// restartDNSIfDue, which clears the marker, never sees the marker written and the flag not
 	// yet set (N4-r1-7).
@@ -490,6 +499,12 @@ func (a *Agent) storeNodeConfig(ctx context.Context, c, kept *hubv1.NodeConfig) 
 			a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: "a NodeConfig could not be stored"})
 			return false
 		}
+		// The version served before this config, for a stand-in that is stored with it: it
+		// is the version the Heartbeat keeps reporting until the hub's address is applied.
+		prior := a.cfgVersion.Load()
+		if prior == c.Version {
+			prior = 0
+		}
 		a.cfgVersion.Store(c.Version)
 		a.nodeCfg.Store(kept)
 		a.role.cfgSeq = control.SeqOf(ctx) // under role.mu, with the config
@@ -511,6 +526,8 @@ func (a *Agent) storeNodeConfig(ctx context.Context, c, kept *hubv1.NodeConfig) 
 			a.beginProxyMove(prevProxy.Unmap())
 		}
 		a.lastApplied = c.Version
+		prior = min(prior, a.servedVersion.Load())
+		a.setBindHeld(held, bv, prior)
 		a.syncServedLocked()
 		a.mu.Unlock()
 		if a.srv != nil {

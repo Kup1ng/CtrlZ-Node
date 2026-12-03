@@ -71,3 +71,42 @@ func TestBindMoveOpensTheNewListenersBeforeClosingTheOld(t *testing.T) {
 		}
 	}
 }
+
+// B10N-r1-1: after a move that failed, the config going back to the old address must
+// take the still-open old listeners back. Binding that address again would fail with
+// EADDRINUSE (the listeners are our own), leaving listening false for good.
+func TestBindMoveBackAfterFailedMoveListensAgain(t *testing.T) {
+	var mu sync.Mutex
+	binds := map[string]int{}
+	p, lk := unitProxy(t, Options{Listen: func(addr string) (net.Listener, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if strings.HasPrefix(addr, "127.0.0.2:") {
+			return nil, errors.New("cannot bind")
+		}
+		// A second bind of the old address while its listeners are open is what the
+		// kernel refuses without reuse-port.
+		if binds[addr] > 0 {
+			return nil, errors.New("address in use")
+		}
+		binds[addr]++
+		return net.Listen("tcp", "127.0.0.1:0")
+	}})
+	t.Cleanup(p.closeListeners)
+	cfg := testConfig()
+	p.applyConfig(lk, cfg)
+	if !p.Listening() {
+		t.Fatal("not listening")
+	}
+	moved := *cfg
+	moved.BindIP = "127.0.0.2"
+	p.applyConfig(lk, &moved)
+	if p.Listening() {
+		t.Fatal("listening on an address it could not bind")
+	}
+	back := *cfg
+	p.applyConfig(lk, &back)
+	if !p.Listening() {
+		t.Fatal("not listening after the config went back to the address still held")
+	}
+}

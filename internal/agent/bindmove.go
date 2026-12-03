@@ -4,6 +4,9 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,8 +14,10 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
+	"github.com/Kup1ng/CtrlZ-Shared/wire"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
+	"github.com/Kup1ng/CtrlZ-Node/internal/store"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/nodecfg"
 )
 
@@ -50,8 +55,17 @@ type bindState struct {
 	// held is the hub's whole config while an address of it waits to become local; nil
 	// when every address is applied. It holds the Xray fragments, in memory only, as the
 	// config worker's own copy does.
-	held     *hubv1.NodeConfig
-	notLocal hubv1.BindError
+	held *hubv1.NodeConfig
+	// heldErr is what bind_error says while held is set: an address that is not local, or a
+	// move that has to wait for the other role (stage). None when held is nil.
+	heldErr hubv1.BindError
+	// trailOn says the stored config carries a stand-in for an address of held, so the
+	// version the Heartbeat reports stays at trail, the version served before it. The
+	// address, once it is applied under the same version, then moves the version up, and
+	// the hub, which sends a role clear only when that version changes or a stream starts,
+	// judges the new address afresh (B10N-r1-5).
+	trailOn bool
+	trail   uint64
 	// dnsOld and proxyOld are the addresses a move left; nftables keeps them until the
 	// move is done and its grace is over.
 	dnsOld, proxyOld     netip.Addr
@@ -117,44 +131,156 @@ func (a *Agent) proxyIP() netip.Addr {
 	return a.cfg.Conf.ProxyBindIP
 }
 
-// localize returns c with each new bind address that is not on this host replaced by the
-// address in use. It returns c itself when nothing was replaced.
-func (a *Agent) localize(c *hubv1.NodeConfig) (out *hubv1.NodeConfig, dnsNL, proxyNL bool) {
-	out = c
-	swap := func(field *[]byte, cur netip.Addr) bool {
-		next, ok := addrOf(*field)
-		if !ok || !cur.IsValid() || next == cur.Unmap() || a.isLocal(next) {
-			return false
+// bindVerdict is what localize found in a hub config.
+type bindVerdict struct {
+	err hubv1.BindError // bind_error while the config is held; none when every address is applied
+	// standIn says the config to store carries an address in use in place of one of the
+	// hub's, so it is not the hub's config and retryBind has to look again.
+	standIn bool
+	// whole says not even a stand-in can be stored (it would not validate, or dns and proxy
+	// would share an address): nothing of the config is applied until it can be.
+	whole bool
+}
+
+// localize returns c with each new bind address that cannot be opened now replaced by the
+// address in use. It returns c itself when nothing was replaced. Two things hold an
+// address back: it is not on a local interface (9.1), or it is the address the other
+// role still holds, which would leave both listeners on :443 waiting for each other and
+// the nftables table with DNS_IP equal to PROXY_IP, which it refuses (B10N-r1-6).
+func (a *Agent) localize(c *hubv1.NodeConfig) (*hubv1.NodeConfig, bindVerdict) {
+	out := c
+	var v bindVerdict
+	note := func(e hubv1.BindError) {
+		if v.err == hubv1.BindError_BIND_ERROR_UNSPECIFIED {
+			v.err = e
 		}
+	}
+	stand := func() {
 		if out == c {
 			out = proto.Clone(c).(*hubv1.NodeConfig)
 		}
-		return true
+		v.standIn = true
 	}
-	cur := a.dnsIP()
-	if swap(&c.DnsBindIp, cur) {
-		out.DnsBindIp, dnsNL = cur.Unmap().AsSlice(), true
+	dcur, pcur := a.dnsIP().Unmap(), a.proxyIP().Unmap()
+	nd, _ := addrOf(c.DnsBindIp)
+	np, _ := addrOf(c.ProxyBindIp)
+
+	// Not local. With no address in use there is nothing to stand in for the new one, so it
+	// is applied as it is and bind_error says it is not on the host.
+	// The address that was applied for want of one to stand in for it stays judged until it
+	// is local, so the retry keeps saying so instead of finding it "in use" after the first.
+	ro := a.reportOnly()
+	dnsNL := nd.IsValid() && (nd != dcur || ro == hubv1.BindError_BIND_ERROR_DNS_NOT_LOCAL) && !a.isLocal(nd)
+	proxyNL := np.IsValid() && (np != pcur || ro == hubv1.BindError_BIND_ERROR_PROXY_NOT_LOCAL) && !a.isLocal(np)
+	// Staged: the address is the one the other role is on, or is leaving.
+	dnsStaged := nd.IsValid() && dcur.IsValid() && nd != dcur && !dnsNL && a.proxyOccupies(nd, pcur)
+	proxyStaged := np.IsValid() && pcur.IsValid() && np != pcur && !proxyNL && a.dnsOccupies(np, dcur)
+
+	if dnsNL {
+		note(hubv1.BindError_BIND_ERROR_DNS_NOT_LOCAL)
 	}
-	pcur := a.proxyIP()
-	if swap(&c.ProxyBindIp, pcur) {
-		out.ProxyBindIp, proxyNL = pcur.Unmap().AsSlice(), true
+	if proxyNL {
+		note(hubv1.BindError_BIND_ERROR_PROXY_NOT_LOCAL)
 	}
-	return out, dnsNL, proxyNL
+	// A staged move has no value of its own in the enum: the move has not happened, which
+	// is what dns_failed and proxy_failed say.
+	if dnsStaged {
+		note(hubv1.BindError_BIND_ERROR_DNS_FAILED)
+	}
+	if proxyStaged {
+		note(hubv1.BindError_BIND_ERROR_PROXY_FAILED)
+	}
+	if (dnsNL || dnsStaged) && dcur.IsValid() {
+		stand()
+		out.DnsBindIp = dcur.AsSlice()
+	}
+	if (proxyNL || proxyStaged) && pcur.IsValid() {
+		stand()
+		out.ProxyBindIp = pcur.AsSlice()
+	}
+	// What would be stored must validate and must not give one address to two roles.
+	if d, p := effective(out.DnsBindIp), effective(out.ProxyBindIp); d.IsValid() && d == p {
+		v.whole = true
+		note(hubv1.BindError_BIND_ERROR_DNS_FAILED)
+	} else if v.standIn && wire.ValidateNodeConfig(out) != nil {
+		v.whole = true
+	}
+	return out, v
 }
 
-// noteBindHeld remembers the hub's config while an address of it is not local, and
-// forgets it when none is.
-func (a *Agent) noteBindHeld(held *hubv1.NodeConfig, dnsNL, proxyNL bool) {
+func effective(b []byte) netip.Addr {
+	ip, _ := addrOf(b)
+	return ip
+}
+
+// reportOnly is the not_local error of a config that was applied as the hub sent it,
+// because there was no address in use to stand in for the new one.
+func (a *Agent) reportOnly() hubv1.BindError {
 	a.bind.mu.Lock()
 	defer a.bind.mu.Unlock()
-	switch {
-	case dnsNL:
-		a.bind.held, a.bind.notLocal = held, hubv1.BindError_BIND_ERROR_DNS_NOT_LOCAL
-	case proxyNL:
-		a.bind.held, a.bind.notLocal = held, hubv1.BindError_BIND_ERROR_PROXY_NOT_LOCAL
-	default:
-		a.bind.held, a.bind.notLocal = nil, hubv1.BindError_BIND_ERROR_UNSPECIFIED
+	if a.bind.held != nil && !a.bind.trailOn {
+		switch a.bind.heldErr {
+		case hubv1.BindError_BIND_ERROR_DNS_NOT_LOCAL, hubv1.BindError_BIND_ERROR_PROXY_NOT_LOCAL:
+			return a.bind.heldErr
+		}
 	}
+	return hubv1.BindError_BIND_ERROR_UNSPECIFIED
+}
+
+// proxyOccupies says whether the proxy holds x: it is the address in use, or the one a
+// move that is not confirmed yet is leaving.
+func (a *Agent) proxyOccupies(x, pcur netip.Addr) bool {
+	if x == pcur {
+		return true
+	}
+	a.bind.mu.Lock()
+	defer a.bind.mu.Unlock()
+	return a.bind.proxyOld.IsValid() && a.bind.proxyOld.Unmap() == x && !a.bind.proxySince.IsZero()
+}
+
+func (a *Agent) dnsOccupies(x, dcur netip.Addr) bool {
+	if x == dcur {
+		return true
+	}
+	a.bind.mu.Lock()
+	defer a.bind.mu.Unlock()
+	return a.bind.dnsOld.IsValid() && a.bind.dnsOld.Unmap() == x && a.bindRun.dnsMoving.Load()
+}
+
+// setBindHeld records what localize found. held is the hub's config. prior is the version
+// served before a config that is held for the first time. Called with a.mu held when
+// the config is applied (so the version in syncServedLocked follows at once), and by the
+// callers that apply nothing under a.mu below.
+func (a *Agent) setBindHeld(held *hubv1.NodeConfig, v bindVerdict, prior uint64) {
+	a.bind.mu.Lock()
+	defer a.bind.mu.Unlock()
+	if v.err == hubv1.BindError_BIND_ERROR_UNSPECIFIED {
+		a.bind.held, a.bind.heldErr, a.bind.trailOn = nil, v.err, false
+		return
+	}
+	a.bind.held, a.bind.heldErr = held, v.err
+	switch {
+	case !v.standIn:
+		a.bind.trailOn = false
+	case !a.bind.trailOn:
+		a.bind.trailOn, a.bind.trail = true, prior
+	}
+}
+
+// noteBindHeldNow is setBindHeld for a config that is not applied now (the stored one, or
+// one still waiting): the version served follows the change under a.mu.
+func (a *Agent) noteBindHeldNow(held *hubv1.NodeConfig, v bindVerdict, prior uint64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.setBindHeld(held, v, prior)
+	a.syncServedLocked()
+}
+
+// servedTrail is the version the Heartbeat reports at most while a stand-in is stored.
+func (a *Agent) servedTrail() (uint64, bool) {
+	a.bind.mu.Lock()
+	defer a.bind.mu.Unlock()
+	return a.bind.trail, a.bind.trailOn
 }
 
 // sameButBinds says whether two configs differ in their bind addresses alone.
@@ -164,43 +290,130 @@ func sameButBinds(x, y *hubv1.NodeConfig) bool {
 	return proto.Equal(cx, cy)
 }
 
-// retryBind looks again at an address that was not local. When it is now, the config is
-// applied with it. It is the only place besides onNodeConfig that applies one, and takes
-// the same lock.
+// retryBind looks again at a config that was held back: an address that was not local, or
+// a move that waited for the other role. When it can go now, the config is applied with it.
+// It is the only place besides onNodeConfig that applies one, and takes the same lock.
 func (a *Agent) retryBind(ctx context.Context) {
 	a.cfgApplyMu.Lock()
 	defer a.cfgApplyMu.Unlock()
 	a.bind.mu.Lock()
 	held := a.bind.held
 	a.bind.mu.Unlock()
-	if held == nil || held.Version != a.cfgVersion.Load() {
+	// A config older than the applied one was replaced by it; a newer one that was held
+	// whole (nothing of it stored) is applied here as well.
+	if held == nil || held.Version < a.cfgVersion.Load() {
 		return
 	}
-	c, dnsNL, proxyNL := a.localize(held)
-	a.noteBindHeld(held, dnsNL, proxyNL)
+	c, v := a.localize(held)
+	if v.whole {
+		a.noteBindHeldNow(held, v, 0)
+		return
+	}
 	kept := nodecfg.Strip(c)
 	if cur := a.nodeCfg.Load(); cur != nil && proto.Equal(cur, kept) {
-		return // still nothing to move
+		// Still nothing to move, but what bind_error says may have changed.
+		a.noteBindHeldNow(held, v, 0)
+		return
 	}
-	a.applyBound(ctx, c, kept)
+	a.applyBound(ctx, held, c, kept, v)
 }
 
 // beginDNSMove is called with a.mu held when a NodeConfig that moves DNS_IP is applied
 // to a dns that runs the full path. A dns that is restarted anyway needs none.
+//
+// prev is the address of the config applied before, which is not always the one dns
+// serves on: a move that has not finished leaves dns on the address it began from. While
+// one is open that address stays the old one, so a third address does not make the table
+// forget the listener that is still serving (B10N-r1-3, B10N-r1-7).
 func (a *Agent) beginDNSMove(prev netip.Addr) {
 	if a.dnsRestart.Load() || a.dnsRestarting.Load() {
 		return
 	}
 	a.bind.mu.Lock()
-	a.bind.dnsOld, a.bind.dnsSince, a.bind.dnsGrace = prev, a.now(), time.Time{}
+	if !a.bindRun.dnsMoving.Load() || !a.bind.dnsOld.IsValid() {
+		a.bind.dnsOld, a.bind.dnsSince = prev, a.now()
+	}
+	a.bind.dnsGrace = time.Time{}
 	a.bind.mu.Unlock()
 	a.bindRun.dnsMoving.Store(true)
+	a.persistBindOld()
 }
 
+// beginProxyMove is beginDNSMove for the proxy. A move is open while it has not been
+// confirmed (proxySince set).
 func (a *Agent) beginProxyMove(prev netip.Addr) {
 	a.bind.mu.Lock()
-	a.bind.proxyOld, a.bind.proxySince, a.bind.proxyGrace = prev, a.now(), time.Time{}
+	if a.bind.proxySince.IsZero() || !a.bind.proxyOld.IsValid() {
+		a.bind.proxyOld, a.bind.proxySince = prev, a.now()
+	}
+	a.bind.proxyGrace = time.Time{}
 	a.bind.mu.Unlock()
+	a.persistBindOld()
+}
+
+// The old addresses are kept on disk while a move is open or in its grace. They were in
+// memory only, so an agent that restarted mid-move forgot the address a listener still
+// served on, and its table lost the notrack rules there (B10N-r1-7).
+func (a *Agent) bindOldPath() string {
+	if a.root == nil || a.fsw == nil {
+		return ""
+	}
+	return filepath.Join(a.root.Path(store.DirConfig), "bind-old")
+}
+
+func (a *Agent) persistBindOld() {
+	path := a.bindOldPath()
+	if path == "" {
+		return
+	}
+	d, p := a.bindOld()
+	if !d.IsValid() && !p.IsValid() {
+		_ = os.Remove(path)
+		return
+	}
+	line := func(k string, ip netip.Addr) string {
+		if !ip.IsValid() {
+			return ""
+		}
+		return k + "=" + ip.Unmap().String() + "\n"
+	}
+	// A write that fails costs only the restart case; the move itself goes on.
+	_ = a.fsw.WriteFile(path, []byte(line("dns", d)+line("proxy", p)), 0o640)
+}
+
+// loadBindOld reads what persistBindOld wrote, at start: a move that was open is open
+// again, judged from now, so the old address stays in the table and a role clear waits
+// for dns to say where it serves.
+func (a *Agent) loadBindOld() {
+	path := a.bindOldPath()
+	if path == "" {
+		return
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	for _, ln := range strings.Split(string(b), "\n") {
+		k, v, ok := strings.Cut(ln, "=")
+		ip, err := netip.ParseAddr(v)
+		if !ok || err != nil {
+			continue
+		}
+		ip = ip.Unmap()
+		a.bind.mu.Lock()
+		switch k {
+		case "dns":
+			if !a.cfg.NoSystem {
+				a.bind.dnsOld, a.bind.dnsSince = ip, a.now()
+				a.bindRun.dnsMoving.Store(true)
+			}
+		case "proxy":
+			if !a.cfg.NoSystem {
+				a.bind.proxyOld, a.bind.proxySince = ip, a.now()
+			}
+		}
+		a.bind.mu.Unlock()
+	}
 }
 
 // onProxyState takes dns's `proxy_state`: the address it serves on, and whether the proxy
@@ -257,8 +470,8 @@ func (a *Agent) bindError() hubv1.BindError {
 	}
 	a.bind.mu.Lock()
 	defer a.bind.mu.Unlock()
-	if a.bind.notLocal != hubv1.BindError_BIND_ERROR_UNSPECIFIED {
-		return a.bind.notLocal
+	if a.bind.heldErr != hubv1.BindError_BIND_ERROR_UNSPECIFIED {
+		return a.bind.heldErr
 	}
 	if a.bindRun.dnsMoving.Load() && !a.bind.dnsSince.IsZero() && now.Sub(a.bind.dnsSince) >= judge {
 		return hubv1.BindError_BIND_ERROR_DNS_FAILED
@@ -302,6 +515,7 @@ func (a *Agent) checkMoves() {
 	}
 	a.bind.mu.Unlock()
 	if poke {
+		a.persistBindOld()
 		a.pokeSystem() // the table without the old addresses
 	}
 }

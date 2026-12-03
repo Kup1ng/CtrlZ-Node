@@ -119,3 +119,13 @@ func (m *mainListeners) Close() {
 		m.srv.Close()
 	}
 }
+
+// followConfigBind hands the dns_bind_ip of the NodeConfig held now to ml. It runs for
+// every NodeConfig and once more right after ml is published: a config that arrived
+// while the first listeners were still opening found no ml to tell, and ml's retry loop
+// only chases what Set told it (B10N-r1-2).
+func followConfigBind(ml *mainListeners, env *Env) {
+	if ip, ok := addrOf(env.Config().GetDnsBindIp()); ok {
+		ml.Set(ip)
+	}
+}

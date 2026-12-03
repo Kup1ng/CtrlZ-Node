@@ -351,6 +351,15 @@ func (p *Proxy) ensureListening() {
 	if p.listening.Load() && p.lnIP == cfg.BindIP {
 		return
 	}
+	// A failed move to another address keeps the old listeners open with listening false.
+	// When the config goes back to that address its listeners are still ours, and binding
+	// it again would fail with EADDRINUSE for good, so take them back instead.
+	if len(p.lns) > 0 && p.lnIP == cfg.BindIP {
+		if !p.listening.Swap(true) {
+			p.wakeState()
+		}
+		return
+	}
 	// The new listeners open first and the old ones close after them (9.1), so a move of
 	// proxy_bind_ip never leaves the node with none. Where the new bind fails the old
 	// ones stay open for the connections that come to them, `listening` goes false (the

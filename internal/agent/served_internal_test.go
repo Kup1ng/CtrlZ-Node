@@ -75,7 +75,7 @@ func TestAPanicWhileStoringAConfigLeavesOwedMuFree(t *testing.T) {
 	a.al = nil
 	func() {
 		defer func() { _ = recover() }()
-		a.storeNodeConfig(t.Context(), roleCfg(2, 8), roleCfg(2, 8))
+		a.storeNodeConfig(t.Context(), roleCfg(2, 8), roleCfg(2, 8), roleCfg(2, 8), bindVerdict{})
 		t.Error("the apply did not panic, so the test checks nothing")
 	}()
 	if !a.owedMu.TryLock() {

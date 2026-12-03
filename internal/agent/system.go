@@ -175,7 +175,7 @@ func (a *Agent) finishDNSRestart() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if !a.dnsRestart.Load() {
-		a.servedVersion.Store(a.lastApplied)
+		a.servedVersion.Store(a.servedAfterApply())
 	}
 	a.dnsRestarting.Store(false)
 }
@@ -184,8 +184,20 @@ func (a *Agent) finishDNSRestart() {
 // dns restart is owed or under way. The caller holds a.mu.
 func (a *Agent) syncServedLocked() {
 	if !a.dnsRestart.Load() && !a.dnsRestarting.Load() && !a.bindRun.dnsMoving.Load() {
-		a.servedVersion.Store(a.lastApplied)
+		a.servedVersion.Store(a.servedAfterApply())
 	}
+}
+
+// servedAfterApply is the version the Heartbeat reports once dns runs on the applied
+// config. A stand-in for an address that is held back is not the config the hub sent:
+// the version before it is reported, so the version moves up when the address is applied
+// and the hub says its role verdict again (B10N-r1-5). The caller holds a.mu.
+func (a *Agent) servedAfterApply() uint64 {
+	v := a.lastApplied
+	if t, on := a.servedTrail(); on {
+		v = min(v, t)
+	}
+	return v
 }
 
 // dnsOwedPath is the marker of a dns restart the agent still owes. It is on disk

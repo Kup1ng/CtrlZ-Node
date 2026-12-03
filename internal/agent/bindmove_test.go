@@ -126,6 +126,12 @@ func TestAnAddressThatIsNotLocalIsLeftOutAndRetried(t *testing.T) {
 	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: c}})
 	l.waitConfigVersion(2)
 	eventually(t, "dns_not_local", func() bool { return lastHB(s).BindError == hubv1.BindError_BIND_ERROR_DNS_NOT_LOCAL })
+	// B10N-r1-5: the Heartbeat keeps the version served before the stand-in. When the address
+	// is applied under the same version, the version then moves up, and the hub, which says
+	// its role verdict again only when that version changes, judges the new address.
+	if v := lastHB(s).NodeConfigVersion; v != 1 {
+		t.Fatalf("the Heartbeat reports version %d while the hub's address is held back", v)
+	}
 	// In use and on disk: dns is handed the old address, with the rest of the config.
 	m := l.lastDNS(sock.TypeConfig)
 	var nc hubv1.NodeConfig

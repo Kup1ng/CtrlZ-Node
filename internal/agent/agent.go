@@ -331,6 +331,7 @@ func New(cfg Config) (*Agent, error) {
 	copy(a.self[:], id)
 	a.loadServingConfig()
 	a.loadRoleHold()
+	a.loadBindOld()
 	a.loadRevocations()
 	if _, err := os.Stat(a.dnsOwedPath()); err == nil {
 		// a restart of dns the last run owed and did not make (see dnsOwedPath)

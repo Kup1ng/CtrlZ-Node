@@ -105,6 +105,12 @@ func (a *Agent) proxyNft() *nft.ProxyParams {
 		}
 	}
 	_, proxyOld := a.bindOld()
+	// A move of the proxy off the address that dns now serves on (a rotation, staged by
+	// localize) leaves it in proxyOld for the grace; the table refuses PROXY_IP's old
+	// address being DNS_IP, and one bad line must not turn the whole guard off.
+	if proxyOld.IsValid() && proxyOld.Unmap() == a.dnsIP().Unmap() {
+		proxyOld = netip.Addr{}
+	}
 	return &nft.ProxyParams{
 		ProxyIP:    ip,
 		ProxyIPOld: proxyOld,

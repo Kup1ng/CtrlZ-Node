@@ -141,9 +141,7 @@ func Run(ctx context.Context, cfg Config) error {
 					f.Set(freeBindOf(env.Config()))
 				}
 				if ml := main.Load(); ml != nil {
-					if ip, ok := addrOf(env.Config().GetDnsBindIp()); ok {
-						ml.Set(ip)
-					}
+					followConfigBind(ml, env)
 				}
 			}
 			if m.Type == sock.TypeTable {
@@ -167,7 +165,10 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	drain.attach(srv)
 	if serving.Source != nodecfg.PlainOnly {
-		main.Store(newMainListeners(ctx, lcfg, srv, lcfg.Bind, drain, env, cfg.OnReady, bindRetry))
+		ml := newMainListeners(ctx, lcfg, srv, lcfg.Bind, drain, env, cfg.OnReady, bindRetry)
+		main.Store(ml)
+		// A config that arrived before main was published skipped its Set above.
+		followConfigBind(ml, env)
 	} else {
 		env.setBound(lcfg.Bind)
 	}

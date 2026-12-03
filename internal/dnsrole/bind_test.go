@@ -102,3 +102,17 @@ func TestDNSBindKeepsServingWhileTheNewAddressFailsAndRetries(t *testing.T) {
 		t.Fatal("the old address answers after the move")
 	}
 }
+
+// B10N-r1-2: a NodeConfig stored while the first listeners opened found no mainListeners
+// to tell; followConfigBind, run once after it is published, catches that config up.
+func TestDNSBindFollowsAConfigThatArrivedBeforeTheListenersWerePublished(t *testing.T) {
+	port, _, _ := freePorts(t)
+	a1, a2 := netip.MustParseAddr("127.0.0.2"), netip.MustParseAddr("127.0.0.3")
+	m, e, _ := startMain(t, port, a1)
+	e.setConfig(mustMarshal(nodeConfig(t, a2.String())))
+	if e.Config() == nil {
+		t.Fatal("the config was refused")
+	}
+	followConfigBind(m, e)
+	eventually(t, "the move to the stored address", func() bool { return e.Bound() == a2 })
+}
