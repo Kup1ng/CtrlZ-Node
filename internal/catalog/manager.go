@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -65,8 +66,10 @@ type Config struct {
 	// Source gives the files. Required.
 	Source Source
 	// Serve hands a set that was judged usable to dns, with the path of each of its tables. It
-	// is called once per set, from the manager's goroutine, and must not block.
-	Serve func(ref *policyv1.CatalogRef, paths []string)
+	// is called once per set, from the manager's goroutine, and must not block. An error says the
+	// set cannot be handed over at all (the agent's socket refuses a message that large): the set
+	// is then set aside like one the decoder refused, and is not counted as served.
+	Serve func(ref *policyv1.CatalogRef, paths []string) error
 	// Quarantine says that bytes which hash as the hub named them were set aside because the
 	// decoder refused them; the agent turns it into a QuarantineReport of scope blob.
 	Quarantine func(file [32]byte, code reason.Code)
@@ -102,6 +105,8 @@ type Manager struct {
 
 	// afterMap is a test seam handed to the judging Open; nil in production.
 	afterMap func(path string)
+	// open is the same kind of seam for the open of a file.
+	open func(path string) (*os.File, error)
 
 	mu      sync.Mutex
 	target  *policyv1.CatalogRef // the reference of the log, what the node wants to serve
@@ -109,6 +114,7 @@ type Manager struct {
 	prev    *policyv1.CatalogRef // the one before it, the fallback of a corrupt current set
 	bad     map[string]bool      // references judged bad in this run, by key (11.3, Judging)
 	have    map[[32]byte]bool    // files verified in this run
+	ioFault bool                 // a judge met a fault of the host (CodeIO) since Start cleared it
 	cancel  context.CancelFunc   // of the pass that is fetching, ended by a newer target
 	working string               // key of the target that pass works on
 	fails   int
@@ -205,6 +211,9 @@ func (m *Manager) poke() {
 func (m *Manager) Start() bool {
 	use, prev := m.loadRef(useFile), m.loadRef(prevFile)
 	m.loadBad()
+	m.mu.Lock()
+	m.ioFault = false
+	m.mu.Unlock()
 	for i, ref := range []*policyv1.CatalogRef{use, prev} {
 		if ref == nil {
 			continue
@@ -219,7 +228,9 @@ func (m *Manager) Start() bool {
 		if !m.judge(ref, true) {
 			continue
 		}
-		m.serve(ref)
+		if !m.serve(ref) {
+			continue
+		}
 		m.mu.Lock()
 		m.use = ref
 		if i == 0 {
@@ -229,7 +240,14 @@ func (m *Manager) Start() bool {
 		m.gc()
 		return true
 	}
-	m.gc()
+	// When a set could not be judged for a fault of the host, its files are not known to be bad, and
+	// nothing is collected: the next pass judges them again.
+	m.mu.Lock()
+	io := m.ioFault
+	m.mu.Unlock()
+	if !io {
+		m.gc()
+	}
 	return false
 }
 
@@ -318,8 +336,17 @@ var errNoSpace = errors.New("catalog: not enough free space to fetch")
 func (m *Manager) Converge(ctx context.Context) error {
 	m.mu.Lock()
 	want := m.target
-	if want == nil || proto.Equal(m.use, want) {
+	if want == nil {
 		m.mu.Unlock()
+		return nil
+	}
+	if proto.Equal(m.use, want) {
+		m.mu.Unlock()
+		// The log came back to the set in use (a release reverted after a fetch or a disk fault):
+		// what the failed target raised is over, and nothing else would end it.
+		m.cfg.Clear(AlertDisk)
+		m.cfg.Clear(AlertRefused)
+		m.cfg.Clear(AlertFetch)
 		return nil
 	}
 	if m.bad[refKey(want)] {
@@ -359,7 +386,7 @@ func (m *Manager) Converge(ctx context.Context) error {
 		m.mu.Unlock()
 		return nil // replaced while it was judged; the files stay for the next one
 	}
-	prev := m.use
+	prev, oldPrev := m.use, m.prev
 	m.mu.Unlock()
 	// The references are written before dns is told: a crash in between restarts onto the new
 	// set, which is whole, and never onto one that was served and forgotten.
@@ -369,7 +396,13 @@ func (m *Manager) Converge(ctx context.Context) error {
 	if err := m.saveRef(prevFile, prev); err != nil {
 		m.cfg.Alert(AlertFetch, "the catalogue reference could not be written")
 	}
-	m.serve(want)
+	if !m.serve(want) {
+		// Not served: the references go back to what dns holds, so a restart does not start onto
+		// a set that was refused.
+		_ = m.saveRef(useFile, prev)
+		_ = m.saveRef(prevFile, oldPrev)
+		return nil
+	}
 	// Ready turns true only after dns was told, so the first image, which waits for it, is
 	// always sent after the set it needs (the socket keeps the order).
 	m.mu.Lock()
@@ -382,10 +415,19 @@ func (m *Manager) Converge(ctx context.Context) error {
 	return nil
 }
 
-func (m *Manager) serve(ref *policyv1.CatalogRef) {
-	if m.cfg.Serve != nil {
-		m.cfg.Serve(ref, Paths(m.cfg.Dir, ref))
+// serve hands the set to dns. A set that cannot be handed over is marked bad (nothing about it
+// will change before another reference arrives) and reported as refused; it reports whether dns
+// was told.
+func (m *Manager) serve(ref *policyv1.CatalogRef) bool {
+	if m.cfg.Serve == nil {
+		return true
 	}
+	if err := m.cfg.Serve(ref, Paths(m.cfg.Dir, ref)); err != nil {
+		m.markBad(ref)
+		m.cfg.Alert(AlertRefused, "the catalogue set could not be handed to dns")
+		return false
+	}
+	return true
 }
 
 // judge checks the files of ref by hash and opens the set once under recover, then lets it go
@@ -394,12 +436,15 @@ func (m *Manager) serve(ref *policyv1.CatalogRef) {
 // reference is marked bad until another arrives. It reports whether the set can be served.
 func (m *Manager) judge(ref *policyv1.CatalogRef, report bool) bool {
 	for _, f := range FilesOf(ref) {
-		if !m.verified(f) {
-			return false // verified removed the file that failed, so the next pass fetches it
+		if err := m.verify(f); err != nil {
+			// verify removed the file that failed, so the next pass fetches it; a fault of the
+			// host's own (CodeIO) removed nothing and is only tried again.
+			m.noteIO(err)
+			return false
 		}
 	}
 	// Every file was just hashed (or was in this run), so the open does not hash them again.
-	set, err := Open(m.cfg.Dir, ref, OpenOptions{afterMap: m.afterMap})
+	set, err := Open(m.cfg.Dir, ref, OpenOptions{afterMap: m.afterMap, open: m.open})
 	if err == nil {
 		_ = set.Close()
 		return true
@@ -416,6 +461,9 @@ func (m *Manager) judge(ref *policyv1.CatalogRef, report bool) bool {
 		if report {
 			m.cfg.Alert(AlertRefused, "the catalogue set was refused")
 		}
+	case CodeIO:
+		// Descriptors, memory or permission, not the file: it stays, and the pass is tried again.
+		m.noteIO(err)
 	default:
 		// missing, size, hash: the disk changed under us; remove the file and try again.
 		if ce.HasFile() {
@@ -425,26 +473,42 @@ func (m *Manager) judge(ref *policyv1.CatalogRef, report bool) bool {
 	return false
 }
 
+// noteIO remembers that a pass met a fault of the host (CodeIO), so Start does not take the files of a
+// set it could not judge for files that are gone, and fetchMissing does not download a file it
+// could not read.
+func (m *Manager) noteIO(err error) {
+	var ce *Error
+	if errors.As(err, &ce) && ce.Code == CodeIO {
+		m.mu.Lock()
+		m.ioFault = true
+		m.mu.Unlock()
+	}
+}
+
 // verified checks one file against its hash and size and removes it when it fails.
-func (m *Manager) verified(f File) bool {
+func (m *Manager) verified(f File) bool { return m.verify(f) == nil }
+
+// verify is verified with the reason: nil when the file is whole. Only a file that is the wrong
+// size or does not hash is removed; one that cannot be opened for a reason of the host is left.
+func (m *Manager) verify(f File) error {
 	m.mu.Lock()
 	ok := m.have[f.Hash]
 	m.mu.Unlock()
 	if ok {
-		return true
+		return nil
 	}
-	err := Verify(PathOf(m.cfg.Dir, f.Hash), f)
+	err := verifyWith(PathOf(m.cfg.Dir, f.Hash), f, m.open)
 	if err != nil {
 		var ce *Error
 		if errors.As(err, &ce) && (ce.Code == CodeSize || ce.Code == CodeHash) {
 			_ = os.Remove(PathOf(m.cfg.Dir, f.Hash))
 		}
-		return false
+		return err
 	}
 	m.mu.Lock()
 	m.have[f.Hash] = true
 	m.mu.Unlock()
-	return true
+	return nil
 }
 
 func (m *Manager) forget(h [32]byte) {
@@ -530,17 +594,25 @@ func (m *Manager) fetchMissing(ctx context.Context, ref *policyv1.CatalogRef) er
 	var missing []File
 	var need uint64
 	for _, f := range FilesOf(ref) {
-		if !m.verified(f) {
+		if err := m.verify(f); err != nil {
+			var ce *Error
+			if errors.As(err, &ce) && ce.Code == CodeIO {
+				// The file may be fine: fetching it again would only repeat the fault.
+				m.noteIO(err)
+				return err
+			}
 			missing = append(missing, f)
-			need += f.Size
+			need += f.Size - partBytes(PathOf(m.cfg.Dir, f.Hash)+partExt, f.Size)
 		}
 	}
 	if len(missing) == 0 {
 		return nil
 	}
 	if m.cfg.FreeBytes != nil {
+		// The floor is for what stays after the fetch: the state, the log and the images share the
+		// disk, so the bytes about to be written count against it.
 		free, err := m.cfg.FreeBytes(m.cfg.Dir)
-		if err != nil || free < m.cfg.MinFree {
+		if err != nil || free < m.cfg.MinFree || free-m.cfg.MinFree < need {
 			m.cfg.Alert(AlertDisk, "less than 2 GiB is free; the catalogue is not fetched")
 			return errNoSpace
 		}
@@ -581,6 +653,17 @@ func (m *Manager) fetchMissing(ctx context.Context, ref *policyv1.CatalogRef) er
 		return first
 	}
 	return nil
+}
+
+// partBytes is what a part file already holds toward a file of size, which a fetch resumes from
+// and so does not need space for again. A part that is not a regular file or is too long is
+// thrown away by fetchOne and counts as nothing.
+func partBytes(part string, size uint64) uint64 {
+	st, err := os.Lstat(part)
+	if err != nil || !st.Mode().IsRegular() || uint64(st.Size()) > size {
+		return 0
+	}
+	return uint64(st.Size())
 }
 
 // fetchOne brings one file to its final name: bytes to name.part from the offset the part
@@ -691,5 +774,14 @@ func (m *Manager) gc() {
 			continue // a temporary of fsx is cleaned by the store at start
 		}
 		_ = os.Remove(filepath.Join(m.cfg.Dir, name))
+		// The per-run cache must not claim a file that is no longer there: a version restored later
+		// would be taken for whole and judged on files that are gone.
+		if len(name) == 2*len([32]byte{}) {
+			if b, err := hex.DecodeString(name); err == nil {
+				m.mu.Lock()
+				delete(m.have, [32]byte(b))
+				m.mu.Unlock()
+			}
+		}
 	}
 }

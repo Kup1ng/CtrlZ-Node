@@ -639,3 +639,52 @@ func TestFreeGateSplitsTheFactsAndIsOffWhileTheLinkIsDown(t *testing.T) {
 		t.Fatal("a gate open with the agent gone")
 	}
 }
+
+// N1C-r1-6: Apply makes the first image current before the catalogue gate lets the agent hand it
+// over, so a dns that starts on such a node (a reboot, a crash, a restart for a new bind address)
+// must not serve from image/current. Only a node whose dns acknowledged an image once does.
+func TestStartServesTheCurrentImageOnlyOnceAnImageWasAcknowledged(t *testing.T) {
+	for _, marked := range []bool{false, true} {
+		root := t.TempDir()
+		conf := filepath.Join(root, "agent.conf")
+		_ = os.WriteFile(conf, []byte("hub=127.0.0.1\ndns_bind_ip=127.0.0.1\n"), 0o600)
+		name := buildImage(t, root, 3, 1)
+		if err := image.SetCurrent(&fsx.Writer{}, filepath.Join(root, store.DirImage), name); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, store.DirConfig), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if marked {
+			if err := os.WriteFile(filepath.Join(root, store.DirConfig, store.ImageServedFile), []byte("1\n"), 0o640); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p1, _, _ := freePorts(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		var env *Env
+		ready := make(chan *listen.Server, 1)
+		done := make(chan error, 1)
+		go func() {
+			done <- Run(ctx, Config{Root: root, AgentConf: conf, SockPath: filepath.Join(root, "none.sock"),
+				Ports: listen.Ports{DNS: uint16(p1), TLS: 1, HTTPS: 1},
+				Build: func(e *Env, s *Sink) (listen.Handler, listen.VerifyHandler, error) {
+					env = e
+					return RefuseHandler(e, s)
+				},
+				OnReady: func(s *listen.Server) { ready <- s }})
+		}()
+		select {
+		case <-ready:
+		case err := <-done:
+			t.Fatalf("Run: %v", err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("not ready")
+		}
+		if got := env.Image() != nil; got != marked {
+			t.Errorf("marker %v: dns serving an image at start is %v", marked, got)
+		}
+		cancel()
+		<-done
+	}
+}

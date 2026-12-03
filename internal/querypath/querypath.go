@@ -38,9 +38,11 @@ import (
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
 	"github.com/Kup1ng/CtrlZ-Node/internal/cache"
+	"github.com/Kup1ng/CtrlZ-Node/internal/catalog"
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns"
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/listen"
 	"github.com/Kup1ng/CtrlZ-Node/internal/dnsrole"
+	"github.com/Kup1ng/CtrlZ-Node/internal/geo"
 	"github.com/Kup1ng/CtrlZ-Node/internal/grant"
 	"github.com/Kup1ng/CtrlZ-Node/internal/link"
 	"github.com/Kup1ng/CtrlZ-Node/internal/policy"
@@ -147,6 +149,30 @@ func Factory(opt Options) dnsrole.HandlerFactory {
 	}
 }
 
+// nodeEnv is what the defaults read from the dns role: the set in force and the GeoIP pair.
+type nodeEnv interface {
+	CatalogSet() *sharedpolicy.CatalogSet
+	Catalog() *catalog.Set
+	Geo() *geo.Geo
+}
+
+// withNodeDefaults fills what a caller left nil with the node's own: the never-proxied predicate and
+// the geosite answers of the catalogue set in force, and the GeoIP pair. It is a function of its own
+// so that a test can ask the three defaults what they answer without a running node (they carry
+// the D42 guarantee, and an interim predicate would proxy every non-.ir name while there is no set).
+func withNodeDefaults(env nodeEnv, opt Options) Options {
+	if opt.NeverProxied == nil {
+		opt.NeverProxied = func(n names.Name) bool { return env.CatalogSet().NeverProxied(n) }
+	}
+	if opt.Geo == nil {
+		opt.Geo = setSites{src: env}
+	}
+	if opt.GeoView == nil {
+		opt.GeoView = env.Geo()
+	}
+	return opt
+}
+
 // New builds the query path over env and sink and starts its goroutines, which end
 // with env.Context().
 func New(env *dnsrole.Env, sink *dnsrole.Sink, opt Options) (*Join, error) {
@@ -162,15 +188,7 @@ func New(env *dnsrole.Env, sink *dnsrole.Sink, opt Options) (*Join, error) {
 	// The defaults are the node's own: the catalogue set in force and the GeoIP pair. With no set,
 	// the predicate answers true for every name, so every Redirect is Bypass until one arrives
 	// (D42 fails closed, p6-catalog 11.3); a test or another caller may still pass its own.
-	if opt.NeverProxied == nil {
-		opt.NeverProxied = func(n names.Name) bool { return env.CatalogSet().NeverProxied(n) }
-	}
-	if opt.Geo == nil {
-		opt.Geo = setSites{src: env}
-	}
-	if opt.GeoView == nil {
-		opt.GeoView = env.Geo()
-	}
+	opt = withNodeDefaults(env, opt)
 	j := &Join{env: env, sink: sink, opt: opt, Cache: cache.New(opt.Cache), start: sample{at: time.Now()}}
 	res := &policy.Resolver{Cache: j.Cache, Segment: cache.Shared, Backend: &j.be, Rejected: func() { j.cnt.rejected.Add(1) }}
 	rep := reporter{sink: sink}

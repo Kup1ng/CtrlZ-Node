@@ -72,7 +72,7 @@ func (a *Agent) publishAll() {
 	}
 	if ref := a.cat.Serving(); ref != nil {
 		// The set goes before the image, on the socket as in the snapshot.
-		a.serveCatalog(ref, catalog.Paths(a.root.Path(store.DirCatalog), ref))
+		_ = a.serveCatalog(ref, catalog.Paths(a.root.Path(store.DirCatalog), ref)) // served once already, so it fits
 	}
 	if n := a.currentImage(); n != "" {
 		a.publishImage(n)
@@ -463,7 +463,7 @@ func (a *Agent) sockHandlers() sock.Handlers {
 // every tenant without a filtered answer for up to FirstSetWait). A first image that was held was never
 // handed to dns, so it was never acknowledged, and a restart during the first fetch still holds it.
 func (a *Agent) imageServedPath() string {
-	return filepath.Join(a.root.Path(store.DirConfig), "image_served")
+	return filepath.Join(a.root.Path(store.DirConfig), store.ImageServedFile)
 }
 
 // loadImageServed reads the marker at start, before the applied state is looked at.

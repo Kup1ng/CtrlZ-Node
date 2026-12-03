@@ -43,13 +43,24 @@ func (a *Agent) newCatalogManager() *catalog.Manager {
 
 // serveCatalog hands a set the manager judged usable to dns. The message is a state slot, so a dns
 // that restarts gets it again before the image. After it the first image may go (imageGate).
-func (a *Agent) serveCatalog(ref *policyv1.CatalogRef, paths []string) {
+//
+// The socket refuses a message with more than MaxCatalogPaths paths or a reference over MaxCatalogRef,
+// which wire.ValidateCatalog does not bound. Publish would drop such a message without a word, and
+// the manager would count the set as served while dns never saw it, so the message is checked first
+// and the error goes back: the manager sets the reference aside and raises catalog_refused, and the
+// first image's gate stays shut.
+func (a *Agent) serveCatalog(ref *policyv1.CatalogRef, paths []string) error {
 	b, err := proto.MarshalOptions{Deterministic: true}.Marshal(ref)
 	if err != nil {
-		return
+		return err
 	}
-	a.publish("catalog", &sock.Msg{Type: sock.TypeCatalog, Catalog: &sock.Catalog{Ref: b, Paths: paths}})
+	m := &sock.Msg{Type: sock.TypeCatalog, Catalog: &sock.Catalog{Ref: b, Paths: paths}}
+	if err := sock.Check(m); err != nil {
+		return err
+	}
+	a.publish("catalog", m)
 	a.releaseImageGate()
+	return nil
 }
 
 // reportCatalogBlob tells the hub that a table matched its hash and did not open: a QuarantineReport

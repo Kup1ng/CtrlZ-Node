@@ -8,6 +8,7 @@ import (
 	policyv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/policy/v1"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/alert"
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store"
 )
 
@@ -157,5 +158,32 @@ func TestAnAckDoesNotEndTheAgentsOwnRefusal(t *testing.T) {
 	}
 	if mem.Cleared(alert.CatalogDNSRefused) == 0 {
 		t.Fatal("a good ack did not end dns's refusal")
+	}
+}
+
+// N1C-r1-5 and N1C-r1-7: a catalog message the socket would refuse is an error, not a silent drop:
+// the set is not counted as served, and the first image's gate stays shut.
+func TestAMessageTheSocketRefusesIsAnErrorAndLeavesTheGateShut(t *testing.T) {
+	t0 := time.Unix(1_000_000, 0)
+	now := t0
+	a := gateAgent(t, &now)
+	a.catalogWanted(&policyv1.CatalogRef{})
+	ref := &policyv1.CatalogRef{CatalogVersion: 1}
+
+	tooMany := make([]string, sock.MaxCatalogPaths+1)
+	for i := range tooMany {
+		tooMany[i] = "/var/lib/ctrlz/catalog/x"
+	}
+	if err := a.serveCatalog(ref, tooMany); err == nil {
+		t.Fatal("a message with more paths than the socket carries was taken")
+	}
+	if a.catGateOpen.Load() {
+		t.Fatal("the gate opened for a set dns never received")
+	}
+	if err := a.serveCatalog(ref, []string{"/var/lib/ctrlz/catalog/x"}); err != nil {
+		t.Fatalf("a message that fits was refused: %v", err)
+	}
+	if !a.catGateOpen.Load() {
+		t.Fatal("the gate stayed shut after the set was handed over")
 	}
 }

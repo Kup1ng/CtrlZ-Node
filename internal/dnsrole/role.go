@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"time"
@@ -102,8 +103,14 @@ func Run(ctx context.Context, cfg Config) error {
 			env.setConfig(b)
 		}
 	}
-	if im, err := image.OpenCurrent(imagesDir); err == nil {
-		env.image.Store(im)
+	// A node whose dns never acknowledged an image serves none from disk. Apply writes the first
+	// image and makes it current before the agent's catalogue gate decides to hand it over, so on
+	// such a node image/current may be an image the agent is still holding back for the first set.
+	// The agent sends the image over the socket when the gate opens, and in every snapshot after.
+	if _, err := os.Stat(filepath.Join(cfg.Root, store.DirConfig, store.ImageServedFile)); err == nil {
+		if im, err := image.OpenCurrent(imagesDir); err == nil {
+			env.image.Store(im)
+		}
 	}
 
 	exempt := limits.NewExemption()

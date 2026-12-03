@@ -128,6 +128,8 @@ type rig struct {
 	alert []string
 	clear []string
 	free  uint64
+	// serveErr makes Serve refuse every set, as the agent does for a message its socket will not carry.
+	serveErr error
 }
 
 type quarantined struct {
@@ -145,10 +147,14 @@ func newRig(t *testing.T, h *hub, tweak ...func(*Config)) *rig {
 func (r *rig) build(tweak ...func(*Config)) {
 	cfg := Config{
 		Dir: r.dir, Source: r.hub,
-		Serve: func(ref *policyv1.CatalogRef, paths []string) {
+		Serve: func(ref *policyv1.CatalogRef, paths []string) error {
 			r.mu.Lock()
+			defer r.mu.Unlock()
+			if r.serveErr != nil {
+				return r.serveErr
+			}
 			r.serve, r.paths = append(r.serve, ref), append(r.paths, paths)
-			r.mu.Unlock()
+			return nil
 		},
 		Quarantine: func(f [32]byte, c reason.Code) {
 			r.mu.Lock()

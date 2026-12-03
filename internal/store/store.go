@@ -57,6 +57,13 @@ const (
 	DirCatalog = "catalog"
 )
 
+// ImageServedFile is the marker in config/ that says dns acknowledged an image at least once. The
+// agent writes it at the first ImageAck. dns reads it at its own start: a node that never served
+// has no image to serve from disk, because Apply makes the first image current before the
+// catalogue gate decides whether dns may have it, and a dns that opened it at start would answer
+// every tenant with no filter until the first set arrives (p6-catalog 11.3, 11.5).
+const ImageServedFile = "image_served"
+
 // File modes. Files dns reads are group-readable; everything else is the
 // agent's alone.
 const (

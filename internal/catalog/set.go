@@ -56,6 +56,7 @@ const (
 	CodePath      = "path"      // dns: a path in the message is not where the agent keeps the file
 	CodePanic     = "panic"
 	CodeFault     = "fault" // reading a mapped file faulted (a failing disk): the file is dropped and fetched again
+	CodeIO        = "io"    // opening, seeking or mapping a file failed for a reason that says nothing about the file (descriptors, memory, permission): nothing is removed
 )
 
 // Error says why a set was not taken. File is the hash of the file at fault, zero when the
@@ -154,6 +155,8 @@ type OpenOptions struct {
 
 	// afterMap is a test seam, called with the path of each table just mapped.
 	afterMap func(path string)
+	// open is a test seam for the open of a file; nil is openRegular.
+	open func(path string) (*os.File, error)
 }
 
 // Open opens every table of ref from dir and builds the set. It runs under recover: whatever
@@ -191,7 +194,7 @@ func Open(dir string, ref *policyv1.CatalogRef, opt OpenOptions) (set *Set, err 
 		cur = h
 		t, ok := opened[h]
 		if !ok {
-			m, merr := mapFile(PathOf(dir, h), tr.Size, opt.VerifyHash, h)
+			m, merr := mapFile(PathOf(dir, h), tr.Size, opt.VerifyHash, h, opt.open)
 			if merr != nil {
 				return nil, merr
 			}
@@ -335,8 +338,10 @@ func serviceHas(t *gtable.Table, wireID uint32, n *names.Name) bool {
 
 // Verify hashes the file at path and checks its size. It reads the file once, through the same
 // no-link, regular-file open that Open uses.
-func Verify(path string, f File) error {
-	m, err := mapFile(path, f.Size, true, f.Hash)
+func Verify(path string, f File) error { return verifyWith(path, f, nil) }
+
+func verifyWith(path string, f File, open func(string) (*os.File, error)) error {
+	m, err := mapFile(path, f.Size, true, f.Hash, open)
 	if err != nil {
 		return err
 	}
