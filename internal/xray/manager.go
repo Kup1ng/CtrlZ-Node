@@ -351,10 +351,15 @@ func (m *Manager) Run(ctx context.Context) {
 		// handshake; a node without the count says so, and (outside a test or lab
 		// build) runs no slot at all.
 		m.opt.Alert.Alert(alert.Alert{Code: "xray_sockets_unbounded", Detail: noSocketsText})
-		if m.socketsMissing() {
-			// Slots that outlived an earlier agent would run with the bound off.
-			m.stopSlots(ctx)
-		}
+	} else {
+		// One count before any slot starts: a count that cannot work is found here, not
+		// 15 s after the first slot began to serve with the bound off (NX-r2-1). A slot
+		// that outlived an earlier agent is judged by the same count.
+		m.checkSockets(ctx, m.opt.Now())
+	}
+	if m.socketsMissing() {
+		// Slots that outlived an earlier agent would run with the bound off.
+		m.stopSlots(ctx)
 	}
 	if m.opt.Guard != nil {
 		go m.watchGuard(ctx)
@@ -383,10 +388,26 @@ func (m *Manager) Run(ctx context.Context) {
 // noSocketsText is what the admin and the log see when the count is missing.
 const noSocketsText = "the socket count of the Xray slots is not running"
 
-// socketsMissing is true when no slot may start: the count of 5.5 rule 2 is not wired
-// and this is not a test or lab build.
+// socketsMissing is true when no slot may run: the count of 5.5 rule 2 is not wired, or
+// it has not worked since the agent started, or it stopped working. A test or lab build
+// (AllowNoSockets) runs without it, also when a wired count fails there.
 func (m *Manager) socketsMissing() bool {
-	return (m.opt.Sockets == nil && !m.opt.AllowNoSockets) || m.stuck.countBroken.Load()
+	if m.opt.AllowNoSockets {
+		return false
+	}
+	return m.opt.Sockets == nil || !m.stuck.countOK.Load()
+}
+
+// stopForMissingCount ends the slots when the count stopped working under them. A
+// running slot with the bound off is what the rule exists to prevent, and a removed or
+// re-keyed config could not be taken out of it while the loop refuses to reconcile.
+// What the slots held stays in the state, and the loop starts them again from it once
+// the count works.
+func (m *Manager) stopForMissingCount(ctx context.Context) {
+	m.stopSlots(ctx)
+	m.slotUp = false
+	m.watch = watchState{} // the stop is no end of the process
+	m.death = nil
 }
 
 // clearNoSocketsRefusals ends the refusals that a broken count caused, so the next step

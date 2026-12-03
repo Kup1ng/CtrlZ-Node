@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os/user"
 	"strconv"
@@ -32,6 +33,8 @@ type KernelSockets struct {
 	uid   uint32
 	haveU bool
 	first map[uint32]time.Time // inode -> when the agent first saw the socket
+	// infoOK is set once a dump has shown tcp_info on a socket the count opened itself.
+	infoOK bool
 }
 
 // NewKernelSockets counts the sockets of the account that both Xray slots run as.
@@ -68,10 +71,24 @@ func (k *KernelSockets) Count(ctx context.Context) (SockCounts, error) {
 	// (the listeners, the proxy and its loopback legs) does not build a large slice every
 	// 5 s in the manager's loop.
 	var all []diagSock
+	// Until tcp_info has been seen once, the dump has to show it on a loopback
+	// connection of the count's own. The sockets of the account prove nothing when no
+	// slot runs yet, and the first slot must not start on a count that cannot see the
+	// byte counters (NX-r2-5).
+	var probe *infoProbe
+	if !k.infoProven() {
+		if probe, err = openInfoProbe(ctx); err != nil {
+			return SockCounts{}, err
+		}
+		defer probe.close()
+	}
 	for _, fam := range []uint8{afInet, afInet6} {
 		if err := dumpTCP(ctx, fam, func(chunk []byte) error {
 			socks, perr := parseDiag(chunk, nil)
 			for _, s := range socks {
+				if probe != nil && probe.sees(s) {
+					probe.seen = true
+				}
 				if !s.counted(uid) {
 					continue
 				}
@@ -82,6 +99,14 @@ func (k *KernelSockets) Count(ctx context.Context) (SockCounts, error) {
 			return SockCounts{}, err
 		}
 	}
+	if probe != nil {
+		if !probe.seen {
+			return SockCounts{}, errors.New("socket count: the dump carries no tcp_info for a connection of the agent's own")
+		}
+		k.mu.Lock()
+		k.infoOK = true
+		k.mu.Unlock()
+	}
 	if err := requireInfo(all); err != nil {
 		return SockCounts{}, err
 	}
@@ -90,6 +115,45 @@ func (k *KernelSockets) Count(ctx context.Context) (SockCounts, error) {
 		now = k.Now()
 	}
 	return k.tally(all, uid, now), nil
+}
+
+func (k *KernelSockets) infoProven() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.infoOK
+}
+
+// infoProbe is a loopback TCP connection that the count opens for itself, so that the
+// dump has an ESTABLISHED socket to show tcp_info on whatever else the host does.
+type infoProbe struct {
+	ln   net.Listener
+	conn net.Conn
+	port uint16
+	seen bool
+}
+
+func openInfoProbe(ctx context.Context) (*infoProbe, error) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("socket count: tcp_info probe: %w", err)
+	}
+	// The connection completes against the listen backlog, with no Accept.
+	c, err := (&net.Dialer{}).DialContext(ctx, "tcp4", ln.Addr().String())
+	if err != nil {
+		ln.Close()
+		return nil, fmt.Errorf("socket count: tcp_info probe: %w", err)
+	}
+	return &infoProbe{ln: ln, conn: c, port: uint16(ln.Addr().(*net.TCPAddr).Port)}, nil
+}
+
+func (p *infoProbe) close() {
+	p.conn.Close()
+	p.ln.Close()
+}
+
+// sees is true for the client side of the probe: its remote is the listener's port.
+func (p *infoProbe) sees(s diagSock) bool {
+	return s.known && s.state == tcpEstablished && s.remote.Port() == p.port && s.remote.Addr().IsLoopback()
 }
 
 func (k *KernelSockets) lookupUID() (uint32, error) {

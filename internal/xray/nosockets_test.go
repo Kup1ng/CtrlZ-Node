@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"encoding/hex"
 	"errors"
 	"testing"
 	"time"
@@ -76,4 +77,87 @@ func TestBrokenSocketCountIsAsGoodAsMissing(t *testing.T) {
 
 	r.sockets.fail(nil)
 	r.waitState(2, kApplied)
+}
+
+// NX-r2-1: a count that has never worked starts no slot. The first slot used to start
+// while the count was still "fine" and ran with the bound off for as long as it lived.
+func TestNoSlotStartsWhenTheCountNeverWorks(t *testing.T) {
+	r := newRig(t, nil)
+	r.sockets.fail(errors.New("netlink refused"))
+	r.start()
+	r.config(xc(1, 7, 1, vless("198.51.100.7")))
+	r.waitState(1, kRefused)
+	r.eventually("the alert", func() bool { return r.alerts.Count("xray_sockets_unbounded") >= 1 })
+	time.Sleep(300 * time.Millisecond) // many counts and ticks: nothing may start
+	if r.units.get("a").active || r.units.get("b").active {
+		t.Fatal("a slot started although no count ever worked")
+	}
+	if n := len(r.ctl.ops(sock.OpAddOut)); n != 0 {
+		t.Fatalf("%d control calls with no slot", n)
+	}
+	// The first count that works starts it.
+	r.sockets.fail(nil)
+	r.waitState(1, kApplied)
+}
+
+// NX-r2-4 and NX-r2-5: a count that stops working stops the slots, so a config that is
+// removed meanwhile does not keep its credential in a running process nor stay published
+// as healthy. It is gone once the count works and the slot starts again.
+func TestBrokenCountStopsTheSlotsAndARemovedConfigDoesNotSurvive(t *testing.T) {
+	r := newRig(t, nil)
+	r.start()
+	r.config(xc(1, 7, 1, vless("198.51.100.7")), xc(2, 8, 1, vless("198.51.100.8")))
+	r.waitState(1, kApplied)
+	r.waitState(2, kApplied)
+	r.eventually("healthy", func() bool { return r.healthyConfigs() == 2 })
+
+	r.sockets.fail(errors.New("netlink refused"))
+	r.eventually("the slots are stopped", func() bool { return !r.units.get("a").active && !r.units.get("b").active })
+	r.eventually("nothing is published as healthy", func() bool {
+		l := r.locs()
+		return l != nil && !l.Guard && r.healthyConfigs() == 0
+	})
+
+	r.config(xc(2, 8, 1, vless("198.51.100.8"))) // config 1 is removed meanwhile
+	r.sockets.fail(nil)
+	r.eventually("config 2 runs again", func() bool { return r.healthyConfigs() == 1 })
+	if r.runningRec(hex.EncodeToString(cid(1))) != nil {
+		t.Fatal("the removed config is still in the running set")
+	}
+	if l := r.locs(); len(l.Configs) != 1 {
+		t.Fatalf("published configs: %d", len(l.Configs))
+	}
+}
+
+// A slot that outlived an earlier agent is stopped when the count of this agent does not
+// work, though it is wired.
+func TestSlotLeftRunningIsStoppedWhenTheCountFailsAtStart(t *testing.T) {
+	r := newRig(t, nil)
+	r.start()
+	r.config(xc(1, 7, 1, vless("198.51.100.7")))
+	r.waitState(1, kApplied)
+	r.stop()
+	r.sockets.fail(errors.New("netlink refused"))
+	r.m = New(r.opts)
+	r.start()
+	r.eventually("the slot is stopped", func() bool { return !r.units.get("a").active && !r.units.get("b").active })
+}
+
+// NX-r2-3: a lab or test build that is wired with a count that fails still runs its
+// slots, as AllowNoSockets says.
+func TestAllowNoSocketsHoldsWithAFailingCount(t *testing.T) {
+	r := newRig(t, nil)
+	r.opts.AllowNoSockets = true
+	r.sockets.fail(errors.New("account ctrlz-xray: unknown"))
+	r.m = New(r.opts)
+	r.start()
+	r.config(xc(1, 7, 1, vless("198.51.100.7")))
+	r.waitState(1, kApplied)
+	time.Sleep(200 * time.Millisecond) // past three failed counts
+	if k, _ := r.stateOf(1); k != kApplied {
+		t.Fatalf("state %v after the count failed", k)
+	}
+	if !r.units.get(r.activeSlot()).active {
+		t.Fatal("the slot was stopped")
+	}
 }

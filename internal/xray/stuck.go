@@ -68,9 +68,12 @@ type stuckState struct {
 	allRebuild bool
 	lastCount  time.Time
 	countFails int
-	// countBroken is set once the count failed countFailLimit times in a row. Only the
+	// countOK is true from the first count that worked until the count has failed
+	// countFailLimit times in a row. It starts false: no slot starts before one count
+	// has worked since the agent started (NX-r2-1), and a count that stops working
+	// stops the slots (NX-r2-5), exactly as a count that is not wired does. Only the
 	// manager's loop writes it; an atomic so a test may look from outside.
-	countBroken atomic.Bool
+	countOK     atomic.Bool
 	rebuildNote map[string]bool
 }
 
@@ -210,21 +213,24 @@ func (m *Manager) checkSockets(ctx context.Context, now time.Time) {
 	c, err := m.opt.Sockets.Count(ctx)
 	if err != nil {
 		// A count that cannot produce a result leaves the bound off exactly as a missing
-		// one does, so after countFailLimit failures in a row it is treated the same: no
-		// slot starts and the wanted configs are refused (socketsMissing), instead of
-		// slots running unbounded behind one alert line.
+		// one does, so it is treated the same: after countFailLimit failures in a row the
+		// slots are stopped and the wanted configs are refused (socketsMissing), instead
+		// of slots running unbounded behind one alert line.
 		if s.countFails++; s.countFails == countFailLimit {
-			s.countBroken.Store(true)
+			s.countOK.Store(false)
 			if m.opt.Alert != nil {
 				m.opt.Alert.Alert(alert.Alert{Code: "xray_sockets_unbounded", Detail: "the socket count of the Xray slots keeps failing"})
+			}
+			if m.socketsMissing() {
+				m.stopForMissingCount(ctx)
 			}
 			m.nudge() // reconcile now, so the configs that run no slot say why
 		}
 		return
 	}
 	s.countFails = 0
-	if s.countBroken.Swap(false) {
-		// The count works again: the refusals it caused end, and the loop starts what
+	if !s.countOK.Swap(true) {
+		// The count works (again): the refusals it caused end, and the loop starts what
 		// they held back.
 		m.clearNoSocketsRefusals()
 		m.nudge()

@@ -180,3 +180,37 @@ func TestKernelSocketsCountedFilter(t *testing.T) {
 		}
 	}
 }
+
+// The probe is seen only on its own client socket: ESTABLISHED, loopback, remote port
+// the listener's, with tcp_info. A socket without the info does not prove the extension.
+func TestInfoProbeSeesOnlyItsOwnSocketWithInfo(t *testing.T) {
+	p := &infoProbe{port: 40000}
+	mk := func(addr string, port uint16, state uint8, known bool) diagSock {
+		return diagSock{state: state, remote: netip.AddrPortFrom(netip.MustParseAddr(addr), port), known: known}
+	}
+	if !p.sees(mk("127.0.0.1", 40000, tcpEstablished, true)) {
+		t.Error("the probe's own socket is not seen")
+	}
+	for name, s := range map[string]diagSock{
+		"no tcp_info":  mk("127.0.0.1", 40000, tcpEstablished, false),
+		"other port":   mk("127.0.0.1", 40001, tcpEstablished, true),
+		"not loopback": mk("198.51.100.7", 40000, tcpEstablished, true),
+		"not estab":    mk("127.0.0.1", 40000, 8, true),
+	} {
+		if p.sees(s) {
+			t.Errorf("%s was taken for the probe", name)
+		}
+	}
+}
+
+// The probe opens a real loopback connection and closes it again.
+func TestOpenInfoProbe(t *testing.T) {
+	p, err := openInfoProbe(context.Background())
+	if err != nil {
+		t.Skipf("no loopback here: %v", err)
+	}
+	defer p.close()
+	if p.port == 0 {
+		t.Fatal("no port")
+	}
+}

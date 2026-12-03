@@ -49,7 +49,8 @@ func xrayOptions(cfg *agent.Config) xray.Options {
 		Prober:   xray.SocksProber{},
 		// 5.5 rule 2 is the only bound on the sockets of a silent TLS or REALITY
 		// handshake, so the production manager always carries the kernel count and
-		// refuses to start a slot without it. Only a lab build may run without.
+		// refuses to run a slot until one count has worked and stops them when it stops
+		// working. Only a lab build (AllowNoSockets, also with a failing count) runs without.
 		Sockets:        xray.NewKernelSockets(),
 		AllowNoSockets: labroot.Lab,
 		Guard:          cfg.NftGuard,
