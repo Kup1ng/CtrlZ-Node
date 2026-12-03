@@ -82,6 +82,14 @@ func (c *Config) RunProxyBlock(ctx context.Context, m *marker) *ProxyBlockReport
 	after := c.pbSnapshot(ctx, "restored")
 
 	rep := &ProxyBlockReport{ProxyDark: true, DNSUnchanged: true}
+	// "Dark while dropped" proves the drop only when every proxy port answered before it.
+	for _, pc := range before.phase.Proxy {
+		if pc.Outcome != KindOK {
+			rep.ProxyDark = false
+			rep.Notes = append(rep.Notes, "PROXY_IP did not answer on every proxy port before the drop: proxy_dark_while_dropped is false because the drop was not measured")
+			break
+		}
+	}
 	for _, s := range []*pbSnap{&during, &after} {
 		for i := range s.phase.DNS {
 			cell := &s.phase.DNS[i]

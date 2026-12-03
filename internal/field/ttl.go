@@ -275,11 +275,23 @@ func tickLoop(ctx context.Context, f func(context.Context) (string, int)) []samp
 	return out
 }
 
+// hostOf is the Endpoint host name a protocol connects to. --dot-name and --doq-name
+// may differ from the DoH name, and a client of that protocol resolves its own host.
+func (c *Config) hostOf(p Proto) string {
+	switch p {
+	case DoT:
+		return c.DoTName
+	case DoQ:
+		return c.DoQName
+	}
+	return c.DoHName
+}
+
 // reconnectTick is a client that resolves the host name with the system resolver and
 // asks the address it got: what a client does after its connection dies.
 func (c *Config) reconnectTick(ctx context.Context, q *Querier, p Proto) string {
 	lctx, cancel := context.WithTimeout(ctx, c.Timeout)
-	a, err := c.Lookup(lctx, c.DoHName)
+	a, err := c.Lookup(lctx, c.hostOf(p))
 	cancel()
 	if err != nil {
 		return "fail:lookup_" + classify(err)

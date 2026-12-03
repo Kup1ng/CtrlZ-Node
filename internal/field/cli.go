@@ -55,7 +55,7 @@ func Main(args []string, stdin io.Reader, stderr io.Writer) int {
 		return ExitLeak
 	}
 	if err := WriteFile(out, data); err != nil {
-		fmt.Fprintln(stderr, "ctrlz-field: the report file could not be written")
+		fmt.Fprintf(stderr, "ctrlz-field: the report file could not be written: %v\n", err)
 		return ExitWrite
 	}
 	fmt.Fprintf(stderr, "report written: %s\n", out)

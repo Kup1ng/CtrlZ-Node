@@ -12,6 +12,11 @@ import (
 // does not exist, or an Endpoint name whose first label is also a report label
 // ("resolver1", "system"), would otherwise cost the whole run (exit 4 or 3 after it).
 func (c *Config) Preflight(out string) error {
+	// A directory as --out passes the temp file check below and fails only at the
+	// final rename, after the whole run.
+	if st, err := os.Stat(out); err == nil && st.IsDir() {
+		return fmt.Errorf("preflight: --out is a directory")
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(out), ".ctrlz-field-check-*")
 	if err != nil {
 		return fmt.Errorf("preflight: %w", err)

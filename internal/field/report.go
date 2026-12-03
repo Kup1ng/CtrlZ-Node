@@ -98,8 +98,8 @@ func WriteFile(path string, data []byte) error {
 		return fmt.Errorf("write report: %w", err)
 	}
 	if err := os.Rename(name, path); err != nil {
-		os.Remove(name)
-		return fmt.Errorf("write report: %w", err)
+		// The run is over and cannot be repeated cheaply: keep the data where it is.
+		return fmt.Errorf("write report: could not rename to the target; the data is kept in %s: %w", name, err)
 	}
 	return nil
 }

@@ -257,6 +257,11 @@ func (c *Config) Secrets() []string {
 			if id := strings.TrimSuffix(first, "-client"); len(id) >= 6 {
 				s = append(s, id)
 			}
+			// A client name is <26-char resolver id>-<client slug> (shared-contract
+			// 3.2), whatever the slug is: the bare id never appears either.
+			if len(first) > 26 && first[26] == '-' {
+				s = append(s, first[:26])
+			}
 		}
 	}
 	if c.DoHPath != "" && c.DoHPath != DefaultDoHPath {
