@@ -17,6 +17,19 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/storetest"
 )
 
+// countDNS is how many messages of a type dns received.
+func (l *lab) countDNS(typ string) int {
+	l.dnsMu.Lock()
+	defer l.dnsMu.Unlock()
+	n := 0
+	for _, m := range l.dnsMsgs {
+		if m.Type == typ {
+			n++
+		}
+	}
+	return n
+}
+
 // index of the first message of a type that dns received, or -1.
 func (l *lab) firstDNS(typ string) int {
 	l.dnsMu.Lock()
@@ -47,9 +60,10 @@ func TestCatalogIsFetchedServedBeforeTheImageAndAcked(t *testing.T) {
 	_ = s.Send(headNotice(1))
 
 	l.waitDNS("the set at dns", func() bool { return l.lastDNS(sock.TypeCatalog) != nil })
-	l.waitDNS("the image at dns", func() bool { return l.lastDNS(sock.TypeImage) != nil })
-	if c, i := l.firstDNS(sock.TypeCatalog), l.firstDNS(sock.TypeImage); c < 0 || i < c {
-		t.Fatalf("the image (%d) reached dns before the set (%d)", i, c)
+	// The first image goes when dns acknowledges the set, and not when the set is sent (N1C-r2-5).
+	time.Sleep(time.Second)
+	if l.lastDNS(sock.TypeImage) != nil {
+		t.Fatal("the first image went before dns acknowledged the set")
 	}
 	m := l.lastDNS(sock.TypeCatalog).Catalog
 	ref := &policyv1.CatalogRef{}
@@ -76,12 +90,20 @@ func TestCatalogIsFetchedServedBeforeTheImageAndAcked(t *testing.T) {
 	}
 	l.dnsCl.Send(&sock.Msg{Type: sock.TypeCatalogAck, CatalogAck: &sock.CatalogAck{Version: 3}})
 	eventually(t, "catalog_version in the Heartbeat", func() bool { return lastHB(s).CatalogVersion == 3 })
+	l.waitDNS("the image at dns", func() bool { return l.lastDNS(sock.TypeImage) != nil })
+	if c, i := l.firstDNS(sock.TypeCatalog), l.firstDNS(sock.TypeImage); c < 0 || i < c {
+		t.Fatalf("the image (%d) reached dns before the set (%d)", i, c)
+	}
 
 	// A restart: the stored set is checked and served before the image, and nothing is fetched.
 	l.hub.Script(func(h *fakehub.Hub) { h.Blobs = map[[32]byte][]byte{} })
 	l.restart()
 	l.attachDNS()
-	l.waitDNS("set and image after the restart", func() bool { return l.lastDNS(sock.TypeCatalog) != nil && l.lastDNS(sock.TypeImage) != nil })
+	l.waitDNS("the set after the restart", func() bool { return l.lastDNS(sock.TypeCatalog) != nil })
+	// The marker of the first acknowledged image was never written (dns sent no ImageAck), so the first
+	// image is still behind the set's ack.
+	l.dnsCl.Send(&sock.Msg{Type: sock.TypeCatalogAck, CatalogAck: &sock.CatalogAck{Version: 3}})
+	l.waitDNS("the image after the restart", func() bool { return l.lastDNS(sock.TypeImage) != nil })
 	if c, i := l.firstDNS(sock.TypeCatalog), l.firstDNS(sock.TypeImage); c < 0 || i < c {
 		t.Fatalf("after a restart the image (%d) came before the set (%d)", i, c)
 	}
@@ -135,9 +157,9 @@ func TestARestartWhileTheFirstImageIsHeldHoldsItAgain(t *testing.T) {
 	for h, b := range w.Files {
 		l.hub.SetBlob(h, b)
 	}
-	eventuallyWithin(t, 60*time.Second, "the set and the image", func() bool {
-		return l.lastDNS(sock.TypeCatalog) != nil && l.lastDNS(sock.TypeImage) != nil
-	})
+	eventuallyWithin(t, 60*time.Second, "the set", func() bool { return l.lastDNS(sock.TypeCatalog) != nil })
+	l.dnsCl.Send(&sock.Msg{Type: sock.TypeCatalogAck, CatalogAck: &sock.CatalogAck{Version: 5}})
+	eventuallyWithin(t, 60*time.Second, "the image", func() bool { return l.lastDNS(sock.TypeImage) != nil })
 	if c, i := l.firstDNS(sock.TypeCatalog), l.firstDNS(sock.TypeImage); c < 0 || i < c {
 		t.Fatalf("the image (%d) came before the set (%d)", i, c)
 	}
@@ -174,4 +196,32 @@ func TestAnEstablishedNodeIsNeverHeldAfterARestartThatLostItsSet(t *testing.T) {
 	l.start()
 	l.attachDNS()
 	l.waitDNS("the image after a restart with no stored set", func() bool { return l.lastDNS(sock.TypeImage) != nil })
+}
+
+// N1C-r2-5: a set dns refuses for a reason of its own host does not release the first image, and is
+// sent again by the sweep; the image goes when dns takes it. A reason that is about the set itself
+// (here "set") is not retried.
+func TestASetDNSRefusesForItsHostIsSentAgainAndHoldsTheImage(t *testing.T) {
+	l := newLab(t, func(l *lab) { l.cfg.FirstSetWait = time.Hour })
+	w := catalogtest.New(t, 7, 1)
+	for h, b := range w.Files {
+		l.hub.SetBlob(h, b)
+	}
+	b1 := storetest.Blob(t, "a.example.com")
+	l.addEntry([][]byte{b1}, &policyv1.ConfigEntry{PutEndpoints: []*policyv1.EndpointRecord{storetest.Endpoint(1, b1)}, Catalog: w.Ref})
+	l.start()
+	l.attachDNS()
+	s := l.session()
+	_ = s.Send(serverTime())
+	_ = s.Send(headNotice(1))
+	l.waitDNS("the set at dns", func() bool { return l.countDNS(sock.TypeCatalog) == 1 })
+
+	l.dnsCl.Send(&sock.Msg{Type: sock.TypeCatalogAck, CatalogAck: &sock.CatalogAck{Version: 7, Err: "io"}})
+	// The sweep ticks every 5 s and the first wait is 1 s.
+	eventuallyWithin(t, 30*time.Second, "the set sent again", func() bool { return l.countDNS(sock.TypeCatalog) == 2 })
+	if l.lastDNS(sock.TypeImage) != nil {
+		t.Fatal("a set dns refused released the first image")
+	}
+	l.dnsCl.Send(&sock.Msg{Type: sock.TypeCatalogAck, CatalogAck: &sock.CatalogAck{Version: 7}})
+	l.waitDNS("the image once dns took the set", func() bool { return l.lastDNS(sock.TypeImage) != nil })
 }

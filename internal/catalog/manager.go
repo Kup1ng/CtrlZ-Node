@@ -482,6 +482,11 @@ func (m *Manager) noteIO(err error) {
 		m.mu.Lock()
 		m.ioFault = true
 		m.mu.Unlock()
+		// A fault that lasts (a wrong owner or mode after a restore, a memory limit) removes nothing and
+		// fetches nothing, so nothing else would tell the operator that the node cannot take a new set.
+		// catalog_fetch is cleared by the pass that serves a set, like every other reason a fetch does
+		// not finish.
+		m.cfg.Alert(AlertFetch, "catalogue files could not be read")
 	}
 }
 

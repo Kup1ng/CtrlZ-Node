@@ -42,7 +42,9 @@ func (a *Agent) newCatalogManager() *catalog.Manager {
 }
 
 // serveCatalog hands a set the manager judged usable to dns. The message is a state slot, so a dns
-// that restarts gets it again before the image. After it the first image may go (imageGate).
+// that restarts gets it again before the image. The first image goes only when dns acknowledges the
+// set (onCatalogAck): a set dns could not open must not release an image that would then answer
+// every filter with no match.
 //
 // The socket refuses a message with more than MaxCatalogPaths paths or a reference over MaxCatalogRef,
 // which wire.ValidateCatalog does not bound. Publish would drop such a message without a word, and
@@ -59,7 +61,6 @@ func (a *Agent) serveCatalog(ref *policyv1.CatalogRef, paths []string) error {
 		return err
 	}
 	a.publish("catalog", m)
-	a.releaseImageGate()
 	return nil
 }
 
@@ -79,10 +80,47 @@ func (a *Agent) reportCatalogBlob(file [32]byte, code reason.Code) {
 func (a *Agent) onCatalogAck(version uint64, errCode string) {
 	if errCode == "" {
 		a.catAcked.Store(version)
+		a.catRetries.Store(0)
+		a.catRetryAt.Store(0)
 		alert.Clear(a.al, alert.CatalogDNSRefused)
+		// dns has a set, so the first image may follow it on the socket. This runs on the socket's
+		// reader, which must not wait on the disk (the held image is read from it), so the release
+		// is its own goroutine, and only for the ack that opens the gate.
+		if !a.catGateOpen.Load() {
+			go a.releaseImageGate()
+		}
 		return
 	}
 	a.al.Alert(alert.Alert{Code: alert.CatalogDNSRefused, Detail: "dns did not take a catalogue set (" + errCode + ")"})
+	switch errCode {
+	case catalog.CodeIO, catalog.CodeFault, catalog.CodeMissing:
+		// A reason of dns's host (descriptors, memory, a failing disk), which the manager cannot see
+		// and which may pass. The agent does not send an identical message twice, so without this the
+		// set is never offered again; retry with the manager's backoff, 1 s to 5 min.
+		n := min(a.catRetries.Add(1)-1, 20)
+		wait := catalog.BackoffMin << n
+		if wait > catalog.BackoffMax || wait <= 0 {
+			wait = catalog.BackoffMax
+		}
+		a.catRetryAt.Store(a.now().Add(wait).UnixNano())
+	}
+}
+
+// catalogRetryTick is run on the sweep's tick: it sends the set in use to dns again when dns refused
+// it for a reason of its own host and the wait is over.
+func (a *Agent) catalogRetryTick() {
+	at := a.catRetryAt.Load()
+	if at == 0 || a.now().UnixNano() < at || a.cat == nil || !a.catRetryAt.CompareAndSwap(at, 0) {
+		return
+	}
+	ref := a.cat.Serving()
+	if ref == nil {
+		return
+	}
+	a.mu.Lock()
+	delete(a.lastPub, "catalog")
+	a.mu.Unlock()
+	_ = a.serveCatalog(ref, catalog.Paths(a.root.Path(store.DirCatalog), ref))
 }
 
 // ---- the first image waits for the first set

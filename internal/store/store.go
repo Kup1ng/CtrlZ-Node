@@ -64,6 +64,12 @@ const (
 // every tenant with no filter until the first set arrives (p6-catalog 11.3, 11.5).
 const ImageServedFile = "image_served"
 
+// GateEraFile is the marker in config/ that says the agent of a build with the first-image gate has
+// run on this node before. A node that has no such marker and already has an image on disk was
+// installed by an older build, whose dns served that image at once: the agent writes ImageServedFile
+// for it, so the upgrade does not hold an established node for FirstSetWait (p6-catalog 11.5).
+const GateEraFile = "catalog_gate"
+
 // File modes. Files dns reads are group-readable; everything else is the
 // agent's alone.
 const (

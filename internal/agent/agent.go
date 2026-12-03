@@ -203,6 +203,10 @@ type Agent struct {
 	// the first image runs from there and not from the start of the agent, because a node may wait
 	// a long time for its first entry.
 	catWantedAt atomic.Int64
+	// catRetryAt is when the sweep sends the set again after dns refused it for a reason of its host
+	// (unix nanoseconds, 0 for none); catRetries counts the refusals in a row, for the backoff.
+	catRetryAt atomic.Int64
+	catRetries atomic.Int32
 	// imageServed is set when this node has served an image: in this run when one was handed to dns, and
 	// across restarts through the marker file (imageServedPath) that the first ImageAck writes. An image
 	// on disk proves nothing (Apply writes it before the gate decides, so a held first image is on disk
@@ -331,6 +335,7 @@ func New(cfg Config) (*Agent, error) {
 	a.root = root
 	a.fsw = w
 	a.loadImageServed()
+	a.markEstablishedNode()
 	a.ncs = nodecfg.New(root.Path(store.DirConfig), w)
 	// A certificate whose CN is no node id would leave self as sixteen zero bytes: the
 	// node would not know itself in the PairTable and would probe its own address as a

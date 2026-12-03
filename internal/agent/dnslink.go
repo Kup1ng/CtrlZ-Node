@@ -363,6 +363,7 @@ func (a *Agent) sweepLoop(ctx context.Context) {
 		}
 		a.dropAppliedRevocations()
 		a.gateTick()
+		a.catalogRetryTick()
 		a.alertStaleBundles()
 		now := a.hubNow()
 		a.mu.Lock()
@@ -472,6 +473,27 @@ func (a *Agent) loadImageServed() {
 		a.imageServed.Store(true)
 		a.imageMarked.Store(true)
 	}
+}
+
+// markEstablishedNode runs once, at the first start of a build that has the gate. A node with an
+// image on disk and no gate marker was installed by an older build, whose dns served that image from
+// the start; without the marker file it would be taken for a new node, dns would start with no image
+// and the agent would hold the next one for up to FirstSetWait while a 400 MB set is fetched. A new
+// node has no image yet at its first start (Apply writes it later), so it is never promoted here,
+// and the gate marker keeps every later start from promoting a held first image.
+func (a *Agent) markEstablishedNode() {
+	era := filepath.Join(a.root.Path(store.DirConfig), store.GateEraFile)
+	if _, err := os.Stat(era); err == nil {
+		return
+	}
+	if !a.imageServed.Load() && a.currentImage() != "" {
+		if a.fsw.WriteFile(a.imageServedPath(), []byte("1\n"), 0o640) != nil {
+			return // the next start tries again, and the gate marker is not written
+		}
+		a.imageServed.Store(true)
+		a.imageMarked.Store(true)
+	}
+	_ = a.fsw.WriteFile(era, []byte("1\n"), 0o640)
 }
 
 // markImageServed runs on the socket's reader at each ImageAck: it only flips flags and wakes the

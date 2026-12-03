@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -9,7 +10,10 @@ import (
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/alert"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
+	"github.com/Kup1ng/CtrlZ-Node/internal/catalog"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store"
+	"github.com/Kup1ng/CtrlZ-Node/internal/store/fsx"
+	"github.com/Kup1ng/CtrlZ-Node/internal/store/image"
 )
 
 func gateAgent(t *testing.T, now *time.Time) *Agent {
@@ -73,6 +77,34 @@ func TestTheFirstImageWaitsForTheFirstSetOnlyWhenThereIsOneToWaitFor(t *testing.
 	now = t0.Add(2 * time.Second)
 	if !a.imageGateOpen() {
 		t.Fatal("Config.FirstSetWait was not used")
+	}
+}
+
+// N1C-r2-5: a refusal for a reason of dns's host is retried with the manager's backoff; one that is about
+// the set is not.
+func TestAHostFaultAtDNSSchedulesAResendWithABackoff(t *testing.T) {
+	t0 := time.Unix(1_000_000, 0)
+	now := t0
+	a := gateAgent(t, &now)
+	a.onCatalogAck(1, "set")
+	if a.catRetryAt.Load() != 0 {
+		t.Fatal("a refusal about the set itself was scheduled to be retried")
+	}
+	for i, want := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second} {
+		a.onCatalogAck(1, "io")
+		if got := time.Duration(a.catRetryAt.Load() - now.UnixNano()); got != want {
+			t.Fatalf("refusal %d: retry in %v, want %v", i+1, got, want)
+		}
+	}
+	for i := 0; i < 30; i++ {
+		a.onCatalogAck(1, "fault")
+	}
+	if got := time.Duration(a.catRetryAt.Load() - now.UnixNano()); got != catalog.BackoffMax {
+		t.Fatalf("the backoff is %v, want the cap %v", got, catalog.BackoffMax)
+	}
+	a.onCatalogAck(1, "")
+	if a.catRetryAt.Load() != 0 || a.catRetries.Load() != 0 {
+		t.Fatal("a good ack did not end the retries")
 	}
 }
 
@@ -183,7 +215,75 @@ func TestAMessageTheSocketRefusesIsAnErrorAndLeavesTheGateShut(t *testing.T) {
 	if err := a.serveCatalog(ref, []string{"/var/lib/ctrlz/catalog/x"}); err != nil {
 		t.Fatalf("a message that fits was refused: %v", err)
 	}
+	// N1C-r2-5: handing the set over is not enough, dns must take it.
+	if a.catGateOpen.Load() {
+		t.Fatal("the gate opened before dns acknowledged the set")
+	}
+	a.onCatalogAck(1, "io")
+	if a.catGateOpen.Load() {
+		t.Fatal("a set dns refused opened the gate")
+	}
+	a.onCatalogAck(1, "")
+	// The release runs in its own goroutine, off the socket's reader.
+	for i := 0; i < 200 && !a.catGateOpen.Load(); i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if !a.catGateOpen.Load() {
-		t.Fatal("the gate stayed shut after the set was handed over")
+		t.Fatal("the gate stayed shut after dns took the set")
+	}
+}
+
+// N1C-r2-2: a node installed by a build that had no marker already has an image on disk at the first
+// start of this build, and is established; a new node has none, and a held first image is never
+// promoted by a later restart.
+func TestAnImageOnDiskAtTheFirstStartOfTheGateBuildMakesTheNodeEstablished(t *testing.T) {
+	t0 := time.Unix(1_000_000, 0)
+	now := t0
+	a := gateAgent(t, &now)
+	a.fsw = &fsx.Writer{}
+	imgs := a.root.Path(store.DirImage)
+	if err := os.MkdirAll(filepath.Join(imgs, "img-1"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("img-1", filepath.Join(imgs, image.CurrentLink)); err != nil {
+		t.Skipf("no symlinks on this host: %v", err)
+	}
+	a.markEstablishedNode()
+	if !a.imageServed.Load() {
+		t.Fatal("a node with an image and no gate marker was not taken for established")
+	}
+	if _, err := os.Stat(a.imageServedPath()); err != nil {
+		t.Fatalf("the image marker was not written: %v", err)
+	}
+	a.catalogWanted(&policyv1.CatalogRef{})
+	if !a.imageGateOpen() {
+		t.Fatal("an upgraded node was held for its first set")
+	}
+
+	// A later start, now with the gate marker: an image that was held (never acknowledged) is not promoted.
+	if err := os.Remove(a.imageServedPath()); err != nil {
+		t.Fatal(err)
+	}
+	b := gateAgent(t, &now)
+	b.root, b.fsw = a.root, a.fsw
+	b.markEstablishedNode()
+	if b.imageServed.Load() {
+		t.Fatal("a held first image was promoted at a later start")
+	}
+}
+
+// A new node has no image at its first start: it is not promoted, and the marker is written so a
+// restart while its first image is held does not promote it either.
+func TestANewNodeIsNotPromotedAtItsFirstStart(t *testing.T) {
+	t0 := time.Unix(1_000_000, 0)
+	now := t0
+	a := gateAgent(t, &now)
+	a.fsw = &fsx.Writer{}
+	a.markEstablishedNode()
+	if a.imageServed.Load() {
+		t.Fatal("a node with no image was taken for established")
+	}
+	if _, err := os.Stat(filepath.Join(a.root.Path(store.DirConfig), store.GateEraFile)); err != nil {
+		t.Fatalf("the gate marker was not written: %v", err)
 	}
 }
