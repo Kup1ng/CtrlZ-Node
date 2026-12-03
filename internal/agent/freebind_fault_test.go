@@ -3,11 +3,13 @@ package agent
 import (
 	"net/netip"
 	"testing"
+	"time"
 
 	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/alert"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/conf"
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
 )
 
 const freeFault = hubv1.NodeFault_NODE_FAULT_FREE_BIND_FAILED
@@ -105,5 +107,29 @@ func TestFreeBindFaultEndsWhenTheConfigRemovesFreeIP(t *testing.T) {
 	a.noteFreeBind(true) // dns still says failed, for one more round
 	if heartbeatHas(a) {
 		t.Fatal("the fault stays for an address the config no longer holds")
+	}
+}
+
+// dns gone means nothing reports the bind any more: the last "failed" must not stay
+// in the Heartbeat (D3N-r1-1). A reconnect that is not the last connection (dns
+// replaced by a newer one) never calls Connected(false), so only the end is tested.
+func TestFreeBindFaultEndsWhenDNSDisconnectsUnit(t *testing.T) {
+	a, al := freeBindAgent(netip.MustParseAddr("203.0.116.4"))
+	a.now = time.Now
+	h := a.sockHandlers()
+	h.Stats(sock.Stats{FreeBindFailed: true})
+	if !heartbeatHas(a) {
+		t.Fatal("the fault is not set")
+	}
+	h.Connected(true)
+	if !heartbeatHas(a) {
+		t.Fatal("a connection coming up cleared the fault")
+	}
+	h.Connected(false)
+	if heartbeatHas(a) {
+		t.Fatal("the fault stays after dns disconnected")
+	}
+	if n := al.Cleared(alert.FreeBindFailed); n != 1 {
+		t.Errorf("the alert was ended %d times", n)
 	}
 }

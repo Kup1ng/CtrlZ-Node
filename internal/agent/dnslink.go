@@ -335,6 +335,11 @@ func (a *Agent) publishTableAndFacts() {
 // (D83 choice 2). A node with no FREE_IP configured has nothing to fail, so a stale
 // "failed" from dns, seen while the address is being removed, never sets it.
 //
+// Rollout order: this is the first code that sends fault value 10. A hub on shared
+// older than 1.13.0 rejects the whole Heartbeat that carries it and counts it as
+// invalid, so the panel on shared 1.13.0 or newer goes out before any node with this
+// code (see Faults.Set).
+//
 // The fault is written on every stats message and not only on a change, so it
 // follows the condition and no flag of its own: dns repeats its state every 5 s, and a
 // restarted agent sets the fault again with the first message while the bind fails.
@@ -443,7 +448,15 @@ func (a *Agent) sockHandlers() sock.Handlers {
 			}
 			a.ctl.Outside(m)
 		},
-		Message:   a.cfg.DNS.dispatch,
-		Connected: func(bool) { a.pokeTable() },
+		Message: a.cfg.DNS.dispatch,
+		Connected: func(up bool) {
+			// With dns gone nothing reports the FREE_IP bind any more, and its last
+			// "failed" would stay in every Heartbeat until dns came back. A dead
+			// dns is the node's own fault to report, not a stale free-path one.
+			if !up {
+				a.noteFreeBind(false)
+			}
+			a.pokeTable()
+		},
 	}
 }

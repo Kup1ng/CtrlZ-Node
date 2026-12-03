@@ -30,3 +30,16 @@ func TestFreeBindFaultReachesTheHeartbeat(t *testing.T) {
 	l.dnsCl.Send(&sock.Msg{Type: sock.TypeStats, Stats: &sock.Stats{QPS: 2}})
 	eventually(t, "free_bind_failed gone from the Heartbeat", func() bool { return !hasFreeFault(lastHB(s)) })
 }
+
+// The last "failed" must not outlive the dns process that said it (D3N-r1-1).
+func TestFreeBindFaultEndsWhenDNSDisconnects(t *testing.T) {
+	free := netip.MustParseAddr("10.0.0.6")
+	l := newLab(t, func(l *lab) { l.cfg.Conf.FreeBindIP, l.cfg.Conf.FreeAdvertisedIP = free, free })
+	l.start()
+	l.attachDNS()
+	s := l.session()
+	l.dnsCl.Send(&sock.Msg{Type: sock.TypeStats, Stats: &sock.Stats{QPS: 1, FreeBindFailed: true}})
+	eventually(t, "free_bind_failed in the Heartbeat", func() bool { return hasFreeFault(lastHB(s)) })
+	l.dnsStop()
+	eventually(t, "free_bind_failed gone after dns disconnected", func() bool { return !hasFreeFault(lastHB(s)) })
+}
