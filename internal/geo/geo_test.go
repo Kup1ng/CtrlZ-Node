@@ -95,10 +95,10 @@ func newGeo(t *testing.T) (*Geo, *retired) {
 	g, r := New(), &retired{}
 	g.retire = r.retire
 	t.Cleanup(func() {
+		g.Close() // retires the pair in use into r.cs
 		for _, c := range r.cs {
 			_ = c.Close()
 		}
-		g.Close()
 	})
 	return g, r
 }
@@ -324,5 +324,47 @@ func TestALookupOnAClosedReaderIsUnknown(t *testing.T) {
 	_ = p.Close()
 	if g.Country(ip("91.99.1.1")) != ([2]byte{}) || g.ASN(ip("8.8.8.8")) != 0 {
 		t.Fatal("a closed reader answered")
+	}
+}
+
+// Close retires the pair like a swap does: a lookup that loaded it just before Close is still
+// reading it, and a reader closed under a lookup is a data race on its fields.
+func TestCloseRetiresThePairAndDoesNotCloseItAtOnce(t *testing.T) {
+	dir := t.TempDir()
+	c, a := goodPair(t, dir, "IR")
+	g, r := newGeo(t)
+	if err := g.Open(c, a); err != nil {
+		t.Fatal(err)
+	}
+	inUse := g.cur.Load()
+	g.Close()
+	if len(r.cs) != 1 {
+		t.Fatalf("%d pairs retired by Close", len(r.cs))
+	}
+	var rec countryRecord
+	if err := inUse.country.Lookup(ip("91.99.1.1")).Decode(&rec); err != nil || rec.Country.Code != "IR" {
+		t.Fatalf("Close unmapped the pair under a lookup: %v", err)
+	}
+}
+
+// The file is read into memory, not mapped: truncating or rewriting it in place afterwards, which
+// would raise SIGBUS on a mapped page, changes no answer.
+func TestAFileRewrittenInPlaceAfterOpenChangesNoAnswer(t *testing.T) {
+	dir := t.TempDir()
+	c, a := goodPair(t, dir, "IR")
+	g, _ := newGeo(t)
+	if err := g.Open(c, a); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{c, a} {
+		if err := os.Truncate(p, 0); err != nil {
+			t.Skip("cannot truncate an open fixture here")
+		}
+	}
+	if got := g.Country(ip("91.99.1.1")); got != [2]byte{'I', 'R'} {
+		t.Fatalf("answer after the file was truncated: %q", got)
+	}
+	if g.ASN(ip("8.8.8.8")) != 15169 {
+		t.Fatal("asn answer lost after the file was truncated")
 	}
 }

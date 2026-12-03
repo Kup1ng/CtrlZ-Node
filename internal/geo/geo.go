@@ -16,7 +16,6 @@ import (
 	"errors"
 	"io"
 	"net/netip"
-	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -114,30 +113,48 @@ func (p *pair) Close() error {
 	return nil
 }
 
-// Close closes the pair in use and makes every later answer unknown.
+// Close makes every later answer unknown. The pair in use is retired like a replaced one, after
+// CloseDelay: a lookup that loaded it just before the swap may still be reading it, and a reader
+// closed under a lookup is a data race on its fields.
 func (g *Geo) Close() {
 	if old := g.cur.Swap(nil); old != nil {
-		_ = old.Close()
+		g.retire(CloseDelay, old)
 	}
 }
 
-// openChecked opens one file of a kind and checks it: a regular file of 1 byte to 64 MiB that
-// is not a link, DatabaseType beginning with "DBIP-" and holding the kind, IPVersion 6, and the
-// library's structural Verify (a few milliseconds for these two files, done once at open and never
-// on a query).
+// openChecked reads one file of a kind into memory and checks it: a regular file of 1 byte to
+// 64 MiB, opened without following a link, DatabaseType beginning with "DBIP-" and holding the
+// kind, IPVersion 6, and the library's structural Verify (a few milliseconds for these two files,
+// done once at open and never on a query).
+//
+// Read, not mapped. A mapped file that is truncated or rewritten in place, or that sits on a
+// failing sector, raises SIGBUS on the DNS path, which no recover can catch (the same reason
+// store/image reads its files). The cost is about 9 MB of heap per pair, twice that while a
+// retired pair waits out CloseDelay. All the checks are made on the one descriptor that is read,
+// so no path is looked at twice and a swap of the name cannot change what is taken.
 func openChecked(path, kind string) (*maxminddb.Reader, error) {
-	st, err := os.Lstat(path)
+	f, err := openRegular(path)
+	if err != nil {
+		return nil, ErrRefused
+	}
+	defer f.Close()
+	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() || st.Size() < 1 || st.Size() > maxFile {
+		return nil, ErrRefused
+	}
+	buf := make([]byte, st.Size())
+	if _, err := io.ReadFull(f, buf); err != nil {
+		return nil, ErrRefused
+	}
+	// The file must end where fstat said: one more byte means it grew under us.
+	var extra [1]byte
+	if n, err := f.Read(extra[:]); n != 0 || err != io.EOF {
 		return nil, ErrRefused
 	}
 	// DisableStringCache: a lookup decodes a two letter code, and the 72 KiB table is not worth
 	// its memory on a node that holds a pair of readers.
-	r, err := maxminddb.Open(path, maxminddb.DisableStringCache())
+	r, err := maxminddb.OpenBytes(buf, maxminddb.DisableStringCache())
 	if err != nil {
-		return nil, ErrRefused
-	}
-	if st2, err := os.Lstat(path); err != nil || !os.SameFile(st, st2) {
-		_ = r.Close() // replaced between the check and the open
 		return nil, ErrRefused
 	}
 	md := r.Metadata
