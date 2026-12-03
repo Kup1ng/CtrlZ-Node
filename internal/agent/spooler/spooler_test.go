@@ -1,0 +1,420 @@
+package spooler
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	telemetryv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/telemetry/v1"
+
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/alert"
+)
+
+var t0 = time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+
+type world struct {
+	t    *testing.T
+	dir  string
+	now  atomic.Int64
+	al   *alert.Memory
+	free atomic.Uint64
+	s    *Spool
+	seq  atomic.Uint64
+}
+
+func newWorld(t *testing.T, mod func(*Config)) *world {
+	t.Helper()
+	w := &world{t: t, dir: t.TempDir(), al: &alert.Memory{}}
+	w.now.Store(t0.UnixNano())
+	cfg := Config{Dir: w.dir, Now: func() time.Time { return time.Unix(0, w.now.Load()) }, Alert: w.al,
+		FS: func(string) (uint64, uint64, error) { return 50 << 30, 100 << 30, nil }}
+	if mod != nil {
+		mod(&cfg)
+	}
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.s = s
+	t.Cleanup(func() { s.Close() })
+	return w
+}
+
+func (w *world) advance(d time.Duration) { w.now.Add(int64(d)) }
+
+func (w *world) put(kind, name string, data []byte) {
+	w.t.Helper()
+	if err := os.WriteFile(filepath.Join(w.dir, kind, name), data, 0o640); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+func (w *world) ls(kind string) []string {
+	ents, err := os.ReadDir(filepath.Join(w.dir, kind))
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	var out []string
+	for _, e := range ents {
+		out = append(out, e.Name())
+	}
+	return out
+}
+
+// logFile writes a valid log file cut at ms with the given rows and a payload of the given size.
+func (w *world) logFile(ms int64, rows int, payload int) (name string, id uint64) {
+	w.t.Helper()
+	id = w.seq.Add(1) + 1000
+	b := &telemetryv1.LogBatch{BatchId: id, Count: uint32(rows), EphemeralPub: bytes.Repeat([]byte{7}, 32), Sealed: bytes.Repeat([]byte{9}, payload)}
+	data, _ := proto.Marshal(b)
+	name = fmt.Sprintf("%013d-%016x-%d.lb", ms, id, rows)
+	w.put("log", name, data)
+	return name, id
+}
+
+func (w *world) cntFile(start int64, window uint32) (name string, id uint64) {
+	w.t.Helper()
+	id = w.seq.Add(1) + 5000
+	b := &telemetryv1.CountersBatch{BatchId: id, BucketStart: start, Window: window, EphemeralPub: bytes.Repeat([]byte{7}, 32), Sealed: bytes.Repeat([]byte{9}, 100)}
+	data, _ := proto.Marshal(b)
+	name = fmt.Sprintf("%013d-%04d-%016x.cb", start, window, id)
+	w.put("cnt", name, data)
+	return name, id
+}
+
+func ms(t time.Time) int64 { return t.UnixMilli() }
+
+func ack(id uint64, durable bool, r telemetryv1.AckRefusal) *telemetryv1.Ack {
+	return &telemetryv1.Ack{BatchId: id, Durable: durable, Refused: r}
+}
+
+func TestTakeOldestFirstAndDeleteOnDurableAck(t *testing.T) {
+	w := newWorld(t, nil)
+	n2, id2 := w.logFile(ms(t0.Add(-time.Minute)), 5, 100)
+	n1, id1 := w.logFile(ms(t0.Add(-2*time.Minute)), 3, 100)
+	w.s.Scan()
+	got := w.s.TakeLogs(8)
+	if len(got) != 2 || got[0].Name != n1 || got[1].Name != n2 || got[0].Rows != 3 || got[0].BatchID() != id1 || got[1].BatchID() != id2 {
+		t.Fatalf("%+v", got)
+	}
+	if w.s.InFlight(KindLog) != 2 {
+		t.Fatal("in flight")
+	}
+	if !w.s.Ack(ack(id1, true, 0)) || w.s.Ack(ack(99, true, 0)) {
+		t.Fatal("ack ownership")
+	}
+	if l := w.ls("log"); len(l) != 1 || l[0] != n2 {
+		t.Fatalf("%v", l)
+	}
+	// A scan between the Ack and the next Take never offers the deleted file again.
+	w.s.Scan()
+	if got := w.s.TakeLogs(8); len(got) != 0 {
+		t.Fatalf("offered again: %+v", got)
+	}
+	// A stream that broke: the file in flight is offered again.
+	w.s.Reset(KindLog)
+	w.s.Scan()
+	if got := w.s.TakeLogs(8); len(got) != 1 || got[0].Name != n2 {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestRefusalsHoldTheDirectoryAndInvalidMovesAside(t *testing.T) {
+	w := newWorld(t, nil)
+	_, id := w.logFile(ms(t0.Add(-time.Minute)), 2, 100)
+	_, cid := w.cntFile(t0.Add(-10*time.Minute).Unix()/300*300, 300)
+	w.s.Scan()
+	it := w.s.TakeLogs(1)[0]
+	// FULL: the log directory waits 60 s; the counters directory goes on.
+	w.s.Ack(ack(id, false, telemetryv1.AckRefusal_ACK_REFUSAL_FULL))
+	if got := w.s.TakeLogs(1); len(got) != 0 {
+		t.Fatal("not held")
+	}
+	if c := w.s.TakeCounter(); c == nil || c.BatchID() != cid {
+		t.Fatal("the other directory must not wait")
+	}
+	w.advance(59 * time.Second)
+	if got := w.s.TakeLogs(1); len(got) != 0 {
+		t.Fatal("held for 60 s")
+	}
+	w.advance(2 * time.Second)
+	if got := w.s.TakeLogs(1); len(got) != 1 || got[0].Name != it.Name {
+		t.Fatal("not offered after the wait")
+	}
+	// RATE: 5 s.
+	w.s.Ack(ack(id, false, telemetryv1.AckRefusal_ACK_REFUSAL_RATE))
+	w.advance(4 * time.Second)
+	if got := w.s.TakeLogs(1); len(got) != 0 {
+		t.Fatal("held for 5 s")
+	}
+	w.advance(2 * time.Second)
+	got := w.s.TakeLogs(1)
+	if len(got) != 1 {
+		t.Fatal("not offered after 5 s")
+	}
+	// Not durable and not refused: the file stays and is sent again.
+	w.s.Ack(ack(id, false, 0))
+	if got := w.s.TakeLogs(1); len(got) != 1 {
+		t.Fatal("a plain nack keeps the file")
+	}
+	// INVALID: moved to bad, never sent again, with an alert.
+	w.s.Ack(ack(id, false, telemetryv1.AckRefusal_ACK_REFUSAL_INVALID))
+	if len(w.ls("log")) != 0 || len(w.ls("bad")) != 1 {
+		t.Fatalf("log %v bad %v", w.ls("log"), w.ls("bad"))
+	}
+	w.s.Scan()
+	if got := w.s.TakeLogs(1); len(got) != 0 {
+		t.Fatal("sent again")
+	}
+	if w.al.Count(alert.SpoolBadFile) != 1 {
+		t.Fatalf("alerts %d", w.al.Count(alert.SpoolBadFile))
+	}
+}
+
+// Everything dns can write that is not a whole, named, valid envelope goes to bad.
+func TestHostileFilesGoToBad(t *testing.T) {
+	w := newWorld(t, nil)
+	good, _ := w.logFile(ms(t0), 1, 100)
+	w.put("log", "not-a-name", []byte("x"))
+	w.put("log", fmt.Sprintf("%013d-%016x-1.lb", ms(t0), 77), []byte("junk that is not a proto message \xff\xff\xff"))
+	// An envelope that does not agree with its name: the count and the id.
+	b := &telemetryv1.LogBatch{BatchId: 5, Count: 9, EphemeralPub: bytes.Repeat([]byte{7}, 32), Sealed: []byte{1}}
+	data, _ := proto.Marshal(b)
+	w.put("log", fmt.Sprintf("%013d-%016x-2.lb", ms(t0), 5), data) // count 9 against 2 in the name
+	w.put("log", fmt.Sprintf("%013d-%016x-9.lb", ms(t0), 6), data) // id 5 against 6 in the name
+	// A log file with a nonce, a counters file with a free part, a window that does not match.
+	nb := &telemetryv1.LogBatch{BatchId: 8, Count: 1, EphemeralPub: bytes.Repeat([]byte{7}, 32), Sealed: []byte{1}, Nonce: []byte{1}}
+	data, _ = proto.Marshal(nb)
+	w.put("log", fmt.Sprintf("%013d-%016x-1.lb", ms(t0), 8), data)
+	fb := &telemetryv1.CountersBatch{BatchId: 10, BucketStart: t0.Unix(), Free: []*telemetryv1.FreeCounter{{Count: 1}}}
+	data, _ = proto.Marshal(fb)
+	w.put("cnt", fmt.Sprintf("%013d-0300-%016x.cb", t0.Unix(), 10), data)
+	wb := &telemetryv1.CountersBatch{BatchId: 11, BucketStart: t0.Unix(), Window: 300, EphemeralPub: bytes.Repeat([]byte{7}, 32), Sealed: []byte{1}}
+	data, _ = proto.Marshal(wb)
+	w.put("cnt", fmt.Sprintf("%013d-1800-%016x.cb", t0.Unix(), 11), data)
+	// Over 4 MiB.
+	w.put("log", fmt.Sprintf("%013d-%016x-1.lb", ms(t0), 12), bytes.Repeat([]byte{1}, 4<<20+1))
+
+	w.s.Scan()
+	got := w.s.TakeLogs(16)
+	if len(got) != 1 || got[0].Name != good {
+		t.Fatalf("%d taken", len(got))
+	}
+	if c := w.s.TakeCounter(); c != nil {
+		t.Fatalf("a hostile counters file was offered: %+v", c)
+	}
+	if l := w.ls("log"); len(l) != 1 || l[0] != good {
+		t.Fatalf("log %v", l)
+	}
+	if len(w.ls("cnt")) != 0 {
+		t.Fatalf("cnt %v", w.ls("cnt"))
+	}
+	if n := len(w.ls("bad")); n != 8 {
+		t.Fatalf("bad has %d", n)
+	}
+}
+
+func TestLinksAndPipesAreNotFollowed(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("links and FIFOs of the node's own host")
+	}
+	w := newWorld(t, nil)
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte("do not read"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	name := fmt.Sprintf("%013d-%016x-1.lb", ms(t0), 1)
+	if err := os.Symlink(secret, filepath.Join(w.dir, "log", name)); err != nil {
+		t.Fatal(err)
+	}
+	name2 := fmt.Sprintf("%013d-%016x-1.lb", ms(t0), 2)
+	if err := mkfifo(filepath.Join(w.dir, "log", name2)); err != nil {
+		t.Fatal(err)
+	}
+	w.s.Scan()
+	done := make(chan []*Item, 1)
+	go func() { done <- w.s.TakeLogs(8) }()
+	select {
+	case got := <-done:
+		if len(got) != 0 {
+			t.Fatalf("%+v", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a FIFO blocked the agent")
+	}
+	if b, _ := os.ReadFile(secret); string(b) != "do not read" {
+		t.Fatal("the target was touched")
+	}
+	if len(w.ls("log")) != 0 {
+		t.Fatalf("left: %v", w.ls("log"))
+	}
+}
+
+func TestPaceOfLogFiles(t *testing.T) {
+	w := newWorld(t, nil)
+	for i := range 20 {
+		w.logFile(ms(t0.Add(-time.Hour+time.Duration(i)*time.Second)), 1, 50)
+	}
+	w.s.Scan()
+	if got := w.s.TakeLogs(100); len(got) != paceFiles {
+		t.Fatalf("%d files in a second, want %d", len(got), paceFiles)
+	}
+	// Rows: 40,000 a second, so two files of 30,000 rows do not go together.
+	w2 := newWorld(t, nil)
+	w2.logFile(ms(t0.Add(-2*time.Hour)), 20_000, 50)
+	w2.logFile(ms(t0.Add(-time.Hour)), 20_000, 50)
+	w2.logFile(ms(t0.Add(-time.Minute)), 20_000, 50)
+	w2.s.Scan()
+	if got := w2.s.TakeLogs(100); len(got) != 2 {
+		t.Fatalf("%d files, rows paced at 40,000", len(got))
+	}
+}
+
+// 4.5: over the log cap the oldest file goes and its rows are counted; spool_full is raised
+// at most once an hour.
+func TestLogCapDeletesOldestAndCountsRows(t *testing.T) {
+	w := newWorld(t, func(c *Config) { c.MaxLogBytes = 700 })
+	var names []string
+	for i := range 5 {
+		n, _ := w.logFile(ms(t0.Add(-time.Duration(5-i)*time.Minute)), 10+i, 200)
+		names = append(names, n)
+	}
+	w.s.Scan()
+	left := w.ls("log")
+	if len(left) >= 5 {
+		t.Fatalf("nothing deleted: %v", left)
+	}
+	if left[len(left)-1] != names[4] {
+		t.Fatalf("the newest must stay: %v", left)
+	}
+	var want uint64
+	for i := range 5 - len(left) {
+		want += uint64(10 + i)
+	}
+	if got := w.s.Stats().DroppedRows; got != want {
+		t.Fatalf("dropped %d, want %d", got, want)
+	}
+	if w.al.Count(alert.SpoolFull) != 1 {
+		t.Fatalf("alerts %d", w.al.Count(alert.SpoolFull))
+	}
+	// More files, still over: no second alert inside the hour, one after it.
+	w.logFile(ms(t0), 1, 400)
+	w.s.Scan()
+	if w.al.Count(alert.SpoolFull) != 1 {
+		t.Fatal("alert repeated inside the hour")
+	}
+	w.advance(61 * time.Minute)
+	w.logFile(ms(t0.Add(time.Hour)), 1, 400)
+	w.s.Scan()
+	if w.al.Count(alert.SpoolFull) != 2 {
+		t.Fatal("no alert after the hour")
+	}
+	if w.s.Stats().Bytes == 0 {
+		t.Fatal("bytes")
+	}
+}
+
+// A counter file over its cap or older than 30 days leaves a lost marker of its window; a
+// marker is kept for 35 days and is never the file the cap deletes.
+func TestCounterFilesBecomeMarkers(t *testing.T) {
+	w := newWorld(t, func(c *Config) { c.MaxCntBytes = 400 })
+	var starts []int64
+	for i := range 6 {
+		s := t0.Add(-time.Duration(60-i*5) * time.Minute).Unix()
+		s -= s % 300
+		starts = append(starts, s)
+		w.cntFile(s, 300)
+	}
+	w.s.Scan()
+	files := w.ls("cnt")
+	markers := 0
+	for _, f := range files {
+		fi, _ := os.Stat(filepath.Join(w.dir, "cnt", f))
+		if fi.Size() < markerBytes {
+			markers++
+		}
+	}
+	if markers == 0 || markers == len(files) {
+		t.Fatalf("%d markers in %d files", markers, len(files))
+	}
+	// A marker names the window of the file it replaced and passes the hub's door.
+	w.s.Scan() // the markers were written after the listing
+	taken := map[int64]bool{}
+	for {
+		c := w.s.TakeCounter()
+		if c == nil {
+			break
+		}
+		if c.Cnt.Lost {
+			taken[c.Cnt.BucketStart] = true
+		}
+	}
+	if len(taken) == 0 {
+		t.Fatal("no marker was offered")
+	}
+
+	// Age: 31 days turns a sealed file into a marker, 36 days removes a marker.
+	w2 := newWorld(t, nil)
+	old := t0.Add(-31 * 24 * time.Hour).Unix()
+	old -= old % 300
+	n, _ := w2.cntFile(old, 300)
+	ln, _ := w2.logFile(ms(t0.Add(-31*24*time.Hour)), 7, 50)
+	w2.s.Scan()
+	if _, err := os.Stat(filepath.Join(w2.dir, "cnt", n)); err == nil {
+		t.Fatal("old counter file kept")
+	}
+	if _, err := os.Stat(filepath.Join(w2.dir, "log", ln)); err == nil {
+		t.Fatal("old log file kept")
+	}
+	if w2.s.Stats().DroppedRows != 7 {
+		t.Fatal("rows of an aged log file are counted")
+	}
+	if l := w2.ls("cnt"); len(l) != 1 {
+		t.Fatalf("a marker was expected: %v", l)
+	}
+	w2.advance(5 * 24 * time.Hour) // the marker's window is now 36 days old
+	w2.s.Scan()
+	if l := w2.ls("cnt"); len(l) != 0 {
+		t.Fatalf("a marker older than 35 days stays: %v", l)
+	}
+}
+
+func TestBadDirectoryIsBounded(t *testing.T) {
+	w := newWorld(t, nil)
+	for i := range 130 {
+		w.put("log", fmt.Sprintf("junk-%d", i), []byte("x"))
+	}
+	w.s.Scan()
+	if n := len(w.ls("bad")); n != maxBadFiles {
+		t.Fatalf("bad holds %d", n)
+	}
+	if len(w.ls("log")) != 0 {
+		t.Fatal("left in log")
+	}
+	// After 7 days what waited in bad is removed.
+	w.advance(8 * 24 * time.Hour)
+	// File times are real; age the files by setting them back.
+	for _, n := range w.ls("bad") {
+		_ = os.Chtimes(filepath.Join(w.dir, "bad", n), t0.Add(-9*24*time.Hour), t0.Add(-9*24*time.Hour))
+	}
+	w.s.Scan()
+	if n := len(w.ls("bad")); n != 0 {
+		t.Fatalf("bad holds %d after 7 days", n)
+	}
+}
+
+func TestHiddenNamesAreLeftAlone(t *testing.T) {
+	w := newWorld(t, nil)
+	w.put("log", ".0000000000000-0000000000000001-1.lb.tmp", []byte("being written"))
+	w.s.Scan()
+	if len(w.ls("bad")) != 0 || len(w.ls("log")) != 1 {
+		t.Fatal("a file dns is still naming was moved")
+	}
+}
