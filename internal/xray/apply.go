@@ -619,7 +619,9 @@ func (m *Manager) tick(ctx context.Context) {
 	case !m.guardOn:
 		m.enforceOff(ctx)
 	case m.socketsMissing():
-		m.enforceNoCount(ctx)
+		if !m.countGrace {
+			m.enforceNoCount(ctx)
+		}
 	default:
 		m.stopFailed = false
 	}

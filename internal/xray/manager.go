@@ -169,16 +169,25 @@ type Manager struct {
 	probing map[string]bool
 	probeSm chan struct{}
 
-	guardOn    bool
-	slotUp     bool
-	watch      watchState
-	lastPub    []byte
-	pubErr     bool
-	version    string // release the active slot runs
-	cur        *snapshot
-	baseTried  string // the base signature a rebuild was last asked for
-	stopping   bool
-	stopFailed bool // a stop of a slot with the guard off failed, and was alerted
+	guardOn bool
+	slotUp  bool
+	// countGrace is true from a first count at Run that failed until the count has
+	// worked or failed countFailLimit times in a row. Slots that outlived the earlier
+	// agent are neither adopted nor stopped meanwhile (NX2-r1-2): that agent was
+	// bounding them, and a running agent gets the same limit before it stops anything.
+	countGrace bool
+	// stoppedAtStart is true when Run itself stopped the slots for a missing count, so
+	// recover does not take the resulting end of the process for a crash of a trial
+	// (NX2-r1-1).
+	stoppedAtStart bool
+	watch          watchState
+	lastPub        []byte
+	pubErr         bool
+	version        string // release the active slot runs
+	cur            *snapshot
+	baseTried      string // the base signature a rebuild was last asked for
+	stopping       bool
+	stopFailed     bool // a stop of a slot with the guard off failed, and was alerted
 
 	// The guard (5.5) is watched by its own goroutine, because the loop can be busy
 	// for minutes (a first import of 64 configs, a rebuild) and the open-proxy window
@@ -356,12 +365,17 @@ func (m *Manager) Run(ctx context.Context) {
 		// 15 s after the first slot began to serve with the bound off (NX-r2-1). A slot
 		// that outlived an earlier agent is judged by the same count.
 		m.checkSockets(ctx, m.opt.Now())
+		// One failed count is not yet a missing one: the slots stay as the earlier agent
+		// left them, unadopted, and the tick counts again (NX2-r1-2). A slot that is
+		// not running still starts only after a count has worked (socketsMissing).
+		m.countGrace = m.socketsMissing() && m.stuck.countFails > 0 && m.stuck.countFails < countFailLimit
 	}
-	if m.socketsMissing() {
+	if m.socketsMissing() && !m.countGrace {
 		// Slots that outlived an earlier agent would run with the bound off. A stop that
 		// fails here is retried by the tick (enforceNoCount), and recover does not take
 		// such a slot as up.
 		m.stopForMissingCount(ctx)
+		m.stoppedAtStart = true
 	}
 	if m.opt.Guard != nil {
 		go m.watchGuard(ctx)
@@ -441,8 +455,14 @@ func (m *Manager) clearNoSocketsRefusals() {
 func (m *Manager) refuseNoSockets() {
 	for _, id := range m.order {
 		c := m.wanted[id]
-		if s := m.status[id]; s != nil && s.kind == kRefused && s.hash == c.hash && s.err == noSocketsText {
-			continue
+		if s := m.status[id]; s != nil && s.hash == c.hash {
+			// A refusal that waits for the admin (a failed test, a crash, the timer of a
+			// failed rebuild) already says the config serves nothing. Keeping it means a
+			// count outage does not make the next reconcile test every one of them again
+			// (NX2-r1-3).
+			if s.kind == kRefused || s.kind == kLastGood {
+				continue
+			}
 		}
 		m.setStatus(id, kRefused, noSocketsText, c.hash)
 	}

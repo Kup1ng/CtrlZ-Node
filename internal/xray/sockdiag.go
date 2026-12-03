@@ -70,18 +70,48 @@ func (k *KernelSockets) Count(ctx context.Context) (SockCounts, error) {
 	// Only the sockets the count looks at are kept, so a host with many client sockets
 	// (the listeners, the proxy and its loopback legs) does not build a large slice every
 	// 5 s in the manager's loop.
-	var all []diagSock
-	// Until tcp_info has been seen once, the dump has to show it on a loopback
-	// connection of the count's own. The sockets of the account prove nothing when no
-	// slot runs yet, and the first slot must not start on a count that cannot see the
-	// byte counters (NX-r2-5).
-	var probe *infoProbe
-	if !k.infoProven() {
-		if probe, err = openInfoProbe(ctx); err != nil {
-			return SockCounts{}, err
-		}
-		defer probe.close()
+	all, err := k.dump(ctx, uid, nil)
+	if err != nil {
+		return SockCounts{}, err
 	}
+	// Until tcp_info has been seen once, the count has to show it. A socket of the
+	// account that carries it proves the extension (a slot that outlived the agent), and
+	// then no probe is opened: the probe needs two loopback ports, which the proxy's own
+	// legs compete for on a busy node (NX2-r1-2). With no such socket the count opens a
+	// loopback connection of its own and dumps again, since the first slot must not start
+	// on a count that cannot see the byte counters (NX-r2-5).
+	if !k.infoProven() {
+		if hasInfo(all) {
+			k.setInfoOK()
+		} else {
+			probe, err := openInfoProbe(ctx)
+			if err != nil {
+				return SockCounts{}, err
+			}
+			defer probe.close()
+			if all, err = k.dump(ctx, uid, probe); err != nil {
+				return SockCounts{}, err
+			}
+			if !probe.seen {
+				return SockCounts{}, errors.New("socket count: the dump carries no tcp_info for a connection of the agent's own")
+			}
+			k.setInfoOK()
+		}
+	}
+	if err := requireInfo(all); err != nil {
+		return SockCounts{}, err
+	}
+	now := time.Now()
+	if k.Now != nil {
+		now = k.Now()
+	}
+	return k.tally(all, uid, now), nil
+}
+
+// dump reads both families and keeps the sockets the count looks at. With a probe it
+// also notes whether the probe's own connection was shown with tcp_info.
+func (k *KernelSockets) dump(ctx context.Context, uid uint32, probe *infoProbe) ([]diagSock, error) {
+	var all []diagSock
 	for _, fam := range []uint8{afInet, afInet6} {
 		if err := dumpTCP(ctx, fam, func(chunk []byte) error {
 			socks, perr := parseDiag(chunk, nil)
@@ -96,25 +126,25 @@ func (k *KernelSockets) Count(ctx context.Context) (SockCounts, error) {
 			}
 			return perr
 		}); err != nil {
-			return SockCounts{}, err
+			return nil, err
 		}
 	}
-	if probe != nil {
-		if !probe.seen {
-			return SockCounts{}, errors.New("socket count: the dump carries no tcp_info for a connection of the agent's own")
+	return all, nil
+}
+
+func hasInfo(mine []diagSock) bool {
+	for _, s := range mine {
+		if s.known {
+			return true
 		}
-		k.mu.Lock()
-		k.infoOK = true
-		k.mu.Unlock()
 	}
-	if err := requireInfo(all); err != nil {
-		return SockCounts{}, err
-	}
-	now := time.Now()
-	if k.Now != nil {
-		now = k.Now()
-	}
-	return k.tally(all, uid, now), nil
+	return false
+}
+
+func (k *KernelSockets) setInfoOK() {
+	k.mu.Lock()
+	k.infoOK = true
+	k.mu.Unlock()
 }
 
 func (k *KernelSockets) infoProven() bool {

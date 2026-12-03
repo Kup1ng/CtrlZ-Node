@@ -737,8 +737,9 @@ func (m *Manager) recover(ctx context.Context) {
 		boot := m.opt.BootID()
 		same := live && livePID == t.PID && t.Boot == boot
 		switch {
-		case t.Boot == boot && !same && m.guardOn:
-			// A trial of this boot with another process: the process ended in it.
+		case t.Boot == boot && !same && m.guardOn && !m.stoppedAtStart:
+			// A trial of this boot with another process: the process ended in it. Not when
+			// Run stopped the slots itself for a missing count (NX2-r1-1).
 			m.st.Crashed[t.Rec.ID] = t.Rec.Hash
 		case t.Rec.Stateful:
 			// `rmo` would leave its device or session beside a second `ado`: step 5.

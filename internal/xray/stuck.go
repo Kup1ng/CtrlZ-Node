@@ -217,6 +217,7 @@ func (m *Manager) checkSockets(ctx context.Context, now time.Time) {
 		// slots are stopped and the wanted configs are refused (socketsMissing), instead
 		// of slots running unbounded behind one alert line.
 		if s.countFails++; s.countFails == countFailLimit {
+			m.countGrace = false
 			s.countOK.Store(false)
 			if m.opt.Alert != nil {
 				m.opt.Alert.Alert(alert.Alert{Code: "xray_sockets_unbounded", Detail: "the socket count of the Xray slots keeps failing"})
@@ -229,6 +230,7 @@ func (m *Manager) checkSockets(ctx context.Context, now time.Time) {
 		return
 	}
 	s.countFails = 0
+	m.countGrace = false
 	if !s.countOK.Swap(true) {
 		// The count works (again): the refusals it caused end, and the loop starts what
 		// they held back.
