@@ -20,6 +20,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"runtime/debug"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -53,6 +54,7 @@ const (
 	CodeSet       = "set"       // the tables do not make a catalogue (policy.NewCatalog, NewCatalogSet)
 	CodePath      = "path"      // dns: a path in the message is not where the agent keeps the file
 	CodePanic     = "panic"
+	CodeFault     = "fault" // reading a mapped file faulted (a failing disk): the file is dropped and fetched again
 )
 
 // Error says why a set was not taken. File is the hash of the file at fault, zero when the
@@ -154,9 +156,17 @@ type OpenOptions struct {
 // the files hold, it returns an *Error and no panic. Nothing is left mapped on an error.
 func Open(dir string, ref *policyv1.CatalogRef, opt OpenOptions) (set *Set, err error) {
 	var maps []mapping
+	var cur [32]byte // the file being opened, for a fault
+	// A read of a mapped page that the disk cannot give is a SIGBUS, which kills the process unless
+	// the goroutine asked for a panic instead. It is the goroutine's own setting, put back at the end.
+	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
 	defer func() {
 		if r := recover(); r != nil {
-			set, err = nil, &Error{Code: CodePanic}
+			if isFault(r) {
+				set, err = nil, &Error{Code: CodeFault, File: cur}
+			} else {
+				set, err = nil, &Error{Code: CodePanic}
+			}
 		}
 		if err != nil {
 			for i := range maps {
@@ -174,6 +184,7 @@ func Open(dir string, ref *policyv1.CatalogRef, opt OpenOptions) (set *Set, err 
 	)
 	for _, tr := range ref.Tables {
 		h := [32]byte(tr.Hash)
+		cur = h
 		t, ok := opened[h]
 		if !ok {
 			m, merr := mapFile(PathOf(dir, h), tr.Size, opt.VerifyHash, h)
@@ -216,6 +227,13 @@ func Open(dir string, ref *policyv1.CatalogRef, opt OpenOptions) (set *Set, err 
 		return nil, &Error{Code: CodeSet}
 	}
 	return &Set{Policy: cs, Ref: proto.Clone(ref).(*policyv1.CatalogRef), maps: maps}, nil
+}
+
+// isFault reports whether a recovered value is the panic of an access to an address the process
+// could not read (the runtime's error carries the address), as opposed to a bug of the decoder.
+func isFault(r any) bool {
+	_, ok := r.(interface{ Addr() uintptr })
+	return ok
 }
 
 // rewriteOf builds the exact-name tables of Safe Search and Restricted YouTube from the

@@ -50,7 +50,8 @@ const (
 	RevocationsNotSaved = "revocations_not_saved" // the revocation file could not be written: a restart now starts with none
 	CatalogDisk         = "catalog_disk"          // less than 2 GiB free: the catalogue is not fetched (p6-catalog 11.3)
 	CatalogFetch        = "catalog_fetch"         // a catalogue table could not be fetched or its reference written
-	CatalogRefused      = "catalog_refused"       // a catalogue set did not open, here or in dns
+	CatalogRefused      = "catalog_refused"       // the agent set a catalogue set aside: bytes that hash right and do not open
+	CatalogDNSRefused   = "catalog_dns_refused"   // dns did not take a set the agent served; its own code, so a later ack of the old set does not end the agent's
 )
 
 // Alert is one condition.

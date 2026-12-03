@@ -41,7 +41,9 @@ const (
 const (
 	useFile  = "use.ref"
 	prevFile = "prev.ref"
+	badFile  = "bad.ref"
 	refMagic = "CZCR"
+	badMagic = "CZBR"
 	partExt  = ".part"
 	badExt   = ".bad"
 	modeFile = 0o640
@@ -71,6 +73,11 @@ type Config struct {
 	// Alert and Clear raise and end a condition of the node by a code of the agent's alert list.
 	Alert func(code, detail string)
 	Clear func(code string)
+	// Decoder names the decoder that judges the tables (the build of the node). A reference set
+	// aside is remembered across restarts for as long as it is the same, so a restart does not fetch
+	// and refuse the same table again, and a new build, which may take what the old one refused,
+	// tries again.
+	Decoder string
 	// FreeBytes is the free space of the disk the directory is on; nil means no limit (a test).
 	FreeBytes func(dir string) (uint64, error)
 	// Tuning for tests: zero takes the limits above.
@@ -172,7 +179,12 @@ func (m *Manager) SetTarget(ref *policyv1.CatalogRef) {
 		m.cancel()
 	}
 	m.mu.Unlock()
-	m.poke()
+	// Only a new reference wakes the loop: the agent calls this after every apply, and a wake
+	// resets the backoff, so a log that moves while a table cannot be fetched would otherwise
+	// retry (and download again) at the rate of the log.
+	if changed {
+		m.poke()
+	}
 }
 
 func (m *Manager) poke() {
@@ -189,8 +201,19 @@ func (m *Manager) poke() {
 // hash is removed so the next pass fetches it again. It reports whether a set is being served.
 func (m *Manager) Start() bool {
 	use, prev := m.loadRef(useFile), m.loadRef(prevFile)
+	m.loadBad()
 	for i, ref := range []*policyv1.CatalogRef{use, prev} {
-		if ref == nil || !m.judge(ref, false) {
+		if ref == nil {
+			continue
+		}
+		if m.isBad(ref) {
+			// Refused by this decoder in an earlier run and already reported: not opened again.
+			m.cfg.Alert(AlertRefused, "the catalogue set was refused")
+			continue
+		}
+		// report is true: a refused stored set is told to the hub like any other (the Control
+		// client exists when this runs, and holds the report until it is connected).
+		if !m.judge(ref, true) {
 			continue
 		}
 		m.serve(ref)
@@ -292,8 +315,13 @@ var errNoSpace = errors.New("catalog: not enough free space to fetch")
 func (m *Manager) Converge(ctx context.Context) error {
 	m.mu.Lock()
 	want := m.target
-	if want == nil || proto.Equal(m.use, want) || m.bad[refKey(want)] {
+	if want == nil || proto.Equal(m.use, want) {
 		m.mu.Unlock()
+		return nil
+	}
+	if m.bad[refKey(want)] {
+		m.mu.Unlock()
+		m.cfg.Alert(AlertRefused, "the catalogue set was refused")
 		return nil
 	}
 	key := refKey(want)
@@ -381,9 +409,7 @@ func (m *Manager) judge(ref *policyv1.CatalogRef, report bool) bool {
 	case CodeOpen, CodeMismatch:
 		m.setAside(ref, ce, report)
 	case CodeSet, CodeReference, CodePanic:
-		m.mu.Lock()
-		m.bad[refKey(ref)] = true
-		m.mu.Unlock()
+		m.markBad(ref)
 		if report {
 			m.cfg.Alert(AlertRefused, "the catalogue set was refused")
 		}
@@ -429,8 +455,8 @@ func (m *Manager) forget(h [32]byte) {
 // reference is wanted, and tells the hub once. The reference is not fetched again until another
 // one arrives or the agent restarts with a decoder that may have changed.
 func (m *Manager) setAside(ref *policyv1.CatalogRef, ce *Error, report bool) {
+	m.markBad(ref)
 	m.mu.Lock()
-	m.bad[refKey(ref)] = true
 	delete(m.have, ce.File)
 	m.mu.Unlock()
 	p := PathOf(m.cfg.Dir, ce.File)
@@ -447,6 +473,52 @@ func (m *Manager) setAside(ref *policyv1.CatalogRef, ce *Error, report bool) {
 		}
 		m.cfg.Alert(AlertRefused, "a catalogue table was refused by the decoder")
 	}
+}
+
+// ---- references set aside, kept across restarts
+
+func (m *Manager) decoderID() []byte {
+	h := sha256.Sum256([]byte(m.cfg.Decoder))
+	return h[:]
+}
+
+func (m *Manager) isBad(ref *policyv1.CatalogRef) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.bad[refKey(ref)]
+}
+
+// markBad records that the decoder refused ref, in memory and on disk.
+func (m *Manager) markBad(ref *policyv1.CatalogRef) {
+	m.mu.Lock()
+	m.bad[refKey(ref)] = true
+	body := m.decoderID()
+	for k := range m.bad {
+		if len(k) == 32 {
+			body = append(body, k...)
+		}
+	}
+	m.mu.Unlock()
+	// A write that fails costs one more fetch after a restart, which is no worse than before.
+	_ = m.cfg.W.WriteFile(filepath.Join(m.cfg.Dir, badFile), fsx.Seal(badMagic, body), 0o600)
+}
+
+// loadBad reads the references an earlier run set aside. A file written by another decoder says
+// nothing: the new decoder tries them again.
+func (m *Manager) loadBad() {
+	b, err := os.ReadFile(filepath.Join(m.cfg.Dir, badFile))
+	if err != nil || len(b) > 1<<20 {
+		return
+	}
+	body, err := fsx.Unseal(badMagic, b)
+	if err != nil || len(body) < 32 || len(body)%32 != 0 || string(body[:32]) != string(m.decoderID()) {
+		return
+	}
+	m.mu.Lock()
+	for i := 32; i < len(body); i += 32 {
+		m.bad[string(body[i:i+32])] = true
+	}
+	m.mu.Unlock()
 }
 
 // fetchMissing fetches every file of ref that is not whole on disk, two at a time, under the
@@ -592,7 +664,7 @@ func (m *Manager) download(ctx context.Context, f File, part string, off uint64)
 // A file dns still has mapped stays readable to dns until it unmaps it.
 func (m *Manager) gc() {
 	m.mu.Lock()
-	keep := map[string]bool{useFile: true, prevFile: true}
+	keep := map[string]bool{useFile: true, prevFile: true, badFile: true}
 	add := func(ref *policyv1.CatalogRef, parts bool) {
 		for _, f := range FilesOf(ref) {
 			n := Name(f.Hash)

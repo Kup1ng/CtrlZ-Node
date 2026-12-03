@@ -33,7 +33,7 @@ func (s catSource) OpenAt(ctx context.Context, h [32]byte, offset uint64, limit 
 // newCatalogManager builds the manager over the store. Nothing is started.
 func (a *Agent) newCatalogManager() *catalog.Manager {
 	return catalog.New(catalog.Config{
-		Dir: a.root.Path(store.DirCatalog), W: a.fsw, Source: catSource{x: a.xfer},
+		Dir: a.root.Path(store.DirCatalog), W: a.fsw, Source: catSource{x: a.xfer}, Decoder: a.cfg.Version,
 		Serve: a.serveCatalog, Quarantine: a.reportCatalogBlob,
 		Alert:     func(code, detail string) { a.al.Alert(alert.Alert{Code: code, Detail: detail}) },
 		Clear:     func(code string) { alert.Clear(a.al, code) },
@@ -68,10 +68,10 @@ func (a *Agent) reportCatalogBlob(file [32]byte, code reason.Code) {
 func (a *Agent) onCatalogAck(version uint64, errCode string) {
 	if errCode == "" {
 		a.catAcked.Store(version)
-		alert.Clear(a.al, alert.CatalogRefused)
+		alert.Clear(a.al, alert.CatalogDNSRefused)
 		return
 	}
-	a.al.Alert(alert.Alert{Code: alert.CatalogRefused, Detail: "dns did not take a catalogue set (" + errCode + ")"})
+	a.al.Alert(alert.Alert{Code: alert.CatalogDNSRefused, Detail: "dns did not take a catalogue set (" + errCode + ")"})
 }
 
 // ---- the first image waits for the first set
@@ -84,27 +84,49 @@ const firstSetWait = catalog.FirstSetWait
 // never served one waits for the first set, when the log names one: with an image and no set, every
 // filter would match nothing and every Redirect would be Bypass for as long as the fetch takes. A
 // node that already serves an image is not held, because a revocation or a policy change must
-// reach it whatever the catalogue is doing. The wait ends at the first set served, or after
-// FirstSetWait.
+// reach it whatever the catalogue is doing. The wait ends at the first set served, or
+// FirstSetWait after the log first named a reference.
 func (a *Agent) imageGateOpen() bool {
-	if a.catGateOpen.Load() || a.hadImage || !a.catWanted.Load() {
+	if a.catGateOpen.Load() || a.imageServed.Load() || !a.catWanted.Load() {
 		return true
 	}
 	wait := a.cfg.FirstSetWait
 	if wait == 0 {
 		wait = firstSetWait
 	}
-	if a.now().Sub(a.started) >= wait {
+	if at := a.catWantedAt.Load(); at != 0 && a.now().UnixNano()-at >= int64(wait) {
 		a.catGateOpen.Store(true)
 		return true
 	}
 	return false
 }
 
-// releaseImageGate opens the gate and gives dns the image it was kept from. It is called after the
-// set was published, so on the socket the set is before the image.
+// holdImage is publishImage's question: may the image go now? When it may not, the gate remembers
+// that it kept one, so that only a held image is sent when the gate opens (a gate that sent the
+// current image at every tick would end a revocation before dns confirmed the image of its entry).
+func (a *Agent) holdImage() bool {
+	if a.imageGateOpen() {
+		return false
+	}
+	a.imageHeld.Store(true)
+	// The gate may have opened between the two looks; then nobody else would send the image
+	// before the next tick.
+	if a.imageGateOpen() {
+		a.imageHeld.Store(false)
+		return false
+	}
+	return true
+}
+
+// releaseImageGate opens the gate and gives dns the image it was kept from, if it kept one. It is
+// called after the set was published, so on the socket the set is before the image.
 func (a *Agent) releaseImageGate() {
-	if a.catGateOpen.Swap(true) {
+	a.catGateOpen.Store(true)
+	a.sendHeldImage()
+}
+
+func (a *Agent) sendHeldImage() {
+	if !a.imageHeld.Swap(false) {
 		return
 	}
 	if n := a.currentImage(); n != "" {
@@ -112,16 +134,22 @@ func (a *Agent) releaseImageGate() {
 	}
 }
 
-// gateTick is the timeout of the gate, run on the sweep's tick.
+// gateTick is the timeout of the gate, run on the sweep's tick. It does nothing unless an image
+// is being held.
 func (a *Agent) gateTick() {
-	if !a.catGateOpen.Load() && a.imageGateOpen() {
-		a.releaseImageGate()
+	if a.imageHeld.Load() && a.imageGateOpen() {
+		a.sendHeldImage()
 	}
 }
 
 // catalogWanted is called with the applied state's reference at each refresh: the manager follows
-// the log, and the gate learns whether there is a set to wait for.
+// the log, and the gate learns whether there is a set to wait for. It runs before an image of the
+// same apply is published (afterApply), so the first image of a node is judged with the reference
+// that came with it.
 func (a *Agent) catalogWanted(ref *policyv1.CatalogRef) {
+	if ref != nil {
+		a.catWantedAt.CompareAndSwap(0, a.now().UnixNano())
+	}
 	a.catWanted.Store(ref != nil)
 	if a.cat != nil {
 		a.cat.SetTarget(ref)

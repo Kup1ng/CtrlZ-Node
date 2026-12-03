@@ -1,8 +1,6 @@
 package catalog
 
-import (
-	"crypto/sha256"
-)
+import "io"
 
 // mapping is one table file held in memory: mapped on Linux, read on a development host. The
 // data aliases the mapping, so it is valid until close.
@@ -41,13 +39,21 @@ func mapFile(path string, size uint64, verify bool, want [32]byte) (mapping, err
 	if size < 1 || size > maxTable || st.Size() != int64(size) {
 		return mapping{}, &Error{Code: CodeSize, File: want}
 	}
+	if verify {
+		// The hash is read through the descriptor, not over the mapping: a bad sector under a
+		// mapping is a SIGBUS that kills the agent at every start, while a read says EIO, and the
+		// file is then taken for what it is, a file that does not hash, removed and fetched again.
+		h, n, herr := hashOf(f)
+		if herr != nil || uint64(n) != size || h != want {
+			return mapping{}, &Error{Code: CodeHash, File: want}
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return mapping{}, &Error{Code: CodeMissing, File: want}
+		}
+	}
 	m, err := mapDescriptor(f, int(size))
 	if err != nil {
 		return mapping{}, &Error{Code: CodeMissing, File: want}
-	}
-	if verify && sha256.Sum256(m.data) != want {
-		_ = m.close()
-		return mapping{}, &Error{Code: CodeHash, File: want}
 	}
 	return m, nil
 }

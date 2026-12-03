@@ -194,6 +194,9 @@ func (a *Agent) afterApply(results []apply.Result, took time.Duration) {
 	if n := len(results); n > 0 {
 		per = uint32(took.Milliseconds() / int64(n))
 	}
+	// The views come first: the reference of the applied state tells the gate of the first image
+	// whether a catalogue set is to be waited for, and the image of this very apply is judged by it.
+	a.refreshAppliedViews()
 	for _, r := range results {
 		// The image comes first: a rebuilt image (fixImage) rides on a resend or on a refused
 		// entry too, and dns must be told of it whatever else the result says.
@@ -233,7 +236,6 @@ func (a *Agent) afterApply(results []apply.Result, took time.Duration) {
 			}
 		}
 	}
-	a.refreshAppliedViews()
 	// Revocations are not ended here. They end when dns confirms the image of the entry
 	// (ImageAck, which wakes the sweep): the commit moves AppliedSeq entry by entry and
 	// before the image swap, the swap can fail, and dns can fail to open the image, and in

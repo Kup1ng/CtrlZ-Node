@@ -645,3 +645,147 @@ func TestTheManagerWritesOnlyInsideItsDirectory(t *testing.T) {
 		t.Fatalf("the parent holds %v", ents)
 	}
 }
+
+// junkWorld is a reference whose filter table is junk of the right size that the hub does have, so
+// the bytes hash right and gtable refuses them.
+func junkWorld(t *testing.T) (w *world, bad *policyv1.CatalogRef, sum [32]byte, junk []byte) {
+	t.Helper()
+	w = newWorld(t, 1, 1)
+	f := FilesOf(w.ref)[0]
+	junk = make([]byte, f.Size)
+	copy(junk, "JUNK")
+	sum = hashBytes(junk)
+	bad = cloneRef(w.ref)
+	bad.Tables[0].Hash = sum[:]
+	return
+}
+
+// A reference the decoder refused is not fetched again after a restart, and not reported again,
+// until the decoder (the build) changes (11.3, Judging).
+func TestASetAsideReferenceStaysAsideAcrossARestart(t *testing.T) {
+	w, bad, sum, junk := junkWorld(t)
+	h := newHub(w)
+	h.files[sum] = junk
+	same := func(c *Config) { c.Decoder = "v1" }
+	r := newRig(t, h, same)
+	r.m.SetTarget(bad)
+	if err := r.m.Converge(context.Background()); err != nil || len(r.quar) != 1 {
+		t.Fatalf("first run: %v, reports %d", err, len(r.quar))
+	}
+	n := h.count()
+
+	r2 := &rig{t: t, dir: r.dir, hub: h, free: 100 << 30}
+	r2.build(same)
+	r2.m.Start()
+	r2.m.SetTarget(bad)
+	if err := r2.m.Converge(context.Background()); err != nil || h.count() != n || len(r2.quar) != 0 {
+		t.Fatalf("a restart fetched or reported the refused set again (%v, fetches %d, reports %d)", err, h.count()-n, len(r2.quar))
+	}
+	if !strings.Contains(r2.alerts(), AlertRefused) {
+		t.Fatal("the refusal was not shown after the restart")
+	}
+
+	// A new build may take what the old one refused: it tries again.
+	r3 := &rig{t: t, dir: r.dir, hub: h, free: 100 << 30}
+	r3.build(func(c *Config) { c.Decoder = "v2" })
+	r3.m.Start()
+	r3.m.SetTarget(bad)
+	_ = r3.m.Converge(context.Background())
+	if h.count() == n || len(r3.quar) != 1 {
+		t.Fatalf("a new decoder did not try again (fetches %d, reports %d)", h.count()-n, len(r3.quar))
+	}
+}
+
+// A stored set that the decoder refuses at start is reported and alerted like any other refusal;
+// it is not set aside in silence.
+func TestStartReportsAStoredSetThatDoesNotOpen(t *testing.T) {
+	w, bad, sum, junk := junkWorld(t)
+	r := newRig(t, newHub(w))
+	if err := os.WriteFile(PathOf(r.dir, sum), junk, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range FilesOf(bad)[1:] {
+		if err := os.WriteFile(PathOf(r.dir, f.Hash), w.files[f.Hash], 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.m.saveRef(useFile, bad); err != nil {
+		t.Fatal(err)
+	}
+	if r.m.Start() {
+		t.Fatal("a refused set was served")
+	}
+	r.mu.Lock()
+	q := append([]quarantined(nil), r.quar...)
+	r.mu.Unlock()
+	if len(q) != 1 || q[0].file != sum || !strings.Contains(r.alerts(), AlertRefused) {
+		t.Fatalf("reports %+v, alerts %q", q, r.alerts())
+	}
+}
+
+// The agent calls SetTarget after every apply. A call with the reference already held must not wake
+// the loop, because a wake resets the backoff of a pass that keeps failing.
+func TestSetTargetWakesOnlyForANewReference(t *testing.T) {
+	w1, w2 := newWorld(t, 1, 1), newWorld(t, 2, 2)
+	m := New(Config{Dir: mkdir(t, tmpCatalogDir(t)), Source: newHub(w1)})
+	woke := func() bool {
+		select {
+		case <-m.wake:
+			return true
+		default:
+			return false
+		}
+	}
+	m.SetTarget(w1.ref)
+	if !woke() {
+		t.Fatal("a new reference did not wake the loop")
+	}
+	m.SetTarget(cloneRef(w1.ref))
+	if woke() {
+		t.Fatal("the same reference woke the loop")
+	}
+	m.SetTarget(w2.ref)
+	if !woke() {
+		t.Fatal("another reference did not wake the loop")
+	}
+}
+
+// A file that cannot be read through is taken for one that does not hash.
+func TestVerifyReadsThroughTheDescriptor(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	dir := mkdir(t, tmpCatalogDir(t))
+	w.install(t, dir)
+	for _, f := range FilesOf(w.ref) {
+		if err := Verify(PathOf(dir, f.Hash), f); err != nil {
+			t.Fatalf("a whole file did not verify: %v", err)
+		}
+	}
+	f := FilesOf(w.ref)[0]
+	b := readFile(t, PathOf(dir, f.Hash))
+	b[0] ^= 1
+	if err := os.WriteFile(PathOf(dir, f.Hash), b, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	var ce *Error
+	if err := Verify(PathOf(dir, f.Hash), f); !errors.As(err, &ce) || ce.Code != CodeHash {
+		t.Fatalf("a changed file verified: %v", err)
+	}
+	// Open still maps the file after Verify read it (the offset is back at the start).
+	w.install(t, dir)
+	set, err := Open(dir, w.ref, OpenOptions{VerifyHash: true})
+	if err != nil {
+		t.Fatalf("Open with the hash check: %v", err)
+	}
+	_ = set.Close()
+}
+
+type addrErr struct{}
+
+func (addrErr) Error() string { return "fault" }
+func (addrErr) Addr() uintptr { return 1 }
+
+func TestOnlyAnAddressFaultIsAFault(t *testing.T) {
+	if !isFault(addrErr{}) || isFault(errors.New("x")) || isFault("boom") {
+		t.Fatal("isFault told a decoder bug from a disk fault wrongly")
+	}
+}

@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	policyv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/policy/v1"
+
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/alert"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store"
 )
@@ -30,7 +32,7 @@ func TestTheFirstImageWaitsForTheFirstSetOnlyWhenThereIsOneToWaitFor(t *testing.
 	}
 
 	a = gateAgent(t, &now)
-	a.catWanted.Store(true)
+	a.catalogWanted(&policyv1.CatalogRef{})
 	if a.imageGateOpen() {
 		t.Fatal("a new node with a wanted set was not held")
 	}
@@ -46,7 +48,7 @@ func TestTheFirstImageWaitsForTheFirstSetOnlyWhenThereIsOneToWaitFor(t *testing.
 	// Serving the first set releases it at once.
 	now = t0
 	a = gateAgent(t, &now)
-	a.catWanted.Store(true)
+	a.catalogWanted(&policyv1.CatalogRef{})
 	if a.imageGateOpen() {
 		t.Fatal("held node was open")
 	}
@@ -57,8 +59,8 @@ func TestTheFirstImageWaitsForTheFirstSetOnlyWhenThereIsOneToWaitFor(t *testing.
 
 	// A node that served an image before is never held.
 	a = gateAgent(t, &now)
-	a.catWanted.Store(true)
-	a.hadImage = true
+	a.catalogWanted(&policyv1.CatalogRef{})
+	a.imageServed.Store(true)
 	if !a.imageGateOpen() {
 		t.Fatal("a node with an image was held")
 	}
@@ -66,7 +68,7 @@ func TestTheFirstImageWaitsForTheFirstSetOnlyWhenThereIsOneToWaitFor(t *testing.
 	// The wait is configurable, for tests of the whole agent.
 	a = gateAgent(t, &now)
 	a.cfg.FirstSetWait = time.Second
-	a.catWanted.Store(true)
+	a.catalogWanted(&policyv1.CatalogRef{})
 	now = t0.Add(2 * time.Second)
 	if !a.imageGateOpen() {
 		t.Fatal("Config.FirstSetWait was not used")
@@ -83,11 +85,11 @@ func TestCatalogAckIsTheHeartbeatVersion(t *testing.T) {
 		t.Fatal("an ack was not kept")
 	}
 	a.onCatalogAck(5, "open")
-	if a.catAcked.Load() != 4 || mem.Count(alert.CatalogRefused) != 1 {
-		t.Fatalf("a refusal changed the version to %d or raised %d alerts", a.catAcked.Load(), mem.Count(alert.CatalogRefused))
+	if a.catAcked.Load() != 4 || mem.Count(alert.CatalogDNSRefused) != 1 {
+		t.Fatalf("a refusal changed the version to %d or raised %d alerts", a.catAcked.Load(), mem.Count(alert.CatalogDNSRefused))
 	}
 	a.onCatalogAck(5, "")
-	if a.catAcked.Load() != 5 || mem.Cleared(alert.CatalogRefused) < 2 {
+	if a.catAcked.Load() != 5 || mem.Cleared(alert.CatalogDNSRefused) < 2 {
 		t.Fatal("a good ack did not end the alert")
 	}
 	h := a.sockHandlers()
@@ -101,4 +103,59 @@ func TestCatalogAckIsTheHeartbeatVersion(t *testing.T) {
 func TestReportCatalogBlobBeforeTheControlClientExists(t *testing.T) {
 	a := &Agent{}
 	a.reportCatalogBlob([32]byte{1}, "bad_magic")
+}
+
+// The wait runs from the moment the log first names a reference, not from the start of the agent:
+// a node that waited an hour for its first entry is held for its first set all the same.
+func TestTheWaitForTheFirstSetRunsFromTheFirstReference(t *testing.T) {
+	t0 := time.Unix(1_000_000, 0)
+	now := t0
+	a := gateAgent(t, &now)
+	now = t0.Add(2 * time.Hour)
+	a.catalogWanted(&policyv1.CatalogRef{})
+	if a.imageGateOpen() {
+		t.Fatal("the wait was counted from the start of the agent")
+	}
+	now = now.Add(firstSetWait)
+	if !a.imageGateOpen() {
+		t.Fatal("not released FirstSetWait after the reference")
+	}
+}
+
+// A gate that holds nothing sends nothing: the sweep's tick must not publish the current image of
+// a node that waits for no set, or dns would confirm the image of an entry whose batch is not
+// finished and the revocations of that entry would end early.
+func TestGateTickSendsOnlyAnImageItHeld(t *testing.T) {
+	t0 := time.Unix(1_000_000, 0)
+	now := t0
+	a := gateAgent(t, &now)
+	a.catalogWanted(&policyv1.CatalogRef{})
+	a.gateTick()
+	if a.imageServed.Load() || a.imageHeld.Load() {
+		t.Fatal("the tick sent or held an image that nobody published")
+	}
+	a.publishImage("img-1")
+	if !a.imageHeld.Load() || a.imageServed.Load() {
+		t.Fatal("the first image of a node with a wanted set was not held")
+	}
+	now = t0.Add(firstSetWait)
+	a.gateTick()
+	if a.imageHeld.Load() || !a.catGateOpen.Load() {
+		t.Fatal("the held image was not released by the timeout")
+	}
+}
+
+// dns's refusal has its own alert: an ack of the set already in use must not end the agent's
+// own refusal of a newer one.
+func TestAnAckDoesNotEndTheAgentsOwnRefusal(t *testing.T) {
+	mem := &alert.Memory{}
+	a := &Agent{al: mem}
+	a.onCatalogAck(4, "open")
+	a.onCatalogAck(3, "")
+	if mem.Cleared(alert.CatalogRefused) != 0 {
+		t.Fatal("an ack ended the agent's catalog_refused")
+	}
+	if mem.Cleared(alert.CatalogDNSRefused) == 0 {
+		t.Fatal("a good ack did not end dns's refusal")
+	}
 }

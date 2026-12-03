@@ -84,9 +84,10 @@ func (a *Agent) publishAll() {
 
 // publishImage tells dns that image name is the one to serve from.
 func (a *Agent) publishImage(name string) {
-	if !a.imageGateOpen() {
+	if a.holdImage() {
 		return // the first image of a new node waits for its first catalogue set (catalogpart.go)
 	}
+	a.imageServed.Store(true)
 	a.publish("image", &sock.Msg{Type: sock.TypeImage, Image: &sock.Image{Name: name}})
 }
 

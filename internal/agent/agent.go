@@ -199,7 +199,14 @@ type Agent struct {
 	catAcked    atomic.Uint64
 	catWanted   atomic.Bool
 	catGateOpen atomic.Bool
-	hadImage    bool
+	// catWantedAt is when the log first named a reference (unix nanoseconds, 0 before): the wait of
+	// the first image runs from there and not from the start of the agent, because a node may wait
+	// a long time for its first entry.
+	catWantedAt atomic.Int64
+	// imageServed is set when an image was handed to dns (or one was already on disk at start),
+	// and imageHeld when the gate kept one back, so the gate releases only what it held.
+	imageServed atomic.Bool
+	imageHeld   atomic.Bool
 	// imageAckSeq is the applied_seq of the image dns last confirmed it opened and serves
 	// from (ImageAck). A revocation ends at this and nowhere earlier: AppliedSeq moves
 	// before the image swap, a swap can fail, and dns can fail to open a published image,
@@ -357,7 +364,7 @@ func New(cfg Config) (*Agent, error) {
 		return nil, fmt.Errorf("agent: open the applied state: %w", err)
 	}
 	a.app = app
-	a.hadImage = a.currentImage() != ""
+	a.imageServed.Store(a.currentImage() != "")
 	a.cat = a.newCatalogManager()
 	if len(rep.Load.Lost) > 0 {
 		a.al.Alert(alert.Alert{Code: alert.StateDamaged, Detail: "the applied state was repaired at start"})
