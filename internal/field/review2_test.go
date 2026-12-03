@@ -2,9 +2,11 @@ package field
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -81,5 +83,26 @@ func TestSecretsHoldTheIdOfAnyClientSuffix(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("the bare id is not a secret")
+	}
+}
+
+// NS red-1: freePort hands out a number that is free on every address the fake binds and
+// never the same number twice, so ProxyHTTP and ProxyTLS cannot collide on 127.0.0.2.
+// The collision itself depends on the kernel, so this checks the guarantee, not the race.
+func TestFreePortIsFreeOnEveryFakeAddressAndNeverRepeats(t *testing.T) {
+	seen := map[int]bool{}
+	for i := 0; i < 30; i++ {
+		p := freePort(t)
+		if seen[p] {
+			t.Fatalf("port %d handed out twice", p)
+		}
+		seen[p] = true
+		for _, ip := range []string{fDNS, fProxy, fFree, fFallback} {
+			l, err := net.Listen("tcp", net.JoinHostPort(ip, strconv.Itoa(p)))
+			if err != nil {
+				t.Fatalf("port %d is not free on %s: %v", p, ip, err)
+			}
+			l.Close()
+		}
 	}
 }

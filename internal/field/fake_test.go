@@ -85,19 +85,62 @@ func testCert(t *testing.T, names []string) (tls.Certificate, *x509.CertPool) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: k, Leaf: leaf}, pool
 }
 
-// freePort finds a port that is free for TCP and UDP on 127.0.0.1.
+// handedOut keeps every port freePort gave out in this process. A probe socket is closed
+// again right away, so without the set two calls could get the same number, and
+// ProxyHTTP and ProxyTLS would then fight for one port on 127.0.0.2.
+var (
+	handedOutMu sync.Mutex
+	handedOut   = map[int]bool{}
+)
+
+// freePort finds a port that is free for TCP and UDP on every address the fake node
+// binds (127.0.0.1 to 127.0.0.4), not only on 127.0.0.1. The fake listens on .2 to .4
+// as well, and a client connection to one of them takes its source port on that same
+// address, so a probe on 127.0.0.1 alone can pick a number that is taken there.
 func freePort(t *testing.T) int {
 	t.Helper()
-	for i := 0; i < 50; i++ {
+	ips := []string{fDNS, fProxy, fFree, fFallback}
+	for i := 0; i < 200; i++ {
 		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
 		port := pc.LocalAddr().(*net.UDPAddr).Port
-		l, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
 		pc.Close()
-		if err == nil {
-			l.Close()
+		handedOutMu.Lock()
+		taken := handedOut[port]
+		handedOutMu.Unlock()
+		if taken {
+			continue
+		}
+		var held []io.Closer
+		ok := true
+		for _, ip := range ips {
+			addr := net.JoinHostPort(ip, strconv.Itoa(port))
+			l, err := net.Listen("tcp", addr)
+			if err != nil {
+				ok = false
+				break
+			}
+			held = append(held, l)
+			u, err := net.ListenPacket("udp", addr)
+			if err != nil {
+				ok = false
+				break
+			}
+			held = append(held, u)
+		}
+		for _, c := range held {
+			c.Close()
+		}
+		if !ok {
+			continue
+		}
+		handedOutMu.Lock()
+		dup := handedOut[port]
+		handedOut[port] = true
+		handedOutMu.Unlock()
+		if !dup {
 			return port
 		}
 	}
