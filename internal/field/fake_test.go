@@ -378,10 +378,13 @@ func (f *fake) config() *Config {
 	}
 	c.WithDefaults()
 	c.Lookup = func(ctx context.Context, name string) ([]netip.Addr, error) {
-		if name == fDoH && f.held.Load() {
-			return []netip.Addr{netip.MustParseAddr(fFallback)}, nil
-		}
-		if name == fDoH {
+		// Every Endpoint host name (DoH, DoT and DoQ may differ) resolves to the
+		// primary, and to the fallback while it is held: a reconnecting client of
+		// any protocol looks up its own host name.
+		if name == fDoH || name == fDoT || name == fDoQ {
+			if f.held.Load() {
+				return []netip.Addr{netip.MustParseAddr(fFallback)}, nil
+			}
 			return []netip.Addr{netip.MustParseAddr(fDNS)}, nil
 		}
 		f.mu.Lock()
