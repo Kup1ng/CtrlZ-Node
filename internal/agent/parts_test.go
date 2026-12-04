@@ -30,7 +30,15 @@ func TestFaultsSetListAndRange(t *testing.T) {
 	}
 	// Zero, a value the hub does not know, and one past the bit set change nothing:
 	// the hub refuses a whole Heartbeat that carries one.
-	for _, v := range []hubv1.NodeFault{0, -1, 6, 40} {
+	// The first value past the enum is derived, not written down: the enum grows with
+	// each shared release (6 to 10 are P6's), and a literal 6 went stale with 1.14.0.
+	past := hubv1.NodeFault(1)
+	for v := range hubv1.NodeFault_name {
+		if hubv1.NodeFault(v) >= past {
+			past = hubv1.NodeFault(v) + 1
+		}
+	}
+	for _, v := range []hubv1.NodeFault{0, -1, past, 32, 40} {
 		f.Set(v, true)
 	}
 	if got := f.List(); len(got) != 1 {

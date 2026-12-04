@@ -215,6 +215,24 @@ func (c *Conns) Tick() {
 	c.mu.Unlock()
 }
 
+// capRefusal is the first part of acquire's order: the entry, endpoint and source caps,
+// judged before any exit or node pool. AdmitAt runs it too when no exit has room, so the
+// counter names the same cause as acquire does whichever cap is also reached (SH14N-r1-1,
+// SH14N-r1-2). Callers hold c.mu.
+func (c *Conns) capRefusal(pl *place) string {
+	switch {
+	case pl.entryCap > 0 && c.entryOpen[pl.entry] >= pl.entryCap:
+		return "entry_open"
+	case !pl.shared && c.epOpen[pl.ep] >= c.lim.EndpointOpen:
+		return "endpoint_open"
+	case !pl.shared && c.epSrcN[epSrc{pl.ep, pl.src}] >= c.lim.EndpointSource:
+		return "source_open"
+	case pl.shared && c.srcOpen[pl.src] >= c.lim.EndpointSource:
+		return "source_open"
+	}
+	return ""
+}
+
 // acquire charges a place. With force it never refuses (a connection that already
 // exists). The reason is a counter name.
 func (c *Conns) acquire(pl *place, force bool, now time.Time) string {
@@ -238,15 +256,8 @@ func (c *Conns) acquire(pl *place, force bool, now time.Time) string {
 		return ""
 	}
 	if !force {
-		switch {
-		case pl.entryCap > 0 && c.entryOpen[pl.entry] >= pl.entryCap:
-			return "entry_open"
-		case !pl.shared && c.epOpen[pl.ep] >= c.lim.EndpointOpen:
-			return "endpoint_open"
-		case !pl.shared && c.epSrcN[epSrc{pl.ep, pl.src}] >= c.lim.EndpointSource:
-			return "source_open"
-		case pl.shared && c.srcOpen[pl.src] >= c.lim.EndpointSource:
-			return "source_open"
+		if r := c.capRefusal(pl); r != "" {
+			return r
 		}
 	}
 	ex := c.exitPool(pl.exit)
@@ -401,11 +412,11 @@ func (c *Conns) AdmitAt(gen, id uint64, src netip.Addr, h Hit, exits []string, s
 			}
 		}
 		if len(rooms) == 0 {
-			// The entry's cap is the first refusal of acquire. A full entry says so here too, so the
-			// counter names the same cause whether or not an exit also has no room (vector g-027).
-			r := "exit_open"
-			if pl.entryCap > 0 && c.entryOpen[pl.entry] >= pl.entryCap {
-				r = "entry_open"
+			// acquire judges the entry, endpoint and source caps before the exit. Do the same here, so
+			// the counter names the same cause whether or not an exit also has no room (vector g-027).
+			r := c.capRefusal(&pl)
+			if r == "" {
+				r = "exit_open"
 			}
 			c.cnt(r)
 			return nil, nil, r

@@ -97,6 +97,23 @@ func TestEntryCapAndExitRoom(t *testing.T) {
 	}
 }
 
+// When the endpoint's cap is reached and the exit has no room for the account either, the
+// refusal names the endpoint, the first cap acquire judges, not the exit (SH14N-r1-1, r1-2).
+func TestEndpointCapBesideFullExitIsCountedAsEndpoint(t *testing.T) {
+	c := newClock()
+	// A ninth of 30 gives one account four places of the exit; the endpoint's cap is the same four.
+	cs, _ := newConns(c, func(l *Limits) { l.EndpointOpen = 4; l.ExitOpen = 30 })
+	for i := 0; i < 4; i++ {
+		nm := []byte{1, byte('a' + i), 0}
+		if _, _, why := cs.Admit(uint64(1+i), srcA, hit(nm, srcA, outL1, holder(1, 1)), []string{"e1"}, "s"); why != "" {
+			t.Fatalf("place %d: %q", i, why)
+		}
+	}
+	if _, _, why := cs.Admit(10, srcA, hit([]byte{1, 'z', 0}, srcA, outL1, holder(1, 1)), []string{"e1"}, "s"); why != "endpoint_open" {
+		t.Fatalf("a full endpoint beside a full exit is refused for %q, want endpoint_open", why)
+	}
+}
+
 // A close with no byte from the target keeps the place counted until dial_hold after
 // the dial began; a move on silence keeps the left dial's place and charges the new
 // exit (5.5).
