@@ -247,13 +247,14 @@ func TestOpenPlainDir(t *testing.T) {
 // the chain still applies.
 func TestChainDirBehindARootOwnedLink(t *testing.T) {
 	d, rootPath, chain := oneStepRoot(t)
-	// chain is d/keys/roots; reach it through a link above keys.
+	// chain is d/keys/roots and d is the state directory. The link goes above d (a /var/lib on
+	// another disk); a link that is d itself is the agent's side of the line and is refused.
 	link := filepath.Join(t.TempDir(), "disk")
-	if err := os.Symlink(d, link); err != nil {
+	if err := os.Symlink(filepath.Dir(d), link); err != nil {
 		t.Skip("no symlinks here")
 	}
 	var out, errb bytes.Buffer
-	via := filepath.Join(link, "keys", filepath.Base(chain))
+	via := filepath.Join(link, filepath.Base(d), "keys", filepath.Base(chain))
 	if code := mainWith(rootCmd(rootPath, via), &out, &errb, noDeny); code != ExitOK || heldVersion(t, rootPath) != 2 {
 		t.Fatalf("exit %d %s: a link above the agent's directories refused the chain", code, errb.String())
 	}
