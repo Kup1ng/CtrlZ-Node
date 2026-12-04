@@ -165,6 +165,7 @@ func (e Env) Do(ctx context.Context, v uint64) error {
 		return fmt.Errorf("version %d is not above the installed version %d", v, installed)
 	}
 
+	e.sweepStaleStages()
 	stage, err := os.MkdirTemp(e.StageParent, "ctrlz-upgrade-")
 	if err != nil {
 		return fmt.Errorf("staging directory: %w", err)
@@ -174,7 +175,7 @@ func (e Env) Do(ctx context.Context, v uint64) error {
 		return err
 	}
 
-	src, err := os.OpenRoot(filepath.Join(e.Bundles, "node", strconv.FormatUint(v, 10)))
+	src, err := openPlainRoot(e.Bundles, "node", strconv.FormatUint(v, 10))
 	if err != nil {
 		return errors.New("no downloaded bundle of that version")
 	}

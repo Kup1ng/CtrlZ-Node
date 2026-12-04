@@ -149,6 +149,7 @@ func (e XrayEnv) installXray(ctx context.Context, tag string) error {
 	if err != nil {
 		return err
 	}
+	e.sweepStaleStages()
 	stage, err := os.MkdirTemp(e.StageParent, "ctrlz-upgrade-")
 	if err != nil {
 		return fmt.Errorf("staging directory: %w", err)
@@ -157,7 +158,7 @@ func (e XrayEnv) installXray(ctx context.Context, tag string) error {
 	if err := os.Chmod(stage, 0o700); err != nil {
 		return err
 	}
-	src, err := os.OpenRoot(filepath.Join(e.Bundles, "xray", tag))
+	src, err := openPlainRoot(e.Bundles, "xray", tag)
 	if err != nil {
 		return errors.New("no downloaded bundle of that release")
 	}

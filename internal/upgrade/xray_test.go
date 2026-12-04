@@ -72,7 +72,6 @@ type xrayBuild struct {
 	foreign bool   // sign with a key the root does not hold
 	binary  string // XRAY-BINARY when empty
 	tamper  func(dir string)
-	licence bool
 }
 
 // publish builds the Xray bundle with the release job's builder (bundle.BuildXray), signs it the
@@ -102,10 +101,10 @@ func (h *xhost) publish(t *testing.T, b xrayBuild) {
 	write(t, filepath.Join(work, "xray"), b.binary)
 	o := bundle.XrayOptions{Out: filepath.Join(work, "out"), Version: b.version, MinVersion: 1, CreatedAt: 1, ExpiresAt: b.expires,
 		Tag: b.tag, Xray: filepath.Join(work, "xray")}
-	if b.licence {
-		write(t, filepath.Join(work, "LICENCE"), "MPL-2.0")
-		o.Licence = filepath.Join(work, "LICENCE")
-	}
+	// The builder takes no bundle without them (7.1); the upgrade installs bin/xray and ignores both.
+	write(t, filepath.Join(work, "LICENCE"), "MPL-2.0")
+	write(t, filepath.Join(work, "NOTICE"), "source link")
+	o.Licence, o.Notice = filepath.Join(work, "LICENCE"), filepath.Join(work, "NOTICE")
 	if _, err := bundle.BuildXray(o); err != nil {
 		t.Fatal(err)
 	}
@@ -306,22 +305,31 @@ func TestUpgradeXrayRefusesWhatDoesNotVerify(t *testing.T) {
 }
 
 func TestUpgradeXrayRefusesALinkedWantedFile(t *testing.T) {
-	h := newXrayHost(t, "ok.example")
-	if runtime.GOOS == "windows" {
-		t.Skip("the open that refuses a link is the unix one")
-	}
-	real := h.env.Wanted + ".real"
-	if err := os.Rename(h.env.Wanted, real); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(real, h.env.Wanted); err != nil {
-		t.Skip("no symlinks here")
-	}
-	if err := h.env.DoXray(context.Background(), xrayTag); err == nil {
-		t.Fatal("a symlinked wanted.json was read")
-	}
-	if h.read(t, h.env.Layout.Candidate()) != "<none>" {
-		t.Fatal("a candidate was written")
+	// An absolute target is refused by the root itself (it escapes); a relative one inside the
+	// directory is followed by os.Root unless openRegular checks it, so both are tried.
+	for name, target := range map[string]func(real string) string{
+		"absolute": func(real string) string { return real },
+		"relative": func(real string) string { return filepath.Base(real) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newXrayHost(t, "ok.example")
+			if runtime.GOOS == "windows" {
+				t.Skip("the open that refuses a link is the unix one")
+			}
+			real := h.env.Wanted + ".real"
+			if err := os.Rename(h.env.Wanted, real); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target(real), h.env.Wanted); err != nil {
+				t.Skip("no symlinks here")
+			}
+			if err := h.env.DoXray(context.Background(), xrayTag); err == nil {
+				t.Fatal("a symlinked wanted.json was read")
+			}
+			if h.read(t, h.env.Layout.Candidate()) != "<none>" {
+				t.Fatal("a candidate was written")
+			}
+		})
 	}
 }
 

@@ -8,7 +8,8 @@
 // manifest offline (3.3). A build with the ctrlz_lab tag also has `sign-lab`
 // for dev and lab runs.
 //
-//	ctrlz-bundle build-xray --out DIR --version N --min-version N --created T --expires T //	    --tag vX.Y.Z --xray-bin PATH [--licence PATH] [--notice PATH]
+//	ctrlz-bundle build-xray --out DIR --version N --min-version N --created T --expires T \
+//	    --tag vX.Y.Z --xray-bin PATH --licence PATH --notice PATH
 //
 // `build-xray` is the same for an Xray bundle (p4b-proxy 7.7: bin/xray of one release, KIND_XRAY,
 // the release tag signed). The version is that kind's own number, counted apart from the node's.
@@ -82,8 +83,8 @@ func buildXray(args []string) int {
 	fs.StringVar(&o.Xray, "xray-bin", "", "")
 	fs.StringVar(&o.Licence, "licence", "", "")
 	fs.StringVar(&o.Notice, "notice", "", "")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || o.Tag == "" || o.Xray == "" {
-		fmt.Fprintln(os.Stderr, "usage: ctrlz-bundle build-xray --out DIR --version N --min-version N --created T --expires T --tag vX.Y.Z --xray-bin FILE [--licence FILE] [--notice FILE]")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || o.Tag == "" || o.Xray == "" || o.Licence == "" || o.Notice == "" {
+		fmt.Fprintln(os.Stderr, "usage: ctrlz-bundle build-xray --out DIR --version N --min-version N --created T --expires T --tag vX.Y.Z --xray-bin FILE --licence FILE --notice FILE")
 		return 2
 	}
 	m, err := bundle.BuildXray(o)

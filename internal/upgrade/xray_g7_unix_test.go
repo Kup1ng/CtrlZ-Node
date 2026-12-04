@@ -87,6 +87,17 @@ func within(p string, allowed []string) bool {
 	return false
 }
 
+// relink moves p aside to p+".real" and puts a relative link to it in its place.
+func relink(t *testing.T, p string) {
+	t.Helper()
+	if err := os.Rename(p, p+".real"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Base(p)+".real", p); err != nil {
+		t.Skip("no symlinks here")
+	}
+}
+
 func TestUpgradeXrayChangesNoFileButThoseOfThe77(t *testing.T) {
 	type variant struct {
 		name  string
@@ -107,6 +118,34 @@ func TestUpgradeXrayChangesNoFileButThoseOfThe77(t *testing.T) {
 			if err := os.Symlink(real, h.env.Wanted); err != nil {
 				t.Skip("no symlinks here")
 			}
+		}, false},
+		{"wanted.json is a relative link", func(t *testing.T, h *xhost) {
+			// os.Root follows a link whose target stays inside the directory, so this is the case
+			// O_NOFOLLOW alone does not refuse.
+			real := h.env.Wanted + ".real"
+			if err := os.Rename(h.env.Wanted, real); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Base(real), h.env.Wanted); err != nil {
+				t.Skip("no symlinks here")
+			}
+		}, false},
+		// G7 names links at every path below /var/lib/ctrlz: the bundle directory of the release
+		// and the files in it. Each is a link to a copy that stays inside the same directory.
+		{"the release directory is a link", func(t *testing.T, h *xhost) {
+			relink(t, filepath.Join(h.d, "var/lib/ctrlz/bundles/xray", xrayTag))
+		}, false},
+		{"bundles/xray is a link", func(t *testing.T, h *xhost) {
+			relink(t, filepath.Join(h.d, "var/lib/ctrlz/bundles/xray"))
+		}, false},
+		{"manifest.json is a link", func(t *testing.T, h *xhost) {
+			relink(t, filepath.Join(h.d, "var/lib/ctrlz/bundles/xray", xrayTag, "manifest.json"))
+		}, false},
+		{"bin/xray is a link", func(t *testing.T, h *xhost) {
+			relink(t, filepath.Join(h.d, "var/lib/ctrlz/bundles/xray", xrayTag, "bin", "xray"))
+		}, false},
+		{"bin is a link", func(t *testing.T, h *xhost) {
+			relink(t, filepath.Join(h.d, "var/lib/ctrlz/bundles/xray", xrayTag, "bin"))
 		}, false},
 		{"wanted.json is a FIFO", func(t *testing.T, h *xhost) {
 			if err := os.Remove(h.env.Wanted); err != nil {

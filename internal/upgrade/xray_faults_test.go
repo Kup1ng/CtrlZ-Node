@@ -66,7 +66,7 @@ func (h *xhost) assertRefusedClean(t *testing.T, name string, err error) {
 // copied into the install.
 func TestXrayBundleRoundTripThroughVerifyAndUpgrade(t *testing.T) {
 	h := newXrayHost(t, "ok.example")
-	h.publish(t, xrayBuild{licence: true, tamper: func(dir string) {
+	h.publish(t, xrayBuild{tamper: func(dir string) {
 		if err := os.WriteFile(filepath.Join(dir, "bin", "evil"), []byte("EVIL"), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -74,7 +74,7 @@ func TestXrayBundleRoundTripThroughVerifyAndUpgrade(t *testing.T) {
 	src := filepath.Join(h.d, "var/lib/ctrlz/bundles/xray", xrayTag)
 	// ctrlz-verify wants a directory of exactly the listed files, so check a clean build of the same.
 	clean := newXrayHost(t, "ok.example")
-	clean.publish(t, xrayBuild{licence: true})
+	clean.publish(t, xrayBuild{})
 	csrc := filepath.Join(clean.d, "var/lib/ctrlz/bundles/xray", xrayTag)
 	check := func(tag, kind string, installed string) int {
 		var out, errb bytes.Buffer

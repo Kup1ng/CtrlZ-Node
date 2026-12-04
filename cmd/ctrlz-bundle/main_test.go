@@ -64,8 +64,14 @@ func TestBuildXrayWritesTheBundleAndTheUnsignedManifest(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(d, "xray"), []byte("X"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	for _, n := range []string{"LICENSE", "NOTICE"} {
+		if err := os.WriteFile(filepath.Join(d, n), []byte(n), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	out := filepath.Join(d, "out")
 	args := []string{"build-xray", "--out", out, "--version", "2", "--min-version", "1", "--created", "1", "--expires", "4102444800",
+		"--licence", filepath.Join(d, "LICENSE"), "--notice", filepath.Join(d, "NOTICE"),
 		"--tag", "v26.11.9", "--xray-bin", filepath.Join(d, "xray")}
 	if code := run(args); code != 0 {
 		t.Fatalf("exit %d", code)
@@ -85,6 +91,10 @@ func TestBuildXrayWritesTheBundleAndTheUnsignedManifest(t *testing.T) {
 	notRelease[2], notRelease[len(notRelease)-3] = filepath.Join(d, "out3"), "latest"
 	if run(notRelease) != 1 {
 		t.Error("a tag that is no release must fail the build")
+	}
+	// The MPL-2.0 text and the source notice travel with the binary (7.1): without either, usage.
+	if run(append(append([]string{}, args[:11]...), args[15:]...)) != 2 {
+		t.Error("a build without its licence and notice must exit 2")
 	}
 	bad := append(append([]string{}, args...), "--licence", filepath.Join(d, "missing"))
 	bad[2] = filepath.Join(d, "out2")

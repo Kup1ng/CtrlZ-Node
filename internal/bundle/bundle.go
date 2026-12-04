@@ -240,7 +240,11 @@ func Stamp(script []byte, verifySum [32]byte, version uint64) ([]byte, error) {
 	return bytes.Replace(out, []byte(VersionPlaceholder), []byte(strconv.FormatUint(version, 10)), 1), nil
 }
 
-func readRegular(p string) ([]byte, error) {
+func readRegular(p string) ([]byte, error) { return readRegularMax(p, manifest.MaxFileSize) }
+
+// readRegularMax is readRegular with a lower cap, judged on the size Lstat reports before a byte is
+// read, so a file over the cap is refused instead of loaded whole first.
+func readRegularMax(p string, max int64) ([]byte, error) {
 	fi, err := os.Lstat(p)
 	if err != nil {
 		return nil, err
@@ -248,7 +252,7 @@ func readRegular(p string) ([]byte, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", p)
 	}
-	if fi.Size() > manifest.MaxFileSize {
+	if fi.Size() > max {
 		return nil, fmt.Errorf("%s is over the file size cap", p)
 	}
 	return os.ReadFile(p)

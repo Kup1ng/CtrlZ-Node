@@ -49,7 +49,9 @@ Result: ........ s. Fallback to plaintext DNS: yes / no.
 
 This checks that the panel's setup verification tells the truth when the browser does its own encrypted DNS instead of the system's. The page makes the browser fetch `https://<label>.verify.<zone>/v` with a fresh random label every 3 seconds for at most 2 minutes. Its states are: pending, partial (the label reached a node, but not through this Endpoint's resolver identity), success (two probes in a row seen through this Endpoint) and timeout. When the verification is hidden, the page shows the manual `dig` check instead; write that down.
 
-Do each case below once on the test Endpoint, with Plain DNS off on the device so only encrypted DNS can identify it. For every case write what the page shows after the 2 minutes, in the words of the page, and whether the label query reached a node. Ask us to read that from the node counters at the time you give us: which node (primary or fallback) saw a `verify` query for this Endpoint, and over which protocol (DoH, DoH3 or DoT). Never read a label out to us: it is a throwaway value and we do not need it.
+This section needs the public certificate that covers `verify.<zone>` to be uploaded first. If the page shows the manual `dig` check instead of the verification, write that down and stop this section: the six cases cannot pass until it is uploaded, so tell us and we will not count the run as a failure.
+
+Do each case below once on the test Endpoint, with Plain DNS off on the device so only encrypted DNS can identify it. For every case write what the page shows after the 2 minutes, in the words of the page, and the protocol its success text names (for example "over DoH"), when it shows success. The nodes keep no count of verify queries per Endpoint or per label, by design (a node never learns which Endpoint a label belongs to), so there is nothing to read from the node side and nothing to ask us for. Never read a label out to us: it is a throwaway value and we do not need it.
 
 1. Android Chrome, Secure DNS on with the custom provider (the DoH address of the Endpoint). Open the panel setup verification for the Endpoint and press the check.
 2. Android Chrome, Secure DNS off and the system Private DNS set to the Endpoint's DoT name. Same check (the browser follows the system here).
@@ -58,7 +60,7 @@ Do each case below once on the test Endpoint, with Plain DNS off on the device s
 5. iPhone with a browser whose own secure DNS is on (Chrome or Firefox for iOS) and the profile installed. Same check, and write which setting of the browser was on.
 6. iPhone with the browser's own secure DNS on another provider and the profile removed. The page must not say success.
 
-| Case | Page shows after 2 minutes | Label query reached a node (which, protocol) | Notes |
+| Case | Page shows after 2 minutes | Protocol named by the success text | Notes |
 |---|---|---|---|
 | 1. Android Chrome, own DoH to us | | | |
 | 2. Android, system DoT, Chrome secure DNS off | | | |
@@ -67,7 +69,7 @@ Do each case below once on the test Endpoint, with Plain DNS off on the device s
 | 5. iPhone, browser secure DNS on, profile | | | |
 | 6. iPhone, browser secure DNS on another provider, no profile | | | |
 
-Passes when the page shows success in cases 1, 2, 4 and 5, shows no success in cases 3 and 6, and the node counters agree with it (a query through this Endpoint reached a node in the success cases and none did in the others). Any other result: write the browser and its version.
+Passes when the page shows success in cases 1, 2, 4 and 5, shows no success in cases 3 and 6. Any other result: write the browser and its version.
 
 ## 5. Block page, with and without the root
 
