@@ -103,11 +103,19 @@ func TestFullQueueRefusesADomainTestAndKeepsTheConnection(t *testing.T) {
 	eventually(t, "dns connected", s.Connected)
 	// c never reads again, so the socket buffer fills and then the 256 slots.
 	big := &Msg{Type: TypeDomainTest, DomainTest: &DomainTest{Test: bytes.Repeat([]byte{1}, MaxDomainTestWire)}}
+	// The first refusal only says the 256 slots are full at that instant: the writer goroutine
+	// may still be moving them into a socket buffer that has room, and it frees slots during
+	// the pause below. So fill, let the writer settle, and stop only when a send is still
+	// refused after the pause, which means the writer is blocked on a full socket.
 	refused := false
-	for i := 0; i < 20000 && !refused; i++ {
-		if !s.Send(big) {
-			refused = true
+	for round := 0; round < 200 && !refused; round++ {
+		for i := 0; i < 20000; i++ {
+			if !s.Send(big) {
+				break
+			}
 		}
+		time.Sleep(50 * time.Millisecond)
+		refused = !s.Send(big)
 	}
 	if !refused {
 		t.Fatal("the queue never filled")
