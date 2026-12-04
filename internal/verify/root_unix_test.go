@@ -4,6 +4,7 @@ package verify
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -158,62 +159,103 @@ func TestChainDirLinkIsRefused(t *testing.T) {
 	}
 }
 
-// OpenHeldDir is the open that follows the Lstat: whatever is swapped in for the directory
-// between the two is refused at once, a FIFO included.
-func TestOpenHeldDirRefusesASwap(t *testing.T) {
+// OpenPlainDir walks from a held descriptor: a link, a FIFO or a file at any step is refused
+// at once (a FIFO must not block), a missing directory stays os.ErrNotExist, and a link above
+// base (a root-owned prefix) is followed.
+func TestOpenPlainDir(t *testing.T) {
 	d := t.TempDir()
-	p := filepath.Join(d, "dir")
-	if err := os.Mkdir(p, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(d, "base", "a", "b"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	want, err := os.Lstat(p)
-	if err != nil {
+	base := filepath.Join(d, "base")
+	open := func(base string, below ...string) error {
+		done := make(chan error, 1)
+		go func() {
+			r, err := OpenPlainDir(base, below...)
+			if r != nil {
+				_ = r.Close()
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(10 * time.Second):
+			t.Fatal("OpenPlainDir hangs")
+			return nil
+		}
+	}
+	if err := open(base, "a", "b"); err != nil {
+		t.Fatalf("a plain tree: %v", err)
+	}
+	if err := open(base, "a", "missing"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a missing directory: %v", err)
+	}
+	// A file, a FIFO and links in each position.
+	if err := os.WriteFile(filepath.Join(base, "file"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if r, err := OpenHeldDir(p, want); err != nil {
-		t.Fatalf("the directory itself: %v", err)
-	} else {
-		_ = r.Close()
+	if err := open(base, "file"); !errors.Is(err, errNotPlain) {
+		t.Fatalf("a file: %v", err)
 	}
-	if err := os.Remove(p); err != nil {
-		t.Fatal(err)
-	}
-	if err := syscall.Mkfifo(p, 0o644); err != nil {
+	if err := syscall.Mkfifo(filepath.Join(base, "fifo"), 0o644); err != nil {
 		t.Skip("no fifo here")
 	}
-	done := make(chan error, 1)
-	go func() {
-		r, err := OpenHeldDir(p, want)
-		if r != nil {
-			_ = r.Close()
-		}
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("a FIFO was opened as the directory")
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("OpenHeldDir hangs on a FIFO")
-	}
-	if err := os.Remove(p); err != nil {
-		t.Fatal(err)
+	if err := open(base, "fifo"); !errors.Is(err, errNotPlain) {
+		t.Fatalf("a FIFO: %v", err)
 	}
 	other := filepath.Join(d, "other")
-	if err := os.Mkdir(other, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(other, "b"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(other, p); err != nil {
+	if err := os.Symlink(other, filepath.Join(base, "last")); err != nil {
+		t.Skip("no symlinks here")
+	}
+	if err := open(base, "last"); !errors.Is(err, errNotPlain) {
+		t.Fatalf("a link as the last directory: %v", err)
+	}
+	if err := os.Symlink(other, filepath.Join(base, "mid")); err != nil {
 		t.Fatal(err)
 	}
-	if r, err := OpenHeldDir(p, want); err == nil {
-		_ = r.Close()
-		t.Fatal("a link was followed")
+	if err := open(base, "mid", "b"); !errors.Is(err, errNotPlain) {
+		t.Fatalf("a link as an intermediate directory: %v", err)
 	}
-	if r, err := OpenHeldDir(other, want); err == nil {
-		_ = r.Close()
-		t.Fatal("another directory was taken for the one the Lstat saw")
+	if err := os.Symlink(base, filepath.Join(d, "linkbase")); err != nil {
+		t.Fatal(err)
+	}
+	if err := open(filepath.Join(d, "linkbase")); !errors.Is(err, errNotPlain) {
+		t.Fatalf("a link as base: %v", err)
+	}
+	// A link above base belongs to root and is followed: /var/lib on another disk.
+	up := filepath.Join(t.TempDir(), "up")
+	if err := os.Symlink(d, up); err != nil {
+		t.Fatal(err)
+	}
+	if err := open(filepath.Join(up, "base"), "a", "b"); err != nil {
+		t.Fatalf("a link above base: %v", err)
+	}
+	// ".." and separators in a step are refused rather than resolved.
+	if err := open(base, ".."); !errors.Is(err, errNotPlain) {
+		t.Fatalf("..: %v", err)
+	}
+	if err := open(base, "a/b"); !errors.Is(err, errNotPlain) {
+		t.Fatalf("a separator: %v", err)
+	}
+}
+
+// The chain directory path may run through a link root owns (a data disk under /var/lib), and
+// the chain still applies.
+func TestChainDirBehindARootOwnedLink(t *testing.T) {
+	d, rootPath, chain := oneStepRoot(t)
+	// chain is d/keys/roots; reach it through a link above keys.
+	link := filepath.Join(t.TempDir(), "disk")
+	if err := os.Symlink(d, link); err != nil {
+		t.Skip("no symlinks here")
+	}
+	var out, errb bytes.Buffer
+	via := filepath.Join(link, "keys", filepath.Base(chain))
+	if code := mainWith(rootCmd(rootPath, via), &out, &errb, noDeny); code != ExitOK || heldVersion(t, rootPath) != 2 {
+		t.Fatalf("exit %d %s: a link above the agent's directories refused the chain", code, errb.String())
 	}
 }
 

@@ -5,22 +5,28 @@ package verify
 import (
 	"errors"
 	"os"
+	"path/filepath"
 )
 
 // The node runs on Linux only; this keeps the package building on a development host.
 func openChainFile(src *os.Root, name string) (*os.File, error) { return src.Open(name) }
 
-// OpenHeldDir is os.OpenRoot with the directory checked against what an Lstat saw.
-func OpenHeldDir(path string, want os.FileInfo) (*os.Root, error) {
-	root, err := os.OpenRoot(path)
-	if err != nil {
-		return nil, err
+// OpenPlainDir is the development-host stand-in: an Lstat walk, with no protection against a race.
+func OpenPlainDir(base string, below ...string) (*os.Root, error) {
+	path := base
+	for i := -1; i < len(below); i++ {
+		if i >= 0 {
+			path = filepath.Join(path, below[i])
+		}
+		fi, err := os.Lstat(path)
+		if err != nil {
+			return nil, err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return nil, errors.New("not a plain directory")
+		}
 	}
-	if held, err := root.Stat("."); err != nil || !os.SameFile(want, held) {
-		_ = root.Close()
-		return nil, errors.New("the directory changed while it was opened")
-	}
-	return root, nil
+	return os.OpenRoot(path)
 }
 
 func openChainDir(dir string) (*os.Root, error) { return os.OpenRoot(dir) }

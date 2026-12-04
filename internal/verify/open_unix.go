@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // errLinked is what a link met on the way to a file is refused with.
@@ -45,58 +47,79 @@ func openChainFile(src *os.Root, name string) (*os.File, error) {
 // errNotPlain is what a path with a link, a FIFO or a file in place of a directory is refused with.
 var errNotPlain = errors.New("not a plain directory")
 
-// OpenHeldDir opens path as an os.Root, where want is what an Lstat of path just showed.
-// os.OpenRoot opens with a plain open(2), so a FIFO swapped in for the directory after the
-// Lstat would block the call until a writer comes, and a link would be followed. The directory
-// is opened here with O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK instead, which returns at once for
-// both, checked to be the very directory the Lstat saw, and the Root is made from that held
-// handle through /proc/self/fd, so no second lookup of the path can be raced. The node runs
-// on Linux only, where /proc is there.
-func OpenHeldDir(path string, want os.FileInfo) (*os.Root, error) {
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+// openDirFlags is how every directory of a walk is opened. O_NOFOLLOW refuses a link and
+// O_DIRECTORY a file or FIFO, and O_NONBLOCK keeps a FIFO from blocking before either check
+// can answer.
+const openDirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC
+
+// openDirAt is openat(2) for one directory, retried on EINTR. dirfd is unix.AT_FDCWD for a path.
+func openDirAt(dirfd int, name string) (int, error) {
+	for {
+		fd, err := unix.Openat(dirfd, name, openDirFlags, 0)
+		if err != unix.EINTR {
+			return fd, err
+		}
+	}
+}
+
+// OpenPlainDir opens base/below... as an os.Root and follows no link below base. The
+// directories under /var/lib/ctrlz belong to the agent, which can swap any of them for a link
+// or a FIFO at any moment, so a walk that checks a path and then opens it can be raced: a
+// link put in place of an intermediate directory after its check is followed by every later
+// step. This walk holds a file descriptor instead. base is opened once (its own last
+// component is not followed either) and each name of below is then opened with openat(2) from
+// the descriptor held for its parent, O_NOFOLLOW|O_DIRECTORY|O_NONBLOCK, so there is no path
+// to swap between steps and a FIFO returns at once. The links above base are the caller's:
+// they are root-owned, so an operator may keep /var/lib on another disk. A directory that is
+// missing is os.ErrNotExist (a node whose root never rotated has no chain), anything that is
+// not a plain directory is errNotPlain. The Root is made from the held descriptor through
+// /proc/self/fd (the node runs on Linux only), so no second lookup of the path happens.
+func OpenPlainDir(base string, below ...string) (*os.Root, error) {
+	fd, err := openDirAt(unix.AT_FDCWD, base)
 	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+		return nil, plainErr(err)
 	}
-	f := os.NewFile(uintptr(fd), "dir")
-	defer f.Close()
-	held, err := f.Stat()
-	if err != nil || !held.IsDir() || !os.SameFile(want, held) {
-		return nil, errors.New("the directory changed while it was opened")
+	for _, name := range below {
+		if name == "" || name == "." || name == ".." || strings.ContainsRune(name, filepath.Separator) {
+			_ = unix.Close(fd)
+			return nil, errNotPlain
+		}
+		next, err := openDirAt(fd, name)
+		_ = unix.Close(fd)
+		if err != nil {
+			return nil, plainErr(err)
+		}
+		fd = next
 	}
+	defer unix.Close(fd)
 	return os.OpenRoot("/proc/self/fd/" + strconv.Itoa(fd))
 }
 
-// openChainDir opens the agent's chain directory with no link followed anywhere on its
-// path and no way to block. The path runs through the agent's /var/lib/ctrlz/keys, so a
-// link put in place of keys or of keys/roots would make root list a directory the agent
-// chose, and a FIFO would hang the root-owned upgrade. Every component from / down is
-// Lstat-ed and must be a plain directory (a missing one is os.ErrNotExist: a node whose
-// root never rotated has no chain), then OpenHeldDir opens the last. What is read there is
-// still verified by signature; this keeps root from walking where the agent points it.
+// plainErr keeps a missing directory distinguishable and turns what a link, a FIFO or a file
+// gives (ELOOP or ENOTDIR) into errNotPlain. No path is put into the error text.
+func plainErr(err error) error {
+	switch err {
+	case unix.ELOOP, unix.ENOTDIR:
+		return errNotPlain
+	}
+	return &os.PathError{Op: "open", Path: "dir", Err: err}
+}
+
+// openChainDir opens the agent's chain directory (keys/roots under the agent's state
+// directory) with no link followed below the state directory and no way to block. A link put
+// in place of keys or of keys/roots would make root list a directory the agent chose, and a
+// FIFO would hang the root-owned upgrade. The last two components are the agent's and are
+// walked by OpenPlainDir; everything above is root-owned and may be a link (p6-ops 4.2). What
+// is read there is still verified by signature.
 func openChainDir(dir string) (*os.Root, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
-	path := string(filepath.Separator)
-	var last os.FileInfo
-	// Abs cleans the path, so splitting at the separator gives its components.
-	comps := strings.Split(abs, string(filepath.Separator))
-	for i := -1; i < len(comps); i++ {
-		if i >= 0 {
-			if comps[i] == "" {
-				continue
-			}
-			path = filepath.Join(path, comps[i])
-		}
-		fi, err := os.Lstat(path)
-		if err != nil {
-			return nil, err
-		}
-		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-			return nil, errNotPlain
-		}
-		last = fi
+	keys, roots := filepath.Split(abs)
+	base, keysName := filepath.Split(filepath.Clean(keys))
+	if roots == "" || keysName == "" {
+		return OpenPlainDir(abs)
 	}
-	return OpenHeldDir(path, last)
+	return OpenPlainDir(filepath.Clean(base), keysName, roots)
 }

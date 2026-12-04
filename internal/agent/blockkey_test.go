@@ -285,13 +285,10 @@ func TestBlockKeysReachOnlyTheBlockProcessAndLeaveNoTrace(t *testing.T) {
 		}
 		sc.check("the error of "+label, []byte(err.Error()))
 	}
-	// Nothing was taken, so the block process has no key yet.
-	if err := rig.handshake(auth.cert); err == nil {
-		t.Fatal("a handshake succeeded before any good bundle")
-	}
-	if rig.asks() == 0 {
-		t.Fatal("the part did not ask the hub for the missing key: the ask path was not reached")
-	}
+	// Nothing was taken, so the block process has no key yet. The ask follows the epoch,
+	// which reaches the block process in a session of its own, so the visitor retries until
+	// the part has asked (mustAskForTheKey) instead of reading the count after one try.
+	rig.mustAskForTheKey(t, auth.cert)
 
 	// The good bundle: it reaches the block process, which signs a leaf with it.
 	good, c4 := auth.bundle(t, &node.PublicKey, nil)
