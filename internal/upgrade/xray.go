@@ -196,11 +196,19 @@ func (e XrayEnv) installedNumber() (uint64, error) {
 // and a rename so a running slot of the same release never sees half of it.
 func (e XrayEnv) putBinary(from, tag string, m *signv1.Manifest) error {
 	var listed bool
+	var want uint64
 	for _, f := range m.Files {
-		listed = listed || f.Path == "bin/xray"
+		if f.Path == "bin/xray" {
+			listed, want = true, f.Size
+		}
 	}
 	if !listed {
 		return errors.New("the bundle holds no bin/xray")
+	}
+	// The verifier admits a file up to 4 GiB. A larger binary is refused, never cut: a shortened
+	// executable would be installed and allowed, and every config would then fail on exec.
+	if want > maxXrayBinary {
+		return errors.New("bin/xray is over the size this node installs")
 	}
 	in, err := os.Open(from)
 	if err != nil {
@@ -226,8 +234,14 @@ func (e XrayEnv) putBinary(from, tag string, m *signv1.Manifest) error {
 			_ = os.Remove(name)
 		}
 	}()
-	if _, err := io.Copy(tmp, io.LimitReader(in, maxXrayBinary)); err != nil {
+	// The limit also bounds a staged file that grew after it was verified; the length is then
+	// checked against the signed size, so nothing but the whole file is installed.
+	n, err := io.Copy(tmp, io.LimitReader(in, maxXrayBinary+1))
+	if err != nil {
 		return err
+	}
+	if uint64(n) != want {
+		return errors.New("the staged bin/xray is not the size the manifest lists")
 	}
 	if err := tmp.Chmod(0o755); err != nil {
 		return err
@@ -357,13 +371,26 @@ func (e XrayEnv) writeAtomic(path string, data []byte, mode os.FileMode) error {
 }
 
 // readNoLink reads a regular file of at most max bytes without following a link: the directory
-// is the agent's, so the open refuses a final symlink and never blocks, and the handle is judged
+// is the agent's, so the open refuses any symlink and never blocks, and the handle is judged
 // after it is held (the same rule as copyBounded). A missing file is no wanted configs.
 func readNoLink(path string, max int64) ([]byte, error) {
-	if fi, err := os.Lstat(filepath.Dir(path)); err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+	dir := filepath.Dir(path)
+	plain, err := os.Lstat(dir)
+	if err != nil || plain.Mode()&os.ModeSymlink != 0 || !plain.IsDir() {
 		return nil, errors.New("the directory is not a plain directory")
 	}
-	f, err := openNoFollow(path)
+	// The directory is the agent's too: it is held as a root and the file is opened below that
+	// handle, so a swap of the directory for a link after this point is not followed. The handle
+	// is checked to be the directory Lstat saw, which closes the swap between the two calls.
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, errors.New("the directory cannot be opened")
+	}
+	defer root.Close()
+	if held, err := root.Stat("."); err != nil || !os.SameFile(plain, held) {
+		return nil, errors.New("the directory changed while it was opened")
+	}
+	f, err := openRegular(root, filepath.Base(path))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}

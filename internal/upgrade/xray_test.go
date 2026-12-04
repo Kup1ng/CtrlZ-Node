@@ -303,3 +303,72 @@ func TestUpgradeXrayNeedsRootAndAReleaseTag(t *testing.T) {
 		}
 	}
 }
+
+// G-NG2-6: a bin/xray larger than the node installs is refused, never cut and installed, and a
+// staged file that is not the size the manifest lists is refused too.
+func TestUpgradeXrayRefusesABinaryThatWouldBeCut(t *testing.T) {
+	h := newXrayHost(t, "ok.example")
+	staged := filepath.Join(h.d, "staged-xray")
+	write(t, staged, "XRAY-BINARY")
+	for name, size := range map[string]uint64{"over the limit": maxXrayBinary + 1, "not the listed size": 3} {
+		m := &signv1.Manifest{Files: []*signv1.FileEntry{{Path: "bin/xray", Size: size}}}
+		if err := h.env.putBinary(staged, xrayTag, m); err == nil {
+			t.Fatalf("%s: a binary was installed", name)
+		}
+		if _, err := os.Lstat(h.env.Layout.Binary(xrayTag)); err == nil {
+			t.Fatalf("%s: a file stands at the binary's place", name)
+		}
+	}
+	m := &signv1.Manifest{Files: []*signv1.FileEntry{{Path: "bin/xray", Size: uint64(len("XRAY-BINARY"))}}}
+	if err := h.env.putBinary(staged, xrayTag, m); err != nil {
+		t.Fatalf("the listed size must install: %v", err)
+	}
+}
+
+// G-NG2-7: an id in the agent's wanted.json that is not 32 hex characters stops the upgrade
+// before anything is printed or written, and blames no config.
+func TestUpgradeXrayRefusesAWantedIdThatIsNotHex(t *testing.T) {
+	h := newXrayHost(t, "ok.example")
+	wj, _ := json.Marshal(map[string]any{"configs": []map[string]any{{"id": "\x1b[2J\nv26.11.9", "loc": 1, "frag": []byte(fragment("bad.example"))}}})
+	if err := os.WriteFile(h.env.Wanted, wj, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := h.env.DoXray(context.Background(), xrayTag)
+	if err == nil || err == ErrXrayConfigs {
+		t.Fatalf("got %v", err)
+	}
+	if h.read(t, h.env.Layout.Failed()) != "<none>" || h.read(t, h.env.Layout.Candidate()) != "<none>" {
+		t.Fatal("a file was written for an unreadable wanted.json")
+	}
+}
+
+// G-NG2-7: the directory of wanted.json is the agent's, so a link in its place is not followed.
+func TestUpgradeXrayRefusesALinkedWantedDirectory(t *testing.T) {
+	h := newXrayHost(t, "ok.example")
+	if runtime.GOOS == "windows" {
+		t.Skip("the open that refuses a link is the unix one")
+	}
+	dir := filepath.Dir(h.env.Wanted)
+	if err := os.Rename(dir, dir+".real"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dir+".real", dir); err != nil {
+		t.Skip("no symlinks here")
+	}
+	if b, err := readNoLink(h.env.Wanted, 1<<20); err == nil {
+		t.Fatalf("a linked directory was read: %d bytes", len(b))
+	}
+	// A plain directory reads, and a missing file is no wanted configs.
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dir+".real", dir); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := readNoLink(h.env.Wanted, 1<<20); err != nil || len(b) == 0 {
+		t.Fatalf("a plain directory must read: %v", err)
+	}
+	if b, err := readNoLink(filepath.Join(dir, "missing.json"), 1<<20); err != nil || b != nil {
+		t.Fatalf("a missing file is no configs: %v", err)
+	}
+}

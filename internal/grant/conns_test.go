@@ -423,3 +423,35 @@ func TestMisplacedFindsConnectionsOfAMovedConfig(t *testing.T) {
 		t.Fatalf("the connection of the moved config: %v", ids)
 	}
 }
+
+// G-NG1-6: a first placement that finds no room in the pool of a moved exit key drops the
+// connection and says so, so the caller gives no verdict for a connection no cap counts.
+func TestPlacedAtReportsADroppedConnection(t *testing.T) {
+	c := newClock()
+	cs, _ := newConns(c, func(l *Limits) { l.NodeOpen = 100; l.ExitOpen = 6 })
+	cs.SetExits(map[string]string{"s1": "e1", "s2": "e2"})
+	for a := byte(2); a < 14; a++ { // e2 is at its cap
+		nm := []byte{2, a, 0}
+		cs.Admit(uint64(500+int(a)), srcA, hit(nm, srcA, outL1, holder(a, 1)), []string{"e2"}, "s2")
+	}
+	gen := cs.Gen()
+	if _, _, why := cs.AdmitAt(gen, 1, srcA, hit(nameX, srcA, outL1, holder(1, 1)), []string{"e1"}, "s1"); why != "" {
+		t.Fatal(why)
+	}
+	// The exit key of the address moved while the lookup waited.
+	cs.SetExits(map[string]string{"s1": "e2", "s2": "e2"})
+	before := cs.NodeOpen()
+	if !cs.PlacedAt(gen, 1, "s1") {
+		t.Fatal("the full pool of the new exit did not end the connection")
+	}
+	if _, ok := cs.Get(1); ok || cs.NodeOpen() != before-1 {
+		t.Fatalf("the dropped connection kept a place: node=%d was %d", cs.NodeOpen(), before)
+	}
+	// A placement that takes its place, and a stale one, end nothing.
+	if _, _, why := cs.AdmitAt(gen, 2, srcA, hit(nameX, srcA, outL1, holder(3, 1)), []string{"e1"}, "s1"); why != "" {
+		t.Fatal(why)
+	}
+	if cs.PlacedAt(gen+1, 2, "s1") {
+		t.Fatal("a stale generation ended a connection")
+	}
+}

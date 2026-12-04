@@ -3,6 +3,7 @@ package xray
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +33,16 @@ func CheckWanted(ctx context.Context, ctl Ctl, layout xrayrun.Layout, unbound, v
 	if len(bytes.TrimSpace(wanted)) != 0 {
 		if err := json.Unmarshal(wanted, &w); err != nil {
 			return nil, errors.New("xray: wanted.json does not parse")
+		}
+	}
+	// wanted.json is the agent's file, and the ids go to a root terminal and to xray.failed: each
+	// must be the 16-byte id as lowercase hex, and there are never more configs than a node holds.
+	if len(w.Configs) > sock.MaxLocationConfigs {
+		return nil, errors.New("xray: wanted.json holds too many configs")
+	}
+	for _, c := range w.Configs {
+		if !validConfigID(c.ID) {
+			return nil, errors.New("xray: wanted.json holds a config id that is not 32 hex characters")
 		}
 	}
 	tbl, err := xrayschema.For(version)
@@ -65,4 +76,10 @@ func CheckWanted(ctx context.Context, ctl Ctl, layout xrayrun.Layout, unbound, v
 		}
 	}
 	return failed, nil
+}
+
+// validConfigID is the form idHex writes: 32 lowercase hex characters.
+func validConfigID(id string) bool {
+	b, err := hex.DecodeString(id)
+	return err == nil && len(b) == 16 && idHex(b) == id
 }

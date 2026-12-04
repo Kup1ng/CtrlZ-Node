@@ -493,7 +493,12 @@ func (g *Grants) proxyVerdict(ctx context.Context, gen, id uint64, src netip.Add
 	}
 	// The connection is charged to the first target with room; it starts there.
 	first := cands[rooms[0]].socks
-	g.conns.PlacedAt(gen, id, first)
+	if g.conns.PlacedAt(gen, id, first) {
+		// The exit key of the first target moved while the lookup waited and its pool is full:
+		// the connection is already out of the table (counted as moved_exit_open), so it gets
+		// no verdict.
+		return none()
+	}
 	v := &sock.LinkVerdict{Kind: sock.VerdictProxy, Tag: cn.Tag(sock.MaxTag)}
 	for _, i := range rooms {
 		v.Targets = append(v.Targets, sock.Target{Socks: cands[i].socks, Host: cands[i].host, Port: port})

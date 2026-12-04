@@ -16,8 +16,3 @@ import (
 func openRegular(src *os.Root, rel string) (*os.File, error) {
 	return src.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 }
-
-// openNoFollow is openRegular for a path: a final symlink is refused and the open never blocks.
-func openNoFollow(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
-}

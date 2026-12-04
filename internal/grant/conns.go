@@ -458,14 +458,18 @@ func (c *Conns) Moved(id uint64, socks string, left bool, startMS uint32) (ended
 // PlacedAt is the first placement of a connection that AdmitAt admitted under gen: it
 // does nothing when the table was rebuilt since, because ids restart with each proxy
 // run and byID[id] would then be a connection of the new session.
-func (c *Conns) PlacedAt(gen, id uint64, socks string) {
+//
+// ended is true when the place by the new exit key had no room and the connection was dropped
+// here (the exit key moved between AdmitAt and this call): the caller must then give no verdict,
+// or the proxy would dial a connection that no cap counts.
+func (c *Conns) PlacedAt(gen, id uint64, socks string) (ended bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if gen != c.gen {
 		c.cnt(StaleGen)
-		return
+		return false
 	}
-	c.movedLocked(id, socks, false, 0)
+	return c.movedLocked(id, socks, false, 0) != ""
 }
 
 // movedLocked returns the reason the new place was refused ("" when it was taken), after it has
