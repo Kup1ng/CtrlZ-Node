@@ -514,3 +514,22 @@ func TestSharedConnectionOfOneSourceFollowsTheShareRule(t *testing.T) {
 		t.Fatalf("a second source in the shared half: %s", why)
 	}
 }
+
+// When the node's share of an account is used up and the exit's share is too, acquire names the node
+// pool first, so the counter must say node_open and not exit_open (SH14N-r2-2, r2-4).
+func TestNodeShareBesideFullExitIsCountedAsNode(t *testing.T) {
+	c := newClock()
+	cs, counts := newConns(c, func(l *Limits) { l.NodeOpen = 30; l.ExitOpen = 30 })
+	for i := 0; i < 4; i++ {
+		nm := []byte{1, byte('a' + i), 0}
+		if _, _, why := cs.Admit(uint64(1+i), srcA, hit(nm, srcA, outL1, holder(1, 1)), []string{"e1"}, "s"); why != "" {
+			t.Fatalf("place %d: %q", i, why)
+		}
+	}
+	if _, _, why := cs.Admit(10, srcA, hit([]byte{1, 'z', 0}, srcA, outL1, holder(1, 1)), []string{"e1"}, "s"); why != "node_open" {
+		t.Fatalf("a used-up node share beside a full exit is refused for %q, want node_open", why)
+	}
+	if counts["node_open"] != 1 || counts["exit_open"] != 0 {
+		t.Fatalf("counters: %v", counts)
+	}
+}

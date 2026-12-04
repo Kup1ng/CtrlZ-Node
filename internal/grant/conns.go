@@ -217,8 +217,8 @@ func (c *Conns) Tick() {
 
 // capRefusal is the first part of acquire's order: the entry, endpoint and source caps,
 // judged before any exit or node pool. AdmitAt runs it too when no exit has room, so the
-// counter names the same cause as acquire does whichever cap is also reached (SH14N-r1-1,
-// SH14N-r1-2). Callers hold c.mu.
+// counter names the same cause as acquire does whichever of these three caps is also reached
+// (SH14N-r1-1, SH14N-r1-2). The node pool is judged by the caller (SH14N-r2-2, r2-4). Callers hold c.mu.
 func (c *Conns) capRefusal(pl *place) string {
 	switch {
 	case pl.entryCap > 0 && c.entryOpen[pl.entry] >= pl.entryCap:
@@ -414,9 +414,15 @@ func (c *Conns) AdmitAt(gen, id uint64, src netip.Addr, h Hit, exits []string, s
 		if len(rooms) == 0 {
 			// acquire judges the entry, endpoint and source caps before the exit. Do the same here, so
 			// the counter names the same cause whether or not an exit also has no room (vector g-027).
+			// The node pool comes next in acquire, before the exit pool, so a node share that is used up
+			// is node_open even when every exit is also full (SH14N-r2-2, r2-4).
 			r := c.capRefusal(&pl)
 			if r == "" {
-				r = "exit_open"
+				if c.node.hasRoom(pl.acct, pl.shared, src16(src)) {
+					r = "exit_open"
+				} else {
+					r = "node_open"
+				}
 			}
 			c.cnt(r)
 			return nil, nil, r

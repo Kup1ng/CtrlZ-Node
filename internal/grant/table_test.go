@@ -585,3 +585,21 @@ func TestShortForwardDoesNotShortenALiveHolder(t *testing.T) {
 		t.Fatalf("a short forward cut a live holder: %+v", h.Holders)
 	}
 }
+
+// One Endpoint holding two entries of a /24 must answer a widened lookup with the entry of the lowest
+// source every time, as the shared model does; a map walk picked either one (SH14N-r2-1).
+func TestWidenedLookupPicksTheLowestSource(t *testing.T) {
+	c := newClock()
+	tb := tbl(c)
+	for _, s := range []string{"192.0.2.11", "192.0.2.10", "192.0.2.12"} {
+		tb.Put(&PutReq{Name: nameX, Source: netip.MustParseAddr(s), ASN: 64500, Out: outL1, Validated: true,
+			Holder: Holder{Endpoint: ep(1), Account: ep(1), Ident: ep(1), Widenable: true, Open: true}, Privileged: true})
+	}
+	other := netip.MustParseAddr("192.0.2.200")
+	for i := 0; i < 200; i++ {
+		h, ok := tb.Lookup(other, 64500, nameX, WidthPrefix24)
+		if !ok || h.EntrySrc != srcA {
+			t.Fatalf("lookup %d: ok=%v entry %v, want %v", i, ok, h.EntrySrc, srcA)
+		}
+	}
+}

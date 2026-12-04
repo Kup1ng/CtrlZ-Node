@@ -929,16 +929,21 @@ func (t *Table) Probe(src netip.Addr, asn uint32, name []byte, width Width) (Hit
 	if b == nil || len(b.sum) != 1 {
 		return Hit{}, y, false // the match holds only when one Endpoint and one outcome share it
 	}
+	// The live entry with the lowest source wins, as in the shared model. b.ents is a map, so the
+	// first one met would charge a different entry of the same /24 on each lookup and spread the
+	// per-entry cap over them instead of holding it on one (SH14N-r2-1).
+	var best *entry
 	for e := range b.ents {
 		t.expire(sh, e, now)
-		if len(e.holders) == 0 {
+		if len(e.holders) == 0 || (best != nil && !e.src.Less(best.src)) {
 			continue
 		}
-		h := hitOf(e, via, true)
-		if len(h.Holders) == 0 {
-			continue
+		if len(hitOf(e, via, true).Holders) > 0 {
+			best = e
 		}
-		return h, y, true
+	}
+	if best != nil {
+		return hitOf(best, via, true), y, true
 	}
 	return Hit{}, y, false
 }

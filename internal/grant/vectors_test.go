@@ -320,6 +320,10 @@ var openReason = map[string]string{
 }
 
 func (n *vecNode) open(s *vectors.GrantStep) string {
+	// openReason reads exit_open as node_cap only while the one exit's pool is as large as the node's.
+	if n.conns.lim.ExitOpen != n.conns.lim.NodeOpen {
+		panic("vector harness: ExitOpen must equal NodeOpen (see openReason)")
+	}
 	src := netip.MustParseAddr(s.Src)
 	hit, ok := n.tbl.Lookup(src, s.ASN[s.Src], []byte(s.Name), vecWidth(s.Width))
 	if !ok {
