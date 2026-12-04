@@ -6,6 +6,7 @@ package dns
 // run the real Handler, Grants table and policy resolver of newProxyWorld.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/netip"
@@ -16,7 +17,9 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"google.golang.org/protobuf/proto"
 
+	peerv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/peer/v1"
 	"github.com/Kup1ng/CtrlZ-Shared/gtable"
 	"github.com/Kup1ng/CtrlZ-Shared/names"
 	sharedpolicy "github.com/Kup1ng/CtrlZ-Shared/policy"
@@ -25,6 +28,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/catalog"
 	"github.com/Kup1ng/CtrlZ-Node/internal/catalog/catalogtest"
 	"github.com/Kup1ng/CtrlZ-Node/internal/grant"
+	"github.com/Kup1ng/CtrlZ-Node/internal/store/storetest"
 )
 
 const directSocks = "127.0.0.20:20000" // locs(): the direct inbound
@@ -328,11 +332,41 @@ func TestTheVerdictReadsTheRealCatalogueSet(t *testing.T) {
 	if v := look("sub.host.example"); v.Kind != sock.VerdictProxy {
 		t.Fatalf("the list is back and the Grant stands: %+v", v)
 	}
-	// Forwarded Grants meet the same list (4.5): a name on it is not accepted.
+	// A local Redirect with no set is a Bypass: no Grant may be written.
 	cur.Store(nil)
 	w.dot(epP1, "pub2.example.com", dns.TypeA)
 	if _, ok := g.Table().Lookup(srcLocal, 64500, wn("pub2.example.com"), grant.WidthExact); ok {
 		t.Fatal("with no set a Redirect must be Bypass: no Grant may be written")
+	}
+
+	// Forwarded Grants meet the same list (4.5): the receiver judges the name with the set
+	// it holds, so a pair peer that is out of date, or compromised, cannot plant a Grant
+	// for a never-proxied name. bank.example is refused only by the set (the TLD rule
+	// does not know it), which is what this checks.
+	cur.Store(v1)
+	peer := [16]byte(storetest.NodeID(1))
+	fwd := func(name string) []byte {
+		fw := &peerv1.GrantForward{GrantId: bytes.Repeat([]byte{9}, 16), EndpointId: bytes.Repeat([]byte{epP2}, 16),
+			SourcePrefix: append(netip.MustParseAddr("127.0.0.77").AsSlice(), 32), NameWire: wn(name), Location: 6, GrantKind: 1,
+			ExpiresAt: time.Now().Add(time.Hour).Unix(), SenderConfigSeq: 7}
+		b, err := proto.Marshal(fw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	if g.acceptForward(fwd("bank.example"), peer) || g.acceptForward(fwd("www.bank.example"), peer) {
+		t.Error("a forward for a name on the never-proxied list was accepted")
+	}
+	cur.Store(nil)
+	if g.acceptForward(fwd("pub2.example.com"), peer) {
+		t.Error("a forward was accepted while this node holds no catalogue set")
+	}
+	// The control: with the set back, the same forward is one the receiver would have
+	// granted itself, so the two refusals above are the list's and nothing else's.
+	cur.Store(v1)
+	if !g.acceptForward(fwd("pub2.example.com"), peer) {
+		t.Error("a forward for an ordinary name was refused with the set in force")
 	}
 }
 
@@ -409,13 +443,15 @@ func TestIranianAddressesGoDirectWhateverTheMix(t *testing.T) {
 // then with an Iranian address the name goes direct.
 func TestAResolverThatDoesNotAnswerGoesToTheExitAndIsAskedAgainAfter60s(t *testing.T) {
 	w, g, sb := iranWorld(t, map[string][]string{"slow.example.com": {"5.200.1.1"}})
-	w.res.Deadline = 350 * time.Millisecond // the fetch outlives its 300 ms caller; a shorter one keeps the test short
+	// The resolver's own deadline is far above the 300 ms wait, so a verdict that returns
+	// in under 800 ms can only have been cut by aWait, not by the resolver giving up.
+	w.res.Deadline = 3 * time.Second
 	sb.setStall("slow.example.com", true)
 	g.plant(t, "slow.example.com", epP1, 5)
 
 	start := time.Now()
 	v := g.look(1, "slow.example.com")
-	if took := time.Since(start); took > 1500*time.Millisecond {
+	if took := time.Since(start); took > 800*time.Millisecond {
 		t.Fatalf("the verdict waited %v for a resolver that never answers (the wait is 300 ms)", took)
 	}
 	if v.Kind != sock.VerdictProxy || v.Targets[0].Socks != "127.0.0.20:20001" || v.Targets[0].Host != "slow.example.com" {
@@ -428,17 +464,17 @@ func TestAResolverThatDoesNotAnswerGoesToTheExitAndIsAskedAgainAfter60s(t *testi
 	// let finish first, so that a second lookup cannot join it and hide a repeated ask.
 	sb.waitEnded(t, 1)
 	sb.setStall("slow.example.com", false)
-	w.advance(59 * time.Second)
+	w.advance(50 * time.Second) // the clock is real time plus this, and the stalled fetch took about 3 s of it: 53 s in all
 	if v := g.look(2, "slow.example.com"); v.Kind != sock.VerdictProxy || v.Targets[0].Socks == directSocks {
 		t.Fatalf("inside the minute: %+v", v)
 	}
 	if n := sb.hitCount("slow.example.com"); n != 1 {
-		t.Fatalf("the resolver was asked again after 59 s: %d lookups", n)
+		t.Fatalf("the resolver was asked again inside the minute: %d lookups", n)
 	}
-	w.advance(2 * time.Second)
+	w.advance(12 * time.Second)
 	v = g.look(3, "slow.example.com")
 	if n := sb.hitCount("slow.example.com"); n != 2 {
-		t.Fatalf("the resolver was not asked again after 61 s: %d lookups", n)
+		t.Fatalf("the resolver was not asked again after the minute: %d lookups", n)
 	}
 	if v.Kind != sock.VerdictProxy || len(v.Targets) != 1 || v.Targets[0].Socks != directSocks || v.Targets[0].Host != "5.200.1.1" {
 		t.Fatalf("an answer in time goes direct: %+v", v)

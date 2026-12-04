@@ -57,7 +57,11 @@ var (
 const bkZone, bkPanel = "dns.example.net", "panel.example.net"
 
 // bkAuthority is one account's root, as the hub derives it. The node never holds its
-// key; the scalar is one of the canaries.
+// key, and the bundle carries only the root's certificate. The scan for the root's
+// scalar is therefore a structural guard only: it cannot fire today, and it would catch
+// a later change that makes the node derive, request or keep a root scalar. The
+// intermediate's canaries are the ones that prove something, since they travel unsealed
+// through the part and the TLS handshake shows they arrived.
 type bkAuthority struct {
 	key  *ecdsa.PrivateKey
 	cert *x509.Certificate
@@ -108,11 +112,20 @@ func (a *bkAuthority) bundle(t testing.TB, sealTo *ecdsa.PublicKey, mut func(*x5
 
 // keyCanaries are the private key as PKCS#8, as SEC 1 and as the bare scalar, each in
 // the forms a leak takes (raw, hex, base64).
+//
+// forms() cuts a base64 form to its first 48 characters, which is 36 bytes. The PKCS#8
+// DER of every P-256 key opens with the same 36-byte header (up to the scalar), so a
+// needle cut from the front of the whole DER would match any P-256 PKCS#8 PEM on the
+// node, this key or not. The PKCS#8 form therefore starts after that header (36 is a
+// multiple of 3, so the base64 of the tail is the tail of the base64 and a PEM body
+// still contains it). A PEM body wraps at 64 characters, so the 16 characters after the
+// header (12 bytes of the scalar) are added as a needle that fits the first PEM line.
 func keyCanaries(k *ecdsa.PrivateKey) [][]byte {
 	p8, _ := x509.MarshalPKCS8PrivateKey(k)
+	const p8Header = 36
 	sec1, _ := x509.MarshalECPrivateKey(k)
 	var out [][]byte
-	for _, b := range [][]byte{p8, sec1, k.D.FillBytes(make([]byte, 32))} {
+	for _, b := range [][]byte{p8[p8Header:], p8[p8Header : p8Header+12], sec1, k.D.FillBytes(make([]byte, 32))} {
 		out = append(out, forms(b)...)
 	}
 	return out
@@ -328,6 +341,10 @@ func TestAgentKeepsNoBlockKeyOnDiskOrInLogs(t *testing.T) {
 	_ = s.Send(serverTime())
 	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: nodeConfigWithRoot()}})
 	eventually(t, "the config", func() bool { return lastHB(s).NodeConfigVersion == 2 })
+	keysBefore := map[string]bool{}
+	for _, n := range keysDirEntries(l) {
+		keysBefore[n] = true
+	}
 
 	// A bundle the node refuses raises an alert that holds no key.
 	open, c1 := auth.bundle(t, &l.idp.node.PublicKey, func(c *x509.Certificate) { c.ExcludedDNSDomains = []string{"unrelated.test"} })
@@ -381,5 +398,51 @@ func TestAgentKeepsNoBlockKeyOnDiskOrInLogs(t *testing.T) {
 	}
 	if l.keyFiles() != 0 {
 		t.Errorf("%d key files under keys/: a block intermediate must never be stored", l.keyFiles())
+	}
+	// Whatever the name, nothing new may sit under keys/: a key file the scan cannot
+	// match by content (sealed, or re-wrapped) would still be a key kept on the node (G8).
+	for _, n := range keysDirEntries(l) {
+		if !keysBefore[n] {
+			t.Errorf("keys/%s appeared while block bundles were handled", n)
+		}
+	}
+	// The agent writes system paths (/etc/ctrlz, unbound, xray, conntrack) into an
+	// in-memory fake, not into l.dir; a key written there would be on the node's disk.
+	// The agent is stopped, so the map is read without its lock.
+	for p, b := range l.files.M {
+		sc.check("system file "+p, b)
+	}
+}
+
+// keysDirEntries lists the names under the lab's keys/ directory.
+func keysDirEntries(l *lab) []string {
+	ents, _ := os.ReadDir(filepath.Join(l.cfg.Root, "keys"))
+	var out []string
+	for _, e := range ents {
+		out = append(out, e.Name())
+	}
+	return out
+}
+
+// The needles of two different keys share nothing: the fixed DER header of every
+// P-256 key must not be a needle, or any key file on the node would be a false leak.
+func TestKeyCanariesIdentifyOneKey(t *testing.T) {
+	a, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	b, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	p8, _ := x509.MarshalPKCS8PrivateKey(b)
+	pemB := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: p8})
+	sc := &scanner{t: t}
+	sc.add(keyCanaries(a))
+	sc.check("another key's PKCS#8 PEM", pemB) // fails the test if any needle of a is in it
+	sc2 := &scanner{t: t}
+	sc2.add(keyCanaries(b))
+	found := false
+	for _, n := range sc2.needles {
+		if strings.Contains(string(pemB), string(n)) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("the key's own PKCS#8 PEM holds none of its canaries: the scan could not see a leak")
 	}
 }
