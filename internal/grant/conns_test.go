@@ -497,8 +497,10 @@ func TestSharedConnectionOfOneSourceFollowsTheShareRule(t *testing.T) {
 	for i := uint64(1); i <= 10; i++ {
 		_, _, why := cs.Admit(i, srcA, shared, []string{"e1"}, "127.0.0.20:20001")
 		if why != "" {
-			if why != "exit_open" { // the exit pool has the same room and is asked first
-				t.Fatalf("refused for %q, want exit_open", why)
+			// The node pool and the exit pool have the same room here; acquire asks the node
+			// pool first and names it (SH14N-r2-2), so a used-up share reads node_open.
+			if why != "node_open" {
+				t.Fatalf("refused for %q, want node_open", why)
 			}
 			break
 		}

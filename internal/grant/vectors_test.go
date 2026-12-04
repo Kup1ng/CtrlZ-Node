@@ -312,7 +312,7 @@ func (n *vecNode) lookup(s *vectors.GrantStep) string {
 // openReason names the refusals of the node the way the model does: the model has one
 // cap of each kind where the node has a pool for each place. Every connection of a case leaves
 // by the one exit "e" and its pool is as large as the node's (ExitOpen is NodeConns above), so
-// the exit's refusal is the model's node cap: the node asks the exit first, the model has no exit.
+// the exit's refusal is the model's node cap (the node pool is asked first and names itself, SH14N-r2-2, the model has no exit).
 var openReason = map[string]string{
 	"entry_open": "entry_cap", "endpoint_open": "endpoint_cap", "node_open": "node_cap",
 	"exit_open":      "node_cap",
