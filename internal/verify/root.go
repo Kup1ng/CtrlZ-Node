@@ -59,8 +59,17 @@ type RootOptions struct {
 // It returns the version held at the end, also when an envelope was refused: the envelopes
 // before the refused one stay applied. Every applied envelope is kept root-owned as
 // roots/<n>.json beside root.json, then root.json is replaced by a rename, so a crash leaves
-// either the old root or the new one and a repeat run does the same work again.
+// either the old root or the new one and a repeat run does the same work again. An flock on
+// root.json.lock serialises runs, so a root is never lowered by a slower one.
 func AdvanceRoot(o RootOptions) (uint64, error) {
+	// One run at a time: the read of root.json, the walk and the rename form one step, and a
+	// run that listed the chain earlier must not rename its older result over a newer root.json
+	// that a concurrent run wrote (the lock is taken before root.json is read).
+	release, err := lockRoot(o.RootPath + ".lock")
+	if err != nil {
+		return 0, fail(ExitRoot, "root-lock", err)
+	}
+	defer release()
 	cur, err := bundle.ReadRoot(o.RootPath)
 	if err != nil {
 		return 0, fail(ExitRoot, "root-readable", err)
@@ -72,22 +81,32 @@ func AdvanceRoot(o RootOptions) (uint64, error) {
 	if err := deny(cur); err != nil {
 		return cur.Version, fail(ExitRoot, "root-lab-key", err)
 	}
-	items, readErr := readChain(o.ChainDir, cur.Version)
-	next, steps, applyErr := rootchain.Apply(cur, items, deny)
-	if len(steps) > 0 {
-		if err := writeRoot(o.RootPath, next, steps); err != nil {
-			// Nothing was moved as far as a later reader can tell: root.json is replaced
-			// last, and by rename.
-			return cur.Version, fail(ExitRoot, "root-write", err)
+	// readChain takes at most rootchain.MaxItems files a pass, so the walk goes on until a pass
+	// applies nothing: a node that missed more rotations than that ends on the newest root in
+	// one run, not on the 16th with exit 0. The directory holds at most maxChainEntries names,
+	// which bounds the passes.
+	for pass := 0; pass <= maxChainEntries/rootchain.MaxItems; pass++ {
+		items, readErr := readChain(o.ChainDir, cur.Version)
+		next, steps, applyErr := rootchain.Apply(cur, items, deny)
+		if len(steps) > 0 {
+			if err := writeRoot(o.RootPath, next, steps); err != nil {
+				// Nothing was moved as far as a later reader can tell: root.json is replaced
+				// last, and by rename.
+				return cur.Version, fail(ExitRoot, "root-write", err)
+			}
+		}
+		cur = next
+		if applyErr != nil {
+			return cur.Version, fail(ExitChain, classifyChain(applyErr), applyErr)
+		}
+		if readErr != nil {
+			return cur.Version, readErr
+		}
+		if len(steps) == 0 {
+			break
 		}
 	}
-	if applyErr != nil {
-		return next.Version, fail(ExitChain, classifyChain(applyErr), applyErr)
-	}
-	if readErr != nil {
-		return next.Version, readErr
-	}
-	return next.Version, nil
+	return cur.Version, nil
 }
 
 // classifyChain names the step that refused an envelope, never a value of it.
@@ -112,7 +131,7 @@ func classifyChain(err error) string {
 // good prefix can still be applied. A directory that does not exist is an empty chain: a node
 // whose root never rotated has none.
 func readChain(dir string, have uint64) ([]*signv1.Envelope, error) {
-	d, err := os.OpenRoot(dir)
+	d, err := openChainDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}

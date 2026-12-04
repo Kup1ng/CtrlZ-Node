@@ -92,18 +92,24 @@ func Apply(cur *signv1.Root, items []*signv1.Envelope, deny Deny) (*signv1.Root,
 // DecodeWire reads the marshalled envelopes of NodeConfig.root_chain. An item
 // that is empty, over MaxItemBytes or no Envelope is an error naming only its
 // index; the list is capped at MaxItems.
+//
+// The bounds are the ones of wire.ValidateNodeConfig and the messages carry the
+// words of the shared root-chain vectors ("17 root_chain items", "root_chain item"),
+// which the tests check. DecodeWire is stricter in one way: the hub only bounds the
+// bytes of an item, while a node has to read each as an Envelope, so a 1-byte item
+// the hub lets through is refused here.
 func DecodeWire(raw [][]byte) ([]*signv1.Envelope, error) {
 	if len(raw) > MaxItems {
-		return nil, fmt.Errorf("rootchain: %d items, at most %d", len(raw), MaxItems)
+		return nil, fmt.Errorf("rootchain: %d root_chain items, at most %d", len(raw), MaxItems)
 	}
 	out := make([]*signv1.Envelope, 0, len(raw))
 	for i, b := range raw {
 		if len(b) == 0 || len(b) > MaxItemBytes {
-			return nil, fmt.Errorf("rootchain: item %d is empty or over %d bytes", i, MaxItemBytes)
+			return nil, fmt.Errorf("rootchain: root_chain item %d is empty or over %d bytes", i, MaxItemBytes)
 		}
 		e := &signv1.Envelope{}
 		if err := proto.Unmarshal(b, e); err != nil {
-			return nil, fmt.Errorf("rootchain: item %d is no envelope", i)
+			return nil, fmt.Errorf("rootchain: root_chain item %d is no envelope", i)
 		}
 		out = append(out, e)
 	}

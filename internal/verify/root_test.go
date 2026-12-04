@@ -603,3 +603,28 @@ func TestAdvanceRootDefaultsToTheBuildDenyList(t *testing.T) {
 		t.Fatalf("lab=%v err=%v", labroot.Lab, err)
 	}
 }
+
+// A node that missed more rotations than one pass reads (rootchain.MaxItems) still ends on the
+// newest root in one run, with exit 0: stopping at the 16th would leave the manifest check
+// that follows to fail under keys the root does not hold yet.
+func TestLongChainIsAppliedToTheEnd(t *testing.T) {
+	d := t.TempDir()
+	rootPath := filepath.Join(d, "root.json")
+	writeRootFile(t, rootPath, vecRoot(2, ""))
+	chain := filepath.Join(d, "c")
+	var steps []vecStep
+	for v := uint64(3); v <= 40; v++ {
+		steps = append(steps, vecStep{Version: v})
+	}
+	chainDir(t, chain, steps)
+	var out, errb bytes.Buffer
+	if code := mainWith(rootCmd(rootPath, chain), &out, &errb, noDeny); code != ExitOK {
+		t.Fatalf("exit %d: %s", code, errb.String())
+	}
+	if got := heldVersion(t, rootPath); got != 40 || strings.TrimSpace(out.String()) != "40" {
+		t.Fatalf("root.json is version %d, stdout %q, want 40", got, out.String())
+	}
+	if _, err := os.Stat(filepath.Join(d, "roots", "40.json")); err != nil {
+		t.Errorf("the last envelope was not kept: %v", err)
+	}
+}
