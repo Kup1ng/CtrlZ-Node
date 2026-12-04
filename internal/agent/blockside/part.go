@@ -364,6 +364,18 @@ func (p *Part) session(ctx context.Context, c net.Conn) {
 		for {
 			select {
 			case m := <-out:
+				// select picks at random when the wake and a frame are both ready. Config
+				// raises the wake before it queues a held bundle, so a raised wake is always
+				// older than the frame: the epoch goes first, or ctrlz-block meets a key for
+				// an epoch it has not been told.
+				select {
+				case <-p.wake:
+					if !p.sendEpoch(c) {
+						stop()
+						return
+					}
+				default:
+				}
 				_ = c.SetWriteDeadline(time.Now().Add(2 * time.Second))
 				if sock.BlockCodec.Write(c, m) != nil {
 					stop()

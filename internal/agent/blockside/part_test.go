@@ -724,3 +724,28 @@ func TestBundleBeforeItsEpochIsTakenWhenTheEpochArrives(t *testing.T) {
 		t.Fatalf("%d early bundles kept", n)
 	}
 }
+
+// The epoch goes before a bundle that Config offers again, also when the writer is busy with
+// an earlier frame and the wake and the bundle's frame are both waiting: a select picks at
+// random between two ready cases, and ctrlz-block must never meet a key for an epoch it has
+// not been told. The writer is held in a write that nobody reads until both are queued.
+func TestEpochGoesBeforeTheBundleItWaitedFor(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		r := newRig(t)
+		r.connectBlock()
+		r.recv() // epoch1
+		ep2 := []byte("EPOCH002")
+		if err := r.p.Bundle(newIssuer(t, "A").bundle(t, r.node, id16(2), ep2, nil)); err != ErrOtherEpoch {
+			t.Fatalf("a bundle of an epoch the part has not got: %v", err)
+		}
+		r.p.queue(&sock.BlockMsg{Type: sock.BlockEpoch, Epoch: &sock.EpochMsg{Epoch: epoch1}}) // the writer blocks in this write
+		time.Sleep(20 * time.Millisecond)
+		r.p.Config(&hubv1.NodeConfig{BlockRootEpoch: ep2})
+		if m := r.recv(); m.Type != sock.BlockEpoch {
+			t.Fatalf("round %d: the frame the writer held: %+v", i, m)
+		}
+		if m := r.recv(); m.Type != sock.BlockEpoch || string(m.Epoch.Epoch) != string(ep2) {
+			t.Fatalf("round %d: a key reached ctrlz-block before the epoch it belongs to: %+v", i, m)
+		}
+	}
+}

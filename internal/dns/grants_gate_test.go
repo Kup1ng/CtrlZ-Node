@@ -473,6 +473,54 @@ func TestGrantsPeerRevokedEndsTheForwardedCopy(t *testing.T) {
 	wantA(t, "B no longer lists A's address", b.w.dot(epP1, name, dns.TypeA), "8.8.4.4")
 }
 
+// 4.6 cause 5, its second half: the origin still has a key in the table but is no longer
+// the pair peer of the Endpoint's pair. The copy ends at the next pass, a holder this
+// node decided for another tenant on the same source and name stays. Each way of leaving the pair is run alone, so the test
+// fails when the origin check of the judge is the only term lost.
+func TestGrantsOriginNoLongerThePairPeerEndsTheCopy(t *testing.T) {
+	for _, c := range []struct {
+		label string
+		move  func(b *pnode)
+	}{
+		{"endpoint moved to a pair this node is not in", func(b *pnode) {
+			b.recOf(epP1).PairId = bytes.Repeat([]byte{0xAB}, 16)
+		}},
+		{"another node took the origin's place in the pair", func(b *pnode) {
+			pt := proto.Clone(b.w.img.PairTable()).(*policyv1.PairTable)
+			other := bytes.Repeat([]byte{0xCD}, 16)
+			for _, pr := range pt.Pairs {
+				switch {
+				case bytes.Equal(pr.Primary, b.self[:]):
+					pr.Fallback = other
+				case bytes.Equal(pr.Fallback, b.self[:]):
+					pr.Primary = other
+				}
+			}
+			b.serve(func(s *shadowImage) { s.pt = pt })
+		}},
+	} {
+		t.Run(c.label, func(t *testing.T) {
+			a, b := newPNode(t, 0), newPNode(t, 1)
+			const src, name = "127.0.0.1", "pub.example.com"
+			a.w.dot(epP1, name, dns.TypeA)
+			a.pump(b)
+			b.w.dot(epP4, name, dns.TypeA) // B's own holder of another tenant, same source and name
+			if len(b.holdersOf(src, name)) != 2 {
+				t.Fatalf("setup: B holds A's copy and its own holder: %+v", b.holdersOf(src, name))
+			}
+			if n := b.w.h.srv.Load().nodes[a.self]; n == nil || len(n.SpkiSha256) == 0 {
+				t.Fatal("setup: the origin must keep its key in the table, or this is the other half of the cause")
+			}
+			c.move(b)
+			b.g.pass()
+			hs := b.holdersOf(src, name)
+			if len(hs) != 1 || hs[0].Endpoint != eid(epP4) || hs[0].Origin != ([16]byte{}) {
+				t.Fatalf("the copy of a node that left the pair must end and the own holder stand: %+v", hs)
+			}
+		})
+	}
+}
+
 // ---- T-054: the causes of 4.6, through the dns judge with a real image
 
 type endCause struct {
@@ -521,6 +569,8 @@ func endCauses() []endCause {
 		}},
 
 		// What ends nothing.
+		// legacy_dns ends only the holders made by a claim: an open or DoT/DoH holder is not Plain DNS.
+		{name: "legacy_dns off, holder with no claim", apply: func(p *pnode) { rec(p).LegacyDns = false }},
 		{name: "soft_disabled", apply: func(p *pnode) { rec(p).AdminState = commonv1.AdminState_ADMIN_STATE_SOFT_DISABLED }},
 		{name: "policy edit", apply: func(p *pnode) {
 			h := p.w.profile["P"+itoa(int(epP2))]
