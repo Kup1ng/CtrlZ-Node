@@ -106,6 +106,24 @@ type rig struct {
 	ended   chan struct{}
 	cancel  context.CancelFunc
 	connect bool
+	// writing is signalled when the part starts a write to the block end, so a test can
+	// wait until the writer is really inside one instead of sleeping.
+	writing chan struct{}
+}
+
+// probeConn tells the rig when a write begins. net.Pipe holds a write until the other
+// end reads it, so after the signal the writer stays in that write.
+type probeConn struct {
+	net.Conn
+	writing chan<- struct{}
+}
+
+func (c *probeConn) Write(b []byte) (int, error) {
+	select {
+	case c.writing <- struct{}{}:
+	default:
+	}
+	return c.Conn.Write(b)
 }
 
 func newRig(t *testing.T) *rig {
@@ -135,7 +153,8 @@ func (r *rig) connectBlock() {
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
 	r.ended = make(chan struct{})
-	go func() { r.p.Serve(ctx, agent.Conn); close(r.ended) }()
+	r.writing = make(chan struct{}, 1)
+	go func() { r.p.Serve(ctx, &probeConn{Conn: agent.Conn, writing: r.writing}); close(r.ended) }()
 	r.t.Cleanup(func() { cancel(); block.Close() })
 }
 
@@ -738,8 +757,16 @@ func TestEpochGoesBeforeTheBundleItWaitedFor(t *testing.T) {
 		if err := r.p.Bundle(newIssuer(t, "A").bundle(t, r.node, id16(2), ep2, nil)); err != ErrOtherEpoch {
 			t.Fatalf("a bundle of an epoch the part has not got: %v", err)
 		}
+		select { // the signals of the writes that sent epoch1 above
+		case <-r.writing:
+		default:
+		}
 		r.p.queue(&sock.BlockMsg{Type: sock.BlockEpoch, Epoch: &sock.EpochMsg{Epoch: epoch1}}) // the writer blocks in this write
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case <-r.writing:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("round %d: the writer never began the write", i)
+		}
 		r.p.Config(&hubv1.NodeConfig{BlockRootEpoch: ep2})
 		if m := r.recv(); m.Type != sock.BlockEpoch {
 			t.Fatalf("round %d: the frame the writer held: %+v", i, m)
