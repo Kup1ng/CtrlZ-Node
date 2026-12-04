@@ -92,3 +92,32 @@ func TestDomainTestIsAnEventAndTheResultComesBack(t *testing.T) {
 		t.Fatal("dns sent a domain_test and stayed connected")
 	}
 }
+
+// A domain_test that finds dns's queue full is refused and nothing more: a tenant causes it,
+// so it must not be the message that closes the connection of a dns that is only slow (C6N-r1-5).
+// A grant event in the same case does close it, which is the rule the test keeps.
+func TestFullQueueRefusesADomainTestAndKeepsTheConnection(t *testing.T) {
+	s := startServer(t, ServerConfig{})
+	c := dial(t, s.cfg.Path)
+	readMsg(t, c) // hello
+	eventually(t, "dns connected", s.Connected)
+	// c never reads again, so the socket buffer fills and then the 256 slots.
+	big := &Msg{Type: TypeDomainTest, DomainTest: &DomainTest{Test: bytes.Repeat([]byte{1}, MaxDomainTestWire)}}
+	refused := false
+	for i := 0; i < 20000 && !refused; i++ {
+		if !s.Send(big) {
+			refused = true
+		}
+	}
+	if !refused {
+		t.Fatal("the queue never filled")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if !s.Connected() {
+		t.Fatal("a refused domain_test closed the connection")
+	}
+	if s.Send(&Msg{Type: TypeGrantIn, GrantIn: &GrantIn{Sender: bytes.Repeat([]byte{1}, 16), Forward: []byte("fwd")}}) {
+		t.Fatal("a grant event was queued past the bound")
+	}
+	eventually(t, "the grant event drops the slow dns", func() bool { return !s.Connected() })
+}

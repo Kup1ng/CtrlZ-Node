@@ -438,7 +438,13 @@ func (s *Server) Send(m *Msg) bool {
 	case s.cur.out <- m:
 		return true
 	default:
-		s.cur.close()
+		// A grant event is part of dns's state, so a dns that cannot take it is dropped and
+		// resynced. A test is not: a tenant causes it, a test dns cannot take is answered
+		// `busy`, and it must not decide which message tears the connection down (and with it
+		// the FREE_IP state and the in-flight events).
+		if m.Type != TypeDomainTest {
+			s.cur.close()
+		}
 		return false
 	}
 }

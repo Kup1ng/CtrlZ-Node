@@ -26,6 +26,16 @@ const (
 	// TestMinGap paces them to at most 10 a second, beside the outside queue's own pace
 	// (p5-analytics 10.2 step 5).
 	TestMinGap = 100 * time.Millisecond
+	// TestMaxAge is how long a result may wait: the hub ends a test 10 s after it made it
+	// (p5-analytics 10.2 step 6), so an older result has no reader. Without it a stream outage
+	// leaves up to 32 dead results that go out ahead of the fresh ones.
+	TestMaxAge = 10 * time.Second
+	// testBusyRoom is how full the test queue may be before it stops taking a `busy` answer.
+	// The node answers every test over its 10 a second `busy`, so under load the busy answers
+	// would fill the queue and the result of a test that did run would be the one dropped.
+	// A busy answer that is dropped costs its test a `timeout` instead of `busy` at the hub; a
+	// real result dropped costs the answer dns computed.
+	testBusyRoom = TestQueueMax / 2
 	// ReportQueueMax is the queue of the node's own answers to the hub
 	// (ApplyResult, QuarantineReport, RevocationAck, AcmeAck).
 	ReportQueueMax = 1024
@@ -33,6 +43,12 @@ const (
 )
 
 type outsideItem struct {
+	m  *hubv1.NodeMessage
+	at time.Time
+}
+
+// testItem is a queued Domain Test result with the time it was queued, for TestMaxAge.
+type testItem struct {
 	m  *hubv1.NodeMessage
 	at time.Time
 }
@@ -47,7 +63,7 @@ type sender struct {
 	outside *queue[outsideItem]
 	// tests holds the DomainTestResults. It is a queue of its own and shares nothing with the
 	// outside one, so a flood of either never takes the other's room (L10).
-	tests *queue[*hubv1.NodeMessage]
+	tests *queue[testItem]
 	wake  chan struct{}
 
 	mu         sync.Mutex
@@ -64,7 +80,7 @@ func newSender(now func() time.Time) *sender {
 		now:     now,
 		reports: newQueue[*hubv1.NodeMessage](ReportQueueMax, true),
 		outside: newQueue[outsideItem](OutsideQueueMax, false),
-		tests:   newQueue[*hubv1.NodeMessage](TestQueueMax, false),
+		tests:   newQueue[testItem](TestQueueMax, false),
 		wake:    make(chan struct{}, 1),
 		seen:    map[string]time.Time{},
 	}
@@ -145,10 +161,18 @@ func (s *sender) Outside(m *hubv1.NodeMessage) bool {
 // the new result is the one dropped: the hub ends a test with no result itself (10.2 step 6),
 // so a lost result costs one test its answer and nothing else.
 func (s *sender) Test(m *hubv1.NodeMessage) bool {
-	if m.GetDomainTestResult() == nil {
+	r := m.GetDomainTestResult()
+	if r == nil {
 		return false
 	}
-	if s.tests.push(m) {
+	// A busy answer never takes the room of a real result (testBusyRoom). The length is read
+	// apart from the push, so two racing busy answers may pass the line together; the queue's
+	// own bound still holds, and the line is a soft one.
+	if r.Error == "busy" && s.tests.len() >= testBusyRoom {
+		s.tests.dropped.Add(1)
+		return false
+	}
+	if s.tests.push(testItem{m: m, at: s.now()}) {
 		return false
 	}
 	s.poke()
@@ -190,14 +214,22 @@ func (s *sender) nextTest(now time.Time) (*hubv1.NodeMessage, time.Duration) {
 	if gap > 0 && s.tests.len() > 0 {
 		return nil, gap
 	}
-	m, ok := s.tests.pop()
-	if !ok {
-		return nil, 0
+	for {
+		it, ok := s.tests.pop()
+		if !ok {
+			return nil, 0
+		}
+		if now.Sub(it.at) > TestMaxAge {
+			s.mu.Lock()
+			s.tooOld++
+			s.mu.Unlock()
+			continue
+		}
+		s.mu.Lock()
+		s.nextTestAt = now.Add(TestMinGap)
+		s.mu.Unlock()
+		return it.m, 0
 	}
-	s.mu.Lock()
-	s.nextTestAt = now.Add(TestMinGap)
-	s.mu.Unlock()
-	return m, 0
 }
 
 // nextOutside is the outside queue's turn.

@@ -9,10 +9,17 @@ import (
 	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
 )
 
+// testResult is the result of a test that ran (no error); testBusy is the node's refusal.
 func testResult(i int) *hubv1.NodeMessage {
 	id := make([]byte, 16)
 	id[0], id[1] = byte(i), byte(i>>8)
-	return &hubv1.NodeMessage{Body: &hubv1.NodeMessage_DomainTestResult{DomainTestResult: &hubv1.DomainTestResult{TestId: id, Error: "busy"}}}
+	return &hubv1.NodeMessage{Body: &hubv1.NodeMessage_DomainTestResult{DomainTestResult: &hubv1.DomainTestResult{TestId: id}}}
+}
+
+func testBusy(i int) *hubv1.NodeMessage {
+	m := testResult(i)
+	m.GetDomainTestResult().Error = "busy"
+	return m
 }
 
 func goodTest(i int) *hubv1.DomainTest {
@@ -200,5 +207,46 @@ func TestDomainTestIsTakenOnlyWhenValidAndAResultReturns(t *testing.T) {
 		return len(id) > 0 && id[0] == 7
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A busy answer never takes the room of a real result: past half of the queue it is dropped,
+// so a flood of refused tests cannot make the result of one that ran find the queue full
+// (C6N-r1-1).
+func TestBusyAnswersLeaveRoomForRealResults(t *testing.T) {
+	s := newSender(time.Now)
+	for i := 0; i < 100; i++ {
+		s.Test(testBusy(i))
+	}
+	if got := s.tests.len(); got != testBusyRoom {
+		t.Fatalf("%d busy answers queued, want %d", got, testBusyRoom)
+	}
+	real := 0
+	for i := 0; i < 100; i++ {
+		if s.Test(testResult(200 + i)) {
+			real++
+		}
+	}
+	if real != TestQueueMax-testBusyRoom {
+		t.Errorf("%d real results queued behind the busy ones, want %d", real, TestQueueMax-testBusyRoom)
+	}
+}
+
+// A result older than TestMaxAge is dropped when its turn comes, so what waited out a stream
+// outage does not go ahead of a fresh one (C6N-r1-2, C6N-r1-4).
+func TestOldResultsAreDroppedBeforeSending(t *testing.T) {
+	clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	s := newSender(clk.now)
+	for i := 0; i < 5; i++ {
+		s.Test(testResult(i))
+	}
+	clk.add(TestMaxAge + time.Second)
+	s.Test(testResult(50))
+	m, _ := s.next()
+	if m == nil || m.GetDomainTestResult().TestId[0] != 50 {
+		t.Fatalf("the first result sent was not the fresh one: %v", m)
+	}
+	if s.tests.len() != 0 || s.tooOld != 5 {
+		t.Errorf("queued %d, aged out %d, want 0 and 5", s.tests.len(), s.tooOld)
 	}
 }
