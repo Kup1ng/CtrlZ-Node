@@ -179,6 +179,20 @@ func TestRefusedRootEnvelopeRaisesTheFaultAndKeepsTheGoodSteps(t *testing.T) {
 	}
 }
 
+// A refusal is lifted by a config that offers no chain at all: nothing is refused any more.
+func TestRootRefusedIsLiftedByAConfigWithNoChain(t *testing.T) {
+	l, _ := rcLab(t)
+	l.start()
+	s := l.session()
+	_ = s.Send(serverTime())
+	_ = s.Send(rcConfig(1, rcEnvelope(t, 3, "o1", "o2")))
+	eventually(t, "root_refused", func() bool { return hasFault(lastHB(s), hubv1.NodeFault_NODE_FAULT_ROOT_REFUSED) })
+	_ = s.Send(rcConfig(2))
+	eventually(t, "root_refused cleared by an empty chain", func() bool {
+		return !hasFault(lastHB(s), hubv1.NodeFault_NODE_FAULT_ROOT_REFUSED)
+	})
+}
+
 // A chain is applied even when the config that carries it is refused for its version: a node that
 // was off while the chain grew must not wait for a newer config to see it.
 func TestRootChainIsAppliedWithAConfigThatIsNotNewer(t *testing.T) {

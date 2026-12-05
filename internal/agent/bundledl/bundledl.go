@@ -132,14 +132,20 @@ func (d *Downloader) Download(ctx context.Context, version uint64) (*signv1.Mani
 		return nil, errors.New("bundledl: a version is required")
 	}
 	parent := filepath.Join(d.cfg.Dir, "node")
-	if err := os.MkdirAll(parent, 0o755); err != nil {
+	// 0700, as the Manager makes every kind but geoip: bundles/ is group ctrlz and dns is in that
+	// group, so a looser mode here would let dns read the node bundle (p6-catalog 10.1). A directory
+	// an older agent made looser is tightened.
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return nil, fmt.Errorf("bundledl: %w", err)
+	}
+	if err := os.Chmod(parent, 0o700); err != nil {
 		return nil, fmt.Errorf("bundledl: %w", err)
 	}
 	stage := filepath.Join(parent, "."+strconv.FormatUint(version, 10)+".part")
 	if err := os.RemoveAll(stage); err != nil {
 		return nil, fmt.Errorf("bundledl: %w", err)
 	}
-	if err := os.Mkdir(stage, 0o755); err != nil {
+	if err := os.Mkdir(stage, 0o700); err != nil {
 		return nil, fmt.Errorf("bundledl: %w", err)
 	}
 	ok := false
@@ -220,7 +226,7 @@ func (d *Downloader) fetchTo(ctx context.Context, root *os.Root, version uint64,
 		return err
 	}
 	if dir := filepath.Dir(filepath.FromSlash(name)); dir != "." {
-		if err := root.MkdirAll(dir, 0o755); err != nil {
+		if err := root.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("bundledl: %w", err)
 		}
 	}

@@ -228,12 +228,22 @@ func (m *Manager) Offer(ctx context.Context, zonePath string) error {
 	}
 	cand := info{have: true, serial: res.Serial, expires: res.Expires}
 	if err := m.settle(ctx, cand, true); err != nil {
-		// The previous file is what the processes still read, or what they were put back on.
+		// ApplyRoot's own rollback reloaded the processes while the new file was still on disk, so
+		// they may hold the new zone (or none). The previous file goes back first, and then both
+		// processes are put on the shape and serial that were committed, so what they hold is what
+		// the state says. Best effort: a second failure leaves the fault raised and the next pass
+		// retries nothing it can see, which is why this runs on a context an interrupt cannot end.
 		if oldErr == nil {
 			_ = writeAtomic(m.path(), old, 0o640)
 		} else {
 			_ = os.Remove(m.path())
 		}
+		m.mu.Lock()
+		mode, prevSerial := m.applied, m.serial
+		m.mu.Unlock()
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		_ = m.cfg.Apply.ApplyRoot(rctx, mode, prevSerial)
+		cancel()
 		return m.refused(err)
 	}
 	m.fault(hubv1.NodeFault_NODE_FAULT_ROOT_ZONE_REFUSED, false)

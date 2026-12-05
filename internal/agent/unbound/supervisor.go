@@ -209,7 +209,24 @@ func (s *Supervisor) refuse(detail string, err error) error {
 
 // Start checks everything the agent insists on, writes the configuration and
 // starts the unit. It starts nothing when a check fails (T-559).
+//
+// It holds opMu from the rendering to the start, as ApplyRoot and reconcile do. Without it a Start
+// that Check retries during an ApplyRoot would render the shape that ApplyRoot is trying, and when
+// ApplyRoot then fails and puts the old shape back the new process would keep the tried one (a
+// free resolver that ignores signature dates, or one that holds a block the node does not report).
 func (s *Supervisor) Start(ctx context.Context, k Kind, doNotQuery []netip.Prefix) error {
+	s.opMu.Lock()
+	already, err := s.start(ctx, k, doNotQuery)
+	s.opMu.Unlock()
+	if already {
+		// reconcile takes opMu itself, so it runs after the lock is let go.
+		_ = s.reconcile(ctx) // a failed reload alerted, and the next pass tries again
+	}
+	return err
+}
+
+// start is Start up to the point where reconcile is needed; already says whether the unit was up.
+func (s *Supervisor) start(ctx context.Context, k Kind, doNotQuery []netip.Prefix) (already bool, _ error) {
 	s.mu.Lock()
 	s.dnq = append([]netip.Prefix(nil), doNotQuery...)
 	s.wanted[k] = true
@@ -222,26 +239,26 @@ func (s *Supervisor) Start(ctx context.Context, k Kind, doNotQuery []netip.Prefi
 	s.forgetBinary()
 	v, err := s.Version(ctx)
 	if err != nil {
-		return s.refuse(k.String()+": version unreadable", err)
+		return false, s.refuse(k.String()+": version unreadable", err)
 	}
 	if err := s.checkFloor(ctx, v); err != nil {
-		return s.refuse(k.String()+": version below the floor", err)
+		return false, s.refuse(k.String()+": version below the floor", err)
 	}
 	p := s.params(k)
 	if err := p.Validate(); err != nil {
-		return s.refuse(k.String()+": parameters", err)
+		return false, s.refuse(k.String()+": parameters", err)
 	}
 	if k == Free {
 		b, err := s.cfg.Files.ReadFile(EphemeralPath)
 		if err != nil {
-			return s.refuse("free: ephemeral port range unreadable", fmt.Errorf("unbound: read the ephemeral port range: %w", err))
+			return false, s.refuse("free: ephemeral port range unreadable", fmt.Errorf("unbound: read the ephemeral port range: %w", err))
 		}
 		lo, hi, err := ParseEphemeral(b)
 		if err != nil {
-			return s.refuse("free: ephemeral port range unreadable", err)
+			return false, s.refuse("free: ephemeral port range unreadable", err)
 		}
 		if err := CheckRanges(s.cfg.Free, s.cfg.Identified, lo, hi); err != nil {
-			return s.refuse("free: outgoing port range overlaps another", err)
+			return false, s.refuse("free: outgoing port range overlaps another", err)
 		}
 	}
 	path := s.confPath(k)
@@ -256,24 +273,24 @@ func (s *Supervisor) Start(ctx context.Context, k Kind, doNotQuery []netip.Prefi
 				// owner has to know apart from a refusal to start.
 				s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundUnsupervised, Detail: k.String() + ": running, not taken over"})
 			}
-			return s.refuse(k.String()+": pinned setting changed", err)
+			return false, s.refuse(k.String()+": pinned setting changed", err)
 		}
 	}
 	conf, err := Render(p)
 	if err != nil {
-		return s.refuse(k.String()+": render", err)
+		return false, s.refuse(k.String()+": render", err)
 	}
 	if err := s.cfg.Files.WriteFile(path, []byte(conf), 0o640); err != nil {
-		return fmt.Errorf("unbound: write the configuration of %s: %w", k, err)
+		return false, fmt.Errorf("unbound: write the configuration of %s: %w", k, err)
 	}
 	// `systemctl start` on a unit that is up does nothing: the process keeps the list it
 	// was started or last reloaded with, which is not what was just written (an agent
 	// restart finds both Unbounds running). Such a unit is told to reload, and counts
 	// as holding the list only once that has worked.
-	already := s.active(ctx, k)
+	already = s.active(ctx, k)
 	if !already {
 		if _, err := s.cfg.Runner.Run(ctx, nil, "systemctl", "start", s.unit(k)); err != nil {
-			return s.refuse(k.String()+": unit did not start", fmt.Errorf("unbound: start %s: %w", s.unit(k), err))
+			return false, s.refuse(k.String()+": unit did not start", fmt.Errorf("unbound: start %s: %w", s.unit(k), err))
 		}
 	}
 	s.mu.Lock()
@@ -284,10 +301,7 @@ func (s *Supervisor) Start(ctx context.Context, k Kind, doNotQuery []netip.Prefi
 		s.stale[k] = true
 	}
 	s.mu.Unlock()
-	if already {
-		_ = s.reconcile(ctx) // a failed reload alerted, and the next pass tries again
-	}
-	return nil
+	return already, nil
 }
 
 // active reports whether systemd says the unit of k is running.

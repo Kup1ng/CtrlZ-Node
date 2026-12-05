@@ -34,12 +34,18 @@ type fakeApplier struct {
 	mu    sync.Mutex
 	calls []applyCall
 	err   error
+	// peek, when set, reads the zone file at the moment of each call.
+	peek func() []byte
+	seen [][]byte
 }
 
 func (a *fakeApplier) ApplyRoot(_ context.Context, m unbound.RootMode, s uint32) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.calls = append(a.calls, applyCall{m, s})
+	if a.peek != nil {
+		a.seen = append(a.seen, a.peek())
+	}
 	return a.err
 }
 
@@ -281,6 +287,24 @@ func TestOfferApplyFailureRestoresThePreviousFile(t *testing.T) {
 	}
 	if !e.f.has(hubv1.NodeFault_NODE_FAULT_ROOT_ZONE_REFUSED) {
 		t.Error("no fault")
+	}
+	// The processes are put back too: after the failed apply a second one runs with the committed
+	// shape and serial, and by then the previous file is the one on disk.
+	e3 := newEnv(t, first)
+	must(t, e3.m.Offer(context.Background(), e3.zonePath(first.Text)))
+	before3 := e3.stored()
+	e3.app.peek = e3.stored
+	e3.app.calls, e3.app.seen = nil, nil
+	e3.app.err = errors.New("the serial did not show")
+	_ = e3.m.Offer(context.Background(), e3.zonePath(second.Text))
+	if n := len(e3.app.calls); n != 2 {
+		t.Fatalf("apply calls after a failure = %d, want the failed one and the put-back", n)
+	}
+	if c := e3.app.calls[1]; c.mode != unbound.RootFresh || c.serial != 2026120500 {
+		t.Errorf("the put-back applied %+v, want the committed shape and serial", c)
+	}
+	if bytes.Equal(e3.app.seen[0], before3) || !bytes.Equal(e3.app.seen[1], before3) {
+		t.Error("the failed apply should see the new file and the put-back the previous one")
 	}
 	// With nothing stored before, a failed apply leaves no file at all.
 	e2 := newEnv(t, first)

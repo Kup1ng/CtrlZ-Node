@@ -54,7 +54,13 @@ func (r *debsRunner) log(s string) {
 	r.mu.Unlock()
 }
 
-func (r *debsRunner) Run(_ context.Context, stdout, stderr io.Writer, name string, args ...string) error {
+func (r *debsRunner) Run(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) error {
+	// exec.CommandContext does not start a command on a context that is done; so does this.
+	if name != "ctrlz-verify-under-test" {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	switch name {
 	case "ctrlz-verify-under-test":
 		r.log("verify " + args[0])
@@ -103,6 +109,7 @@ type dhost struct {
 	// healthy says whether a resolver answers; stale whether its process runs a replaced binary.
 	healthy map[string]bool
 	stale   bool
+	clock   time.Duration
 	mu      sync.Mutex
 }
 
@@ -144,7 +151,8 @@ func newDebsHost(t *testing.T) *dhost {
 			return nil
 		},
 		Stale:  func(int) bool { h.mu.Lock(); defer h.mu.Unlock(); return h.stale },
-		Health: 3 * time.Second, Poll: time.Second, Sleep: func(time.Duration) {},
+		Health: 3 * time.Second, Poll: time.Second,
+		Sleep: func(d time.Duration) { h.advance(d) }, Now: h.now,
 	}
 	return h
 }
@@ -153,6 +161,14 @@ func (h *dhost) setHealthy(addr string, ok bool) {
 	h.mu.Lock()
 	h.healthy[addr] = ok
 	h.mu.Unlock()
+}
+
+// advance and now are the fake clock of the health budget: a sleep and a slow probe move it.
+func (h *dhost) advance(d time.Duration) { h.mu.Lock(); h.clock += d; h.mu.Unlock() }
+func (h *dhost) now() time.Time {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return time.Unix(1_000_000, 0).Add(h.clock)
 }
 
 func (h *dhost) setStale(s bool) { h.mu.Lock(); h.stale = s; h.mu.Unlock() }
@@ -427,12 +443,51 @@ func TestUpgradeUnboundWhenTheRollbackFailsToo(t *testing.T) {
 	}
 }
 
-// A failed install of the packages leaves the processes alone: nothing is restarted.
+// A failed install of the packages is followed by the rollback (apt can fail in dpkg after the dry
+// run, with some packages replaced), and both resolvers are restarted onto the put-back set. The
+// installed number does not rise and the failed set is not kept.
 func TestUpgradeUnboundWhenTheInstallFails(t *testing.T) {
 	h := newDebsHost(t)
 	h.withPreviousNodeCopy(t)
 	h.publish(t, signv1.Kind_KIND_UNBOUND, "unbound", 7, goodFiles("v7"))
-	h.runner.onSh = func(string, string, io.Writer) error { return errors.New("exit 1") }
+	h.runner.onSh = func(mode, _ string, _ io.Writer) error {
+		if mode == "unbound" {
+			return errors.New("exit 1")
+		}
+		return nil
+	}
+	err := h.env.DoDebs(context.Background(), KindUnbound, 7, false)
+	if err == nil || !strings.Contains(err.Error(), "install of the packages failed") || !strings.Contains(err.Error(), "previous set was put back") {
+		t.Fatalf("err = %v", err)
+	}
+	ev := h.runner.seen()
+	if i, j := strings.Index(ev, "apply unbound"), strings.Index(ev, "apply rollback"); i < 0 || j < i {
+		t.Fatalf("no rollback after the failed install: %s", ev)
+	}
+	if strings.Count(ev, "restart ctrlz-unbound.service") != 1 || !strings.Contains(ev, "restart ctrlz-unbound-free.service") {
+		t.Fatalf("the resolvers were not restarted onto the put-back set: %s", ev)
+	}
+	if got := h.number(t, "unbound"); got != "<none>" {
+		t.Fatalf("installed number %q", got)
+	}
+	if got := h.kept(t); len(got) != 0 {
+		t.Fatalf("kept %v", got)
+	}
+}
+
+// A failure before the host changed (the script's dry run) finds the rollback a no-op, and then
+// nothing is restarted.
+func TestUpgradeUnboundWhenTheInstallFailsBeforeAnyChange(t *testing.T) {
+	h := newDebsHost(t)
+	h.withPreviousNodeCopy(t)
+	h.publish(t, signv1.Kind_KIND_UNBOUND, "unbound", 7, goodFiles("v7"))
+	h.runner.onSh = func(mode, _ string, stdout io.Writer) error {
+		if mode == "rollback" {
+			fmt.Fprintln(stdout, "ctrlz-install: nothing to install")
+			return nil
+		}
+		return errors.New("exit 1")
+	}
 	if err := h.env.DoDebs(context.Background(), KindUnbound, 7, false); err == nil {
 		t.Fatal("a failed install passed")
 	}
@@ -442,8 +497,58 @@ func TestUpgradeUnboundWhenTheInstallFails(t *testing.T) {
 	if got := h.number(t, "unbound"); got != "<none>" {
 		t.Fatalf("installed number %q", got)
 	}
-	if got := h.kept(t); len(got) != 0 {
-		t.Fatalf("kept %v", got)
+}
+
+// An interrupt during the health wait (SIGHUP of a dropped SSH session) must not cancel the way
+// back: the rollback and the second restart still run, on a context that the interrupt did not end.
+func TestUpgradeUnboundInterruptDuringHealthWaitStillRollsBack(t *testing.T) {
+	h := newDebsHost(t)
+	h.withPreviousNodeCopy(t)
+	h.publish(t, signv1.Kind_KIND_UNBOUND, "unbound", 7, goodFiles("v7"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	probe := h.env.Probe
+	rolled := false
+	h.env.Probe = func(c context.Context, addr string) error {
+		if !rolled {
+			cancel() // the signal arrives while the new package is being judged
+			return errors.New("no answer")
+		}
+		return probe(c, addr)
+	}
+	h.runner.onSh = func(mode, _ string, _ io.Writer) error {
+		if mode == "rollback" {
+			rolled = true
+		}
+		return nil
+	}
+	err := h.env.DoDebs(ctx, KindUnbound, 7, false)
+	if err == nil || !strings.Contains(err.Error(), "previous set is back") {
+		t.Fatalf("err = %v", err)
+	}
+	ev := h.runner.seen()
+	if !strings.Contains(ev, "apply rollback") || strings.Count(ev, "restart ctrlz-unbound.service") != 2 {
+		t.Fatalf("the rollback or the second restart did not run: %s", ev)
+	}
+}
+
+// The health budget is the wall clock: a resolver that is up but slow to refuse costs its probe time
+// on every round, and the rollback must start after Health, not after Health/Poll rounds.
+func TestHealthBudgetIsWallClockTime(t *testing.T) {
+	h := newDebsHost(t)
+	h.env.Health, h.env.Poll = 120*time.Second, time.Second
+	probes := 0
+	h.env.Probe = func(context.Context, string) error {
+		probes++
+		h.advance(2 * time.Second) // each probe waits its whole deadline
+		return errors.New("no answer")
+	}
+	if err := h.env.waitHealthy(context.Background(), "ctrlz-unbound.service", "127.0.0.10:5300"); err == nil {
+		t.Fatal("an unresponsive resolver was judged healthy")
+	}
+	// 3 s per round (2 s probe, 1 s sleep): 41 rounds, never the 121 that counting polls alone allows.
+	if probes < 39 || probes > 42 {
+		t.Fatalf("probed %d times in a 120 s budget", probes)
 	}
 }
 

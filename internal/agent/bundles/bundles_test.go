@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -811,5 +812,59 @@ func TestNoHTTPClient(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A partial of a version that is no longer wanted is removed: when the wanted version moves on,
+// at the next fetch of the kind, and when the kind leaves the list, at the next pass. The partial of
+// the version that is still wanted stays, for the resume.
+func TestAbandonedStagingIsRemoved(t *testing.T) {
+	r := newRig(t)
+	stale := func(kind, v string) string {
+		p := filepath.Join(r.dir, kind, ".staging", v)
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(p, "part"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	oldNode := stale("node", "6")
+	gone := stale("unbound", "3")
+	s := spec{kind: kNode, version: 7, files: map[string]string{"bin/x": "x"}}
+	r.hub.put(s, r.fx.build(t, s))
+	r.m.Config(want(w(kNode, 7)))
+	r.pass()
+	for _, p := range []string{oldNode, gone} {
+		if _, err := os.Stat(p); err == nil {
+			t.Errorf("%s is still there", p)
+		}
+	}
+	if rep := r.report(kNode); rep.State != hubv1.BundleReportState_BUNDLE_REPORT_STATE_READY {
+		t.Fatalf("report %v", rep)
+	}
+}
+
+// The kind directories other than geoip are entered by the agent alone, even when an older agent
+// made one looser (bundles/ is group ctrlz and dns is in the group).
+func TestKindDirectoryIsTightened(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory modes are Linux")
+	}
+	r := newRig(t)
+	if err := os.MkdirAll(filepath.Join(r.dir, "node"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(r.dir, "node"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	s := spec{kind: kNode, version: 7, files: map[string]string{"bin/x": "x"}}
+	r.hub.put(s, r.fx.build(t, s))
+	r.m.Config(want(w(kNode, 7)))
+	r.pass()
+	st, err := os.Stat(filepath.Join(r.dir, "node"))
+	if err != nil || st.Mode().Perm() != 0o700 {
+		t.Fatalf("bundles/node: %v %v", st, err)
 	}
 }

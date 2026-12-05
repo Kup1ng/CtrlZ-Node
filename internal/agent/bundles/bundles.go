@@ -272,6 +272,8 @@ func (m *Manager) Run(ctx context.Context) {
 // pass takes each wanted kind that is due, one fetch at a time, and returns when the earliest
 // failed kind may be tried again (zero for none).
 func (m *Manager) pass(ctx context.Context) time.Time {
+	// pass is the only caller of fetch, so no stage is being written while this runs.
+	m.sweepUnwanted()
 	for {
 		k, e, ok := m.nextDue()
 		if !ok {
@@ -468,6 +470,14 @@ func (m *Manager) fetch(ctx context.Context, k signv1.Kind, version uint64) (dir
 	if err := os.MkdirAll(stage, mode); err != nil {
 		return "", CodeNoSpace, fmt.Errorf("bundles: %w", err)
 	}
+	if k != signv1.Kind_KIND_GEOIP {
+		// bundles/ is group ctrlz and dns is in the group: only the geoip directory may be entered by
+		// it. A kind directory an older agent made looser is tightened (p6-catalog 10.1).
+		_ = os.Chmod(kdir, 0o700)
+	}
+	// A partial of a version that is no longer the one wanted will never be resumed: it goes, so
+	// abandoned stages cannot add up to the free-space floor.
+	m.sweepStaging(kdir, strconv.FormatUint(version, 10))
 	root, err := os.OpenRoot(stage)
 	if err != nil {
 		return "", CodeBadFile, fmt.Errorf("bundles: %w", err)
@@ -528,6 +538,36 @@ func (m *Manager) fetch(ctx context.Context, k signv1.Kind, version uint64) (dir
 		return "", CodeBadFile, fmt.Errorf("bundles: %w", err)
 	}
 	return dirName, "", nil
+}
+
+// sweepStaging removes every .staging entry of a kind directory except keep ("" removes all).
+func (m *Manager) sweepStaging(kdir, keep string) {
+	sdir := filepath.Join(kdir, ".staging")
+	ents, err := os.ReadDir(sdir)
+	if err != nil {
+		return
+	}
+	for _, d := range ents {
+		if d.Name() != keep {
+			_ = os.RemoveAll(filepath.Join(sdir, d.Name()))
+		}
+	}
+}
+
+// sweepUnwanted removes the staging area of every kind the hub does not want any more.
+func (m *Manager) sweepUnwanted() {
+	m.mu.Lock()
+	want := map[signv1.Kind]bool{}
+	for k := range m.wanted {
+		want[k] = true
+	}
+	m.mu.Unlock()
+	for _, k := range []signv1.Kind{signv1.Kind_KIND_GEOIP, signv1.Kind_KIND_DNSROOT, signv1.Kind_KIND_NODE,
+		signv1.Kind_KIND_XRAY, signv1.Kind_KIND_UNBOUND, signv1.Kind_KIND_OS_DEBS} {
+		if name, ok := KindDir(k); ok && !want[k] {
+			m.sweepStaging(filepath.Join(m.cfg.Dir, name), "")
+		}
+	}
 }
 
 // verifyManifest checks the manifest the hub sent against the trusted root, the clock and the

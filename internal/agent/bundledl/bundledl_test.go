@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -395,4 +396,29 @@ func listedOf(m *signv1.Manifest) map[string]bool {
 		out[f.Path] = true
 	}
 	return out
+}
+
+// bundles/node is the agent's alone: bundles/ is group ctrlz and dns is in the group, so a node
+// directory that a group member can enter would show it the node bundle (p6-catalog 10.1). One that
+// an older agent made looser is tightened.
+func TestNodeDirectoryIsPrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory modes are Linux")
+	}
+	r := newRig(t, 5)
+	node := filepath.Join(r.cfg().Dir, "node")
+	if err := os.MkdirAll(node, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(node, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.dl.Download(context.Background(), 5); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{node, r.dl.Dest(5)} {
+		if st, err := os.Stat(d); err != nil || st.Mode().Perm()&0o077 != 0 {
+			t.Errorf("%s: %v %v", d, st, err)
+		}
+	}
 }

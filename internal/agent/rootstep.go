@@ -30,6 +30,9 @@ import (
 // off while the chain grew sees it only then. An item at or below the held version costs nothing.
 func (a *Agent) applyRootChain(c *hubv1.NodeConfig) {
 	if len(c.GetRootChain()) == 0 {
+		// Nothing is offered, so nothing is refused: a hub that stops sending the chain once every
+		// envelope is at or below the held version must not leave an old refusal standing.
+		a.clearRootRefused()
 		return
 	}
 	items, err := rootchain.DecodeWire(c.RootChain)
@@ -58,6 +61,10 @@ func (a *Agent) applyRootChain(c *hubv1.NodeConfig) {
 		a.rootRefused("a root_chain envelope was refused; the root stays at the last good one")
 		return
 	}
+	a.clearRootRefused()
+}
+
+func (a *Agent) clearRootRefused() {
 	a.cfg.Faults.Set(hubv1.NodeFault_NODE_FAULT_ROOT_REFUSED, false)
 	alert.Clear(a.al, alert.RootRefused)
 }

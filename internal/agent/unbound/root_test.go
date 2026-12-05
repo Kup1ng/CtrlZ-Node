@@ -133,6 +133,9 @@ type rootHost struct {
 	zone    uint32            // the serial the zone file holds
 	reloads []string
 	files   *fake.Files
+	// held, when set, stops every list_auth_zones until it is closed; entered says one is waiting.
+	held    chan struct{}
+	entered chan struct{}
 }
 
 func (h *rootHost) reply(units *fake.Units) func(c fake.Call) ([]byte, error) {
@@ -148,6 +151,13 @@ func (h *rootHost) reply(units *fake.Units) func(c fake.Call) ([]byte, error) {
 		}
 		if c.Name == "unbound-control" && len(c.Args) == 3 {
 			conf := c.Args[1]
+			if c.Args[2] == "list_auth_zones" && h.held != nil {
+				select {
+				case h.entered <- struct{}{}:
+				default:
+				}
+				<-h.held
+			}
 			h.mu.Lock()
 			defer h.mu.Unlock()
 			switch c.Args[2] {
@@ -290,5 +300,45 @@ func TestSetRootIsRenderedByTheNextStart(t *testing.T) {
 	s.SetRoot(RootOff)
 	if err := s.Start(context.Background(), Identified, nil); err != nil {
 		t.Fatalf("a file of another admitted shape was refused: %v", err)
+	}
+}
+
+// A Start that the retry pass runs during an ApplyRoot waits for it: it renders the shape that is
+// committed when ApplyRoot is over, not the one ApplyRoot was trying and then put back.
+func TestStartDuringAFailingApplyRootRendersTheShapeThatStays(t *testing.T) {
+	files := fake.NewFiles(map[string]string{EphemeralPath: "32768 39999\n"})
+	h := &rootHost{loaded: map[string]uint32{}, zone: 2026120500, files: files,
+		held: make(chan struct{}), entered: make(chan struct{}, 1), noLoad: idConf}
+	units := &fake.Units{}
+	s := New(Config{Runner: &fake.Runner{Reply: h.reply(units)}, Files: files, Alert: &alert.Memory{}, ConfDir: "/etc/ctrlz/unbound",
+		Identified: DefaultParams(Identified), Free: DefaultParams(Free),
+		RootWait: 60 * time.Millisecond, RootPoll: 5 * time.Millisecond})
+	ctx := context.Background()
+	if err := s.Start(ctx, Identified, nil); err != nil {
+		t.Fatal(err)
+	}
+	applied := make(chan error, 1)
+	go func() { applied <- s.ApplyRoot(ctx, RootIsolated, 2026120500) }()
+	<-h.entered // ApplyRoot is inside, holding the operation lock, on the isolated shape
+
+	started := make(chan error, 1)
+	go func() { started <- s.Start(ctx, Free, nil) }()
+	select {
+	case <-started:
+		t.Fatal("Start ran during ApplyRoot")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(h.held)
+	if err := <-applied; err == nil {
+		t.Fatal("the apply was meant to fail")
+	}
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(files.Get(freeConf), "val-override-date") {
+		t.Error("the free process was started on the shape that was put back")
+	}
+	if s.Root() != RootOff {
+		t.Error("the supervisor keeps the new shape")
 	}
 }

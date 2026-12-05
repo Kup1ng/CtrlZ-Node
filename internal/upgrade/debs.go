@@ -85,6 +85,8 @@ type DebsEnv struct {
 	Health time.Duration
 	Poll   time.Duration
 	Sleep  func(time.Duration)
+	// Now is the clock of the health budget; nil is time.Now.
+	Now func() time.Time
 }
 
 // DefaultDebs is the production setup.
@@ -237,15 +239,38 @@ func (e DebsEnv) DoDebs(ctx context.Context, k DebsKind, v uint64, serving bool)
 	if err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// From here the host changes, and a way back is promised for every failure after this point. An
+	// interrupt (the SSH session dropping is the usual one) must not cancel the way back: a command
+	// started on a cancelled context never starts (exec.CommandContext). So the install, the
+	// restarts and the rollback run on a context that keeps ctx's values and ignores its end. They are
+	// bounded by apt's own lock timeout and by the health budget.
+	ctx = context.WithoutCancel(ctx)
 	if err := e.Runner.Run(ctx, e.Stdout, e.Stderr, "sh", script, "unbound", "--stage", stage); err != nil {
-		return errors.New("the install of the packages failed; see the messages above")
+		// The dry run only shows that the set resolves; apt can still fail in dpkg and leave some of the
+		// three packages replaced or half configured. The rollback installs only the owned packages that
+		// differ from the kept set, so it is a no-op (and reports so) when nothing had changed.
+		ierr := "the install of the packages failed; see the messages above"
+		changed, rerr := e.putBack(ctx, script, prev)
+		switch {
+		case rerr != nil:
+			return errors.New(ierr + "; putting the previous set back failed too, the resolver needs attention by hand")
+		case changed:
+			if herr := e.restartBoth(ctx); herr != nil {
+				return errors.New(ierr + "; the previous set was put back, but the resolver is still not healthy")
+			}
+			return errors.New(ierr + "; the previous set was put back")
+		}
+		return errors.New(ierr)
 	}
 	if herr := e.restartBoth(ctx); herr != nil {
 		// The new package is installed and a resolver does not run it or does not answer: the set that
 		// ran before goes back, and the two processes are started on it again. The exit is non-zero
 		// in every case, and the installed number does not rise.
 		fmt.Fprintf(e.Stderr, "the resolver is not healthy on the new package (%v); putting the previous set back\n", herr)
-		if rerr := e.Runner.Run(ctx, e.Stdout, e.Stderr, "sh", script, "rollback", "--stage", prev); rerr != nil {
+		if _, rerr := e.putBack(ctx, script, prev); rerr != nil {
 			return errors.New("the new package is not healthy and the rollback failed too; the resolver needs attention by hand")
 		}
 		if herr2 := e.restartBoth(ctx); herr2 != nil {
@@ -259,6 +284,17 @@ func (e DebsEnv) DoDebs(ctx context.Context, k DebsKind, v uint64, serving bool)
 	}
 	e.pruneKept(v, installed)
 	return nil
+}
+
+// putBack runs the script's rollback onto the kept set prev. changed is false when the script
+// reported that every owned package already was at the kept set's version, so nothing needs a
+// restart; any other success counts as a change.
+func (e DebsEnv) putBack(ctx context.Context, script, prev string) (changed bool, err error) {
+	var out bytes.Buffer
+	if err := e.Runner.Run(ctx, io.MultiWriter(e.Stdout, &out), e.Stderr, "sh", script, "rollback", "--stage", prev); err != nil {
+		return false, err
+	}
+	return !bytes.Contains(out.Bytes(), []byte("nothing to install")), nil
 }
 
 // installedDebs reads the highest number installed of the kind; none is 0, so a first upgrade
@@ -353,7 +389,15 @@ func (e DebsEnv) waitHealthy(ctx context.Context, unit, addr string) error {
 	if health <= 0 {
 		health = DefaultHealth
 	}
-	// The budget is counted in polls and not by the wall clock, so a test with a fake sleep ends.
+	now := e.Now
+	if now == nil {
+		now = time.Now
+	}
+	// The budget is the wall clock: a resolver that is up but silent costs its probe's own timeout on
+	// every round, so counting polls alone would stretch 120 s to several minutes. The poll count is
+	// kept as a second bound (it can only trip after at least that much sleeping) so a test with a
+	// fake sleep ends.
+	start := now()
 	var last error
 	for waited := time.Duration(0); ; waited += poll {
 		if err := ctx.Err(); err != nil {
@@ -363,7 +407,7 @@ func (e DebsEnv) waitHealthy(ctx context.Context, unit, addr string) error {
 		if last == nil {
 			return nil
 		}
-		if waited >= health {
+		if waited >= health || now().Sub(start) >= health {
 			return fmt.Errorf("%s: %w", unit, last)
 		}
 		sleep(poll)
