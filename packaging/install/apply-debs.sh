@@ -5,11 +5,14 @@
 #   ctrlz-node upgrade unbound|os    apply-debs.sh unbound|os --stage DIR
 #                                    apply-debs.sh rollback   --stage DIR   (the kept set)
 #
-# `unbound` and `rollback` take one more pair, `--before FILE`. `unbound` writes there, before it
-# looks at anything else, the version each owned package had when the run began; `rollback` then
-# puts back only the packages that differ from that record, so a run that failed before it changed
-# anything (a dry run that does not resolve, a refused floor) puts nothing back, and a package the
-# host's own apt had brought to a newer revision is never taken down to the kept set.
+# `unbound` and `rollback` take one more pair, `--before FILE`. `unbound` writes there, just before
+# it asks apt to install, one line per owned package: the version it hands to apt, or "-" for a
+# package it leaves alone. `rollback` then puts back only a package the failed run can have left
+# changed: one now at exactly the version that was handed, or one that dpkg holds half installed. A
+# run that failed before apt started (a dry run that does not resolve, a refused floor) leaves no
+# record and so puts nothing back. A package at any other version is not the run's work (the host's
+# own apt brought it to a newer revision while this run waited for the dpkg lock) and is never taken
+# down to the kept set.
 #
 # DIR is a root-owned copy of the bundle whose every file matched the signed manifest. The script is
 # in the bundle, so it is itself under the signature, as apply.sh is for the node bundle.
@@ -111,8 +114,14 @@ installed_version() {
 	fi
 }
 
-# before_version PKG prints the version PKG had when the `unbound` run began, "-" for none.
-before_version() {
+# pkg_state PKG prints dpkg's state word for PKG (installed, half-configured, unpacked, ...), or
+# nothing when dpkg has never heard of it.
+pkg_state() {
+	dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null || true
+}
+
+# target_of PKG prints the version the `unbound` run handed to apt for PKG, "-" for none.
+target_of() {
 	while read -r p v; do
 		if [ "$p" = "$1" ]; then
 			printf '%s' "$v"
@@ -122,16 +131,21 @@ before_version() {
 	printf '%s' -
 }
 
-# The record is written first, by a rename, so a run that died before the host was looked at leaves
-# no record, and the caller then knows nothing changed.
-if [ "$MODE" = unbound ] && [ -n "$BEFORE" ]; then
-	rm -f "$BEFORE" "$BEFORE.new"
-	for o in $OWNED; do
-		v=$(installed_version "$o")
-		printf '%s %s\n' "$o" "${v:--}"
-	done >"$BEFORE.new"
-	mv -f "$BEFORE.new" "$BEFORE"
-fi
+# wait_dpkg_lock waits (at most 300 s) until no other apt or dpkg holds the frontend lock, so that
+# what the script reads of the host just after it is what apt sees when it takes the lock itself. The
+# host's own unattended upgrade is the usual holder, and it can bring a package to a newer revision
+# while this run waits. The lock is let go at once; apt's own wait (DPkg::Lock::Timeout) stays as the
+# bound of the install itself.
+wait_dpkg_lock() {
+	[ -e /var/lib/dpkg/lock-frontend ] || return 0
+	command -v flock >/dev/null 2>&1 || return 0
+	n=0
+	while ! flock -n /var/lib/dpkg/lock-frontend true 2>/dev/null; do
+		n=$((n + 1))
+		[ "$n" -lt 300 ] || return 0
+		sleep 1
+	done
+}
 
 is_owned() {
 	for o in $OWNED; do
@@ -192,19 +206,40 @@ esac
 # The packages to hand to apt. A package the host holds at a newer revision than the bundle's (a
 # security update its own apt took) is left alone: apt refuses a downgrade, and forcing one would
 # undo the update. `os` takes only a package that is installed and older. `rollback` is the one
-# exception to all of it: it takes the packages of the kept set that the failed run changed (every
-# one that differs when it has no record of the run), older or not.
+# exception to all of it: it takes the packages of the kept set that the failed run can have changed
+# (every one that differs when it has no record of the run), older or not.
 HANDED=
 TODO=$(mktemp "${TMPDIR:-/tmp}/ctrlz-todo.XXXXXX")
-TMPFILES="$SET $TODO"
+# TARGETS is the record of the `unbound` run, built beside TODO and moved to --before only when apt
+# is about to run.
+TARGETS=$(mktemp "${TMPDIR:-/tmp}/ctrlz-targets.XXXXXX")
+TMPFILES="$SET $TODO $TARGETS"
+[ -z "$BEFORE" ] || TMPFILES="$TMPFILES $BEFORE.new"
+
+# record_target PKG VERSION: one line of the record, for an owned package only.
+record_target() {
+	is_owned "$1" || return 0
+	printf '%s %s\n' "$1" "$2" >>"$TARGETS"
+}
+
+wait_dpkg_lock
 while read -r p v f; do
 	iv=$(installed_version "$p")
 	case $MODE in
 	rollback)
 		is_owned "$p" || continue
 		[ "$iv" != "$v" ] || continue
-		# Unchanged since the failed run began: the host's own version stays, newer or not.
-		[ -z "$BEFORE" ] || [ ! -f "$BEFORE" ] || [ "${iv:--}" != "$(before_version "$p")" ] || continue
+		if [ -n "$BEFORE" ] && [ -f "$BEFORE" ]; then
+			t=$(target_of "$p")
+			# Left alone by the failed run.
+			[ "$t" != - ] || continue
+			if [ "${iv:--}" != "$t" ]; then
+				# Not at the version the run handed to apt: the host's own version stays, newer or
+				# not, unless dpkg holds the package half installed (a failed postinst leaves it
+				# unpacked or half-configured, and then it has no installed version to compare).
+				case $(pkg_state "$p") in installed | not-installed | config-files | '') continue ;; esac
+			fi
+		fi
 		HANDED="$HANDED $p "
 		;;
 	os)
@@ -213,8 +248,10 @@ while read -r p v f; do
 		;;
 	unbound)
 		if [ -n "$iv" ] && dpkg --compare-versions "$iv" ge "$v"; then
+			record_target "$p" -
 			continue
 		fi
+		record_target "$p" "$v"
 		;;
 	esac
 	printf '%s\n' "$f" >>"$TODO"
@@ -241,6 +278,14 @@ sim=$(DEBIAN_FRONTEND=noninteractive apt-get -s -y --no-install-recommends $ALLO
 # Remv and Purg both: a host that purges still prints what it would take away.
 removed=$(printf '%s\n' "$sim" | sed -n -e 's/^Remv \([^ ]*\).*/\1/p' -e 's/^Purg \([^ ]*\).*/\1/p' || true)
 [ -z "$removed" ] || die 'the packages of the bundle would remove other packages; nothing was changed'
+
+# The record goes in by a rename, after the dry run: a run that stopped before this point left no
+# record, and the caller then knows nothing changed.
+if [ "$MODE" = unbound ] && [ -n "$BEFORE" ]; then
+	rm -f "$BEFORE"
+	cp "$TARGETS" "$BEFORE.new"
+	mv -f "$BEFORE.new" "$BEFORE"
+fi
 
 [ "$MODE" = os ] || hold_services
 # `os` lists the services that need a restart and restarts none (NEEDRESTART_MODE=l): a restart of

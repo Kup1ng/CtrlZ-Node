@@ -1091,10 +1091,94 @@ sc_apt_partial() {
 	echo "PASS $SCEN"
 }
 
+# apply-debs: the script run by `ctrlz-node upgrade unbound|os`, driven by hand against real dpkg and
+# apt (sources off) with stand-in packages: the record of what `unbound` handed to apt, and the
+# rollback that puts back only what that run can have changed (O7-r3-1, -3, -4).
+sc_apply_debs() {
+	setup_host
+	A="$W/packaging/install/apply-debs.sh"
+	ver() { dpkg-query -W -f='${Version}' "$1" 2>/dev/null; }
+	st() { dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null; }
+	mkset() { # dir unbound-version: unbound and libunbound8 at that version, dns-root-data fixed
+		rm -rf /tmp/debs /tmp/debbuild "$1"
+		mkdir -p /tmp/debs "$1/debs"
+		mkdeb unbound "$2"
+		mkdeb libunbound8 "$2"
+		mkdeb dns-root-data 2023010101
+		cp /tmp/debs/*.deb "$1/debs/"
+	}
+	run() { sh "$A" "$@" >/tmp/out 2>&1; }
+	K=1.19.2-1ubuntu3.1
+	N=1.19.2-1ubuntu3.2
+	H=1.19.2-1ubuntu3.5
+	mkset /tmp/kept "$K"
+	mkset /tmp/new "$N"
+	mkset /tmp/host "$H"
+	mkset /tmp/old 1.19.2-1ubuntu3.0
+
+	# The first install: nothing was installed, so every package is handed to apt.
+	run unbound --stage /tmp/kept --before /tmp/rec0 || fail "install of the kept set: $(cat /tmp/out)"
+	eq "$(ver unbound)" "$K" 'unbound after the first install'
+	eq "$(grep -c . /tmp/rec0)" 3 'lines of the first record'
+	grep -qx "unbound $K" /tmp/rec0 || fail "the record has no unbound target: $(cat /tmp/rec0)"
+
+	# An upgrade: the unchanged dns-root-data is recorded as left alone.
+	run unbound --stage /tmp/new --before /tmp/rec1 || fail "upgrade: $(cat /tmp/out)"
+	eq "$(ver unbound)" "$N" 'unbound after the upgrade'
+	eq "$(ver libunbound8)" "$N" 'libunbound8 after the upgrade'
+	grep -qx "unbound $N" /tmp/rec1 || fail "rec1: $(cat /tmp/rec1)"
+	grep -qx 'dns-root-data -' /tmp/rec1 || fail "rec1 has no dns-root-data line of '-': $(cat /tmp/rec1)"
+
+	# A rollback after that run puts both packages back to the kept set.
+	run rollback --stage /tmp/kept --before /tmp/rec1 || fail "rollback: $(cat /tmp/out)"
+	eq "$(ver unbound)" "$K" 'unbound after the rollback'
+	eq "$(ver libunbound8)" "$K" 'libunbound8 after the rollback'
+
+	# The host's own apt brings unbound to a newer revision after the run: a rollback must leave it,
+	# and still put back the package the run alone changed.
+	run unbound --stage /tmp/new --before /tmp/rec3 || fail "second upgrade: $(cat /tmp/out)"
+	dpkg -i "/tmp/host/debs/unbound_${H}_all.deb" >/dev/null 2>&1 || fail 'the host update of unbound'
+	run rollback --stage /tmp/kept --before /tmp/rec3 || fail "rollback over a host update: $(cat /tmp/out)"
+	eq "$(ver unbound)" "$H" 'the host update was taken down by the rollback'
+	eq "$(ver libunbound8)" "$K" 'libunbound8 was not put back'
+	# Nothing left that the run changed: nothing to do.
+	run rollback --stage /tmp/kept --before /tmp/rec3 || fail "second rollback: $(cat /tmp/out)"
+	grep -q 'nothing to install' /tmp/out || fail "second rollback did something: $(cat /tmp/out)"
+	eq "$(ver unbound)" "$H" 'the host update after the second rollback'
+
+	# Without a record the rollback puts back every owned package that differs.
+	run rollback --stage /tmp/kept || fail "rollback without a record: $(cat /tmp/out)"
+	eq "$(ver unbound)" "$K" 'unbound after the rollback without a record'
+
+	# A run that stops before apt leaves no record: a version under the floor, and a host that
+	# already holds the set.
+	rm -f /tmp/rec4 /tmp/rec5
+	if run unbound --stage /tmp/old --before /tmp/rec4; then fail 'a set under the floor was installed'; fi
+	[ ! -e /tmp/rec4 ] || fail 'a refused run left a record'
+	run unbound --stage /tmp/kept --before /tmp/rec5 || fail "repeat of the kept set: $(cat /tmp/out)"
+	grep -q 'nothing to install' /tmp/out || fail 'the repeat did something'
+	[ ! -e /tmp/rec5 ] || fail 'a run with nothing to install left a record'
+
+	# A package that was absent and that dpkg left half configured is put back too.
+	dpkg --purge libunbound8 >/dev/null 2>&1 || fail 'purge of libunbound8'
+	mkset /tmp/bad "$N"
+	printf '#!/bin/sh\nexit 1\n' >/tmp/debbuild/libunbound8/DEBIAN/postinst
+	chmod 0755 /tmp/debbuild/libunbound8/DEBIAN/postinst
+	dpkg-deb --root-owner-group --build /tmp/debbuild/libunbound8 "/tmp/bad/debs/libunbound8_${N}_all.deb" >/dev/null || fail 'dpkg-deb of the failing package'
+	if run unbound --stage /tmp/bad --before /tmp/rec6; then fail 'a package whose postinst fails was installed'; fi
+	[ -s /tmp/rec6 ] || fail 'the failed run left no record'
+	case $(st libunbound8) in installed | not-installed | '') fail "libunbound8 is $(st libunbound8), expected a half installed state" ;; esac
+	run rollback --stage /tmp/kept --before /tmp/rec6 || fail "rollback of the half installed package: $(cat /tmp/out)"
+	eq "$(ver libunbound8)" "$K" 'libunbound8 after the rollback of the half installed state'
+	eq "$(st libunbound8)" installed 'state of libunbound8 after the rollback'
+	echo "PASS $SCEN"
+}
+
 case $SCEN in
 happy) sc_happy ;;
 apt-purge) sc_apt_purge ;;
 apt-partial) sc_apt_partial ;;
+apply-debs) sc_apply_debs ;;
 os-release) sc_os_release ;;
 wrong-root) sc_wrong_root ;;
 wrong-verify) sc_wrong_verify ;;

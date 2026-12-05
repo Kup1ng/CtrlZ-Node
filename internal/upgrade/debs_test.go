@@ -82,7 +82,7 @@ func (r *debsRunner) Run(ctx context.Context, stdout, stderr io.Writer, name str
 		r.mu.Lock()
 		r.shArgs = append(r.shArgs, append([]string(nil), args[1:]...))
 		r.mu.Unlock()
-		// The real script writes the versions the owned packages have, first of all.
+		// The real script writes, just before apt runs, the version it hands to apt for each owned package.
 		if mode == "unbound" && !r.noRecord && len(args) == 6 && args[4] == "--before" {
 			if err := os.WriteFile(args[5], []byte("unbound 1.19.2-1ubuntu3.4\nlibunbound8 1.19.2-1ubuntu3.4\ndns-root-data 2024071801~ubuntu0.24.04.1\n"), 0o600); err != nil {
 				return err

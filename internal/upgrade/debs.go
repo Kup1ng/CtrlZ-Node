@@ -169,6 +169,23 @@ func (e DebsEnv) DoDebs(ctx context.Context, k DebsKind, v uint64, serving bool)
 			return ErrServing
 		}
 	}
+	// `unbound` shares a stage directory and one install record with every other run of itself, so
+	// two at once could remove each other's set and leave a failed install with no way back. The lock
+	// is taken before the installed number is read, so the second run sees what the first wrote.
+	// `os` stages in its own temporary directory and keeps nothing, so it needs none.
+	if k == KindUnbound {
+		if err := os.MkdirAll(e.KeepDir, 0o700); err != nil {
+			return fmt.Errorf("the directory of the kept sets: %w", err)
+		}
+		unlock, err := lockUpgrade(filepath.Join(e.KeepDir, "unbound.lock"))
+		if err != nil {
+			if errors.Is(err, errUpgradeRunning) {
+				return err
+			}
+			return fmt.Errorf("the lock of the upgrade: %w", err)
+		}
+		defer unlock()
+	}
 	installed, err := e.installedDebs(k)
 	if err != nil {
 		return err
@@ -248,14 +265,15 @@ func (e DebsEnv) DoDebs(ctx context.Context, k DebsKind, v uint64, serving bool)
 	// restarts and the rollback run on a context that keeps ctx's values and ignores its end. They are
 	// bounded by apt's own lock timeout and by the health budget.
 	ctx = context.WithoutCancel(ctx)
-	// The script records the three packages' versions as its first act (see apply-debs.sh). A record
-	// left by an earlier run is never taken for this one's.
+	// The script records, just before it asks apt to install, the version it hands to apt for each of
+	// the three packages (see apply-debs.sh). A record left by an earlier run is never taken for this
+	// one's.
 	before := filepath.Join(e.KeepDir, "unbound-before")
 	_ = os.Remove(before)
 	defer os.Remove(before)
 	if err := e.Runner.Run(ctx, e.Stdout, e.Stderr, "sh", script, "unbound", "--stage", stage, "--before", before); err != nil {
 		ierr := "the install of the packages failed; see the messages above"
-		// No record: the script stopped before it looked at the host, so nothing changed and nothing is
+		// No record: the script stopped before it asked apt to install, so nothing changed and nothing is
 		// put back. Without this, the rollback would take a host that is newer than the kept set (a
 		// security update of its own apt) down to the kept set after a refusal that touched nothing.
 		if _, serr := os.Lstat(before); serr != nil {
@@ -297,8 +315,8 @@ func (e DebsEnv) DoDebs(ctx context.Context, k DebsKind, v uint64, serving bool)
 	return nil
 }
 
-// putBack runs the script's rollback onto the kept set prev, for the owned packages whose version
-// differs from the record before of the run that failed. changed is false when the script reported
+// putBack runs the script's rollback onto the kept set prev, for the owned packages
+// the run that failed can have changed (the record before says which). changed is false when the script reported
 // that there was nothing to install, so nothing needs a restart; any other success counts as a
 // change. A package the run changed goes to the kept set's version, which can be older than the one
 // the host had before the run (no .deb of that version is kept); the first run of a node has no
