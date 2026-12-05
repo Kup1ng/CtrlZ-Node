@@ -131,18 +131,36 @@ target_of() {
 	printf '%s' -
 }
 
-# wait_dpkg_lock waits (at most 300 s) until no other apt or dpkg holds the frontend lock, so that
-# what the script reads of the host just after it is what apt sees when it takes the lock itself. The
-# host's own unattended upgrade is the usual holder, and it can bring a package to a newer revision
-# while this run waits. The lock is let go at once; apt's own wait (DPkg::Lock::Timeout) stays as the
-# bound of the install itself.
+# wait_dpkg_lock waits (at most DPKG_LOCK_WAIT seconds) until no other apt or dpkg holds the frontend
+# lock, so that what the script reads of the host just after it is what apt sees when it takes the
+# lock itself. The host's own unattended upgrade is the usual holder, and it can bring a package to a
+# newer revision while this run waits. When the lock stays held the run stops: judging the host while
+# another apt changes it is what this wait exists to avoid, and in `unbound` mode nothing has been
+# recorded or installed yet. apt and dpkg take the lock with fcntl(F_SETLK) record locks, which
+# flock(1) and flock(2) never conflict with on Linux, so the test is one non-blocking fcntl lock
+# taken the same way (perl-base is Essential) and let go at once. The struct is the Linux layout of
+# amd64 and arm64 (the same one the installtest scenario holds the lock with). Exit 0 of the helper:
+# free; 1: held; anything else: it could not tell.
+DPKG_LOCK_WAIT=300
 wait_dpkg_lock() {
 	[ -e /var/lib/dpkg/lock-frontend ] || return 0
-	command -v flock >/dev/null 2>&1 || return 0
+	command -v perl >/dev/null 2>&1 || die 'perl is missing, so the package lock cannot be tested'
 	n=0
-	while ! flock -n /var/lib/dpkg/lock-frontend true 2>/dev/null; do
+	while :; do
+		rc=0
+		perl -e 'use Fcntl; open(F, ">>", $ARGV[0]) or exit 2; my $l = pack("ssx4qqix4", F_WRLCK, 0, 0, 0, 0); fcntl(F, F_SETLK, $l) and exit 0; exit(($!{EAGAIN} || $!{EACCES}) ? 1 : 2)' /var/lib/dpkg/lock-frontend 2>/dev/null || rc=$?
+		case $rc in
+		0) return 0 ;;
+		1) ;;
+		*) die 'the package lock could not be tested' ;;
+		esac
 		n=$((n + 1))
-		[ "$n" -lt 300 ] || return 0
+		if [ "$n" -ge "$DPKG_LOCK_WAIT" ]; then
+			case $MODE in
+			rollback) die "another apt or dpkg run held the package lock for ${DPKG_LOCK_WAIT} s: the put-back could not judge the host and changed nothing" ;;
+			*) die "another apt or dpkg run holds the package lock (waited ${DPKG_LOCK_WAIT} s): nothing was installed, try again later" ;;
+			esac
+		fi
 		sleep 1
 	done
 }

@@ -1171,6 +1171,39 @@ sc_apply_debs() {
 	run rollback --stage /tmp/kept --before /tmp/rec6 || fail "rollback of the half installed package: $(cat /tmp/out)"
 	eq "$(ver libunbound8)" "$K" 'libunbound8 after the rollback of the half installed state'
 	eq "$(st libunbound8)" installed 'state of libunbound8 after the rollback'
+
+	# The dpkg lock held the way apt holds it (fcntl, which flock(1) does not see): the run waits for it
+	# and goes on once it is free (O7-r4-1, -2).
+	holdlock() { # seconds
+		perl -e 'use Fcntl; open(F, ">>", "/var/lib/dpkg/lock-frontend") or die; my $l = pack("ssx4qqix4", F_WRLCK, 0, 0, 0, 0); fcntl(F, F_SETLK, $l) or die "lock: $!"; sleep $ARGV[0]' "$1" &
+		holder=$!
+		sleep 1
+	}
+	rm -f /tmp/rec7
+	holdlock 6
+	t0=$(date +%s)
+	run unbound --stage /tmp/new --before /tmp/rec7 || fail "upgrade under a held lock: $(cat /tmp/out)"
+	[ $(($(date +%s) - t0)) -ge 3 ] || fail 'the run did not wait for the dpkg lock held by an fcntl lock'
+	wait "$holder" 2>/dev/null
+	eq "$(ver unbound)" "$N" 'unbound after the upgrade that waited for the lock'
+	grep -qx "unbound $N" /tmp/rec7 || fail "rec7: $(cat /tmp/rec7)"
+
+	# A lock that outlasts the wait stops the run before it records or installs anything, and stops the
+	# rollback before it judges the host (a copy of the script with a 3 s wait).
+	sed 's/^DPKG_LOCK_WAIT=300$/DPKG_LOCK_WAIT=3/' "$A" >/tmp/apply-short.sh
+	grep -qx 'DPKG_LOCK_WAIT=3' /tmp/apply-short.sh || fail 'the wait of the script copy was not shortened'
+	rm -f /tmp/rec8
+	holdlock 8
+	if sh /tmp/apply-short.sh unbound --stage /tmp/kept --before /tmp/rec8 >/tmp/out 2>&1; then fail 'the run went on with a held dpkg lock'; fi
+	grep -q 'holds the package lock' /tmp/out || fail "no message for the held lock: $(cat /tmp/out)"
+	[ ! -e /tmp/rec8 ] || fail 'a run that waited in vain left a record'
+	eq "$(ver unbound)" "$N" 'unbound after the run that waited in vain'
+	wait "$holder" 2>/dev/null
+	holdlock 8
+	if sh /tmp/apply-short.sh rollback --stage /tmp/kept --before /tmp/rec7 >/tmp/out 2>&1; then fail 'the rollback went on with a held dpkg lock'; fi
+	grep -q 'could not judge the host' /tmp/out || fail "no message for the rollback: $(cat /tmp/out)"
+	eq "$(ver unbound)" "$N" 'unbound after the rollback that waited in vain'
+	wait "$holder" 2>/dev/null
 	echo "PASS $SCEN"
 }
 
