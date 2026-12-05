@@ -35,7 +35,9 @@ func clearMsg(c *hubv1.NodeConfig) *hubv1.RoleHold {
 // roleAgent is an Agent with only what the hold touches. With no agent socket, publish
 // does nothing and role.told records what dns would have been told.
 func roleAgent(dir string, applied *hubv1.NodeConfig, rec *rolehold.Record) *Agent {
-	a := &Agent{lastPub: map[string]string{}, al: &nopAlerts{}}
+	// New always makes the Faults set; onNodeConfig reaches it through applyRootChain, so an Agent built
+	// without one panics on the first config handed to it (red-1).
+	a := &Agent{cfg: Config{Faults: NewFaults()}, lastPub: map[string]string{}, al: &nopAlerts{}}
 	a.role.st = rolehold.New(dir, nil)
 	a.role.rec = rec
 	a.nodeCfg.Store(applied)

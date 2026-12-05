@@ -5,6 +5,12 @@
 #   ctrlz-node upgrade unbound|os    apply-debs.sh unbound|os --stage DIR
 #                                    apply-debs.sh rollback   --stage DIR   (the kept set)
 #
+# `unbound` and `rollback` take one more pair, `--before FILE`. `unbound` writes there, before it
+# looks at anything else, the version each owned package had when the run began; `rollback` then
+# puts back only the packages that differ from that record, so a run that failed before it changed
+# anything (a dry run that does not resolve, a refused floor) puts nothing back, and a package the
+# host's own apt had brought to a newer revision is never taken down to the kept set.
+#
 # DIR is a root-owned copy of the bundle whose every file matched the signed manifest. The script is
 # in the bundle, so it is itself under the signature, as apply.sh is for the node bundle.
 #
@@ -80,11 +86,19 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 [ "$(id -u)" = 0 ] || die 'must run as root'
-[ $# -eq 3 ] || die 'usage: apply-debs.sh unbound|os|rollback --stage DIR'
+USAGE='usage: apply-debs.sh unbound|os|rollback --stage DIR [--before FILE]'
+[ $# -eq 3 ] || [ $# -eq 5 ] || die "$USAGE"
 MODE=$1
-[ "$2" = --stage ] || die 'usage: apply-debs.sh unbound|os|rollback --stage DIR'
+[ "$2" = --stage ] || die "$USAGE"
 STAGE=$3
+BEFORE=
+if [ $# -eq 5 ]; then
+	[ "$4" = --before ] || die "$USAGE"
+	case $5 in /*) ;; *) die 'the before file must be an absolute path' ;; esac
+	BEFORE=$5
+fi
 case $MODE in unbound | os | rollback) ;; *) die 'unknown mode' ;; esac
+[ -z "$BEFORE" ] || [ "$MODE" != os ] || die 'os takes no before file'
 [ -d "$STAGE" ] || die 'no staging directory'
 # apt installs a local file only by an absolute path.
 case $STAGE in /*) ;; *) die 'the staging directory must be an absolute path' ;; esac
@@ -96,6 +110,28 @@ installed_version() {
 		dpkg-query -W -f='${Version}' "$1"
 	fi
 }
+
+# before_version PKG prints the version PKG had when the `unbound` run began, "-" for none.
+before_version() {
+	while read -r p v; do
+		if [ "$p" = "$1" ]; then
+			printf '%s' "$v"
+			return 0
+		fi
+	done <"$BEFORE"
+	printf '%s' -
+}
+
+# The record is written first, by a rename, so a run that died before the host was looked at leaves
+# no record, and the caller then knows nothing changed.
+if [ "$MODE" = unbound ] && [ -n "$BEFORE" ]; then
+	rm -f "$BEFORE" "$BEFORE.new"
+	for o in $OWNED; do
+		v=$(installed_version "$o")
+		printf '%s %s\n' "$o" "${v:--}"
+	done >"$BEFORE.new"
+	mv -f "$BEFORE.new" "$BEFORE"
+fi
 
 is_owned() {
 	for o in $OWNED; do
@@ -156,7 +192,9 @@ esac
 # The packages to hand to apt. A package the host holds at a newer revision than the bundle's (a
 # security update its own apt took) is left alone: apt refuses a downgrade, and forcing one would
 # undo the update. `os` takes only a package that is installed and older. `rollback` is the one
-# exception to all of it: it takes exactly the three packages of the kept set, older or not.
+# exception to all of it: it takes the packages of the kept set that the failed run changed (every
+# one that differs when it has no record of the run), older or not.
+HANDED=
 TODO=$(mktemp "${TMPDIR:-/tmp}/ctrlz-todo.XXXXXX")
 TMPFILES="$SET $TODO"
 while read -r p v f; do
@@ -165,6 +203,9 @@ while read -r p v f; do
 	rollback)
 		is_owned "$p" || continue
 		[ "$iv" != "$v" ] || continue
+		# Unchanged since the failed run began: the host's own version stays, newer or not.
+		[ -z "$BEFORE" ] || [ ! -f "$BEFORE" ] || [ "${iv:--}" != "$(before_version "$p")" ] || continue
+		HANDED="$HANDED $p "
 		;;
 	os)
 		[ -n "$iv" ] || continue
@@ -213,7 +254,7 @@ release_services
 # What is installed now is what the bundle holds, for the packages that were handed to apt.
 while read -r p v f; do
 	case $MODE in
-	rollback) is_owned "$p" || continue ;;
+	rollback) case $HANDED in *" $p "*) ;; *) continue ;; esac ;;
 	os) [ -n "$(installed_version "$p")" ] || continue ;;
 	esac
 	iv=$(installed_version "$p")

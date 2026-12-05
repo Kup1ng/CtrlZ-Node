@@ -248,12 +248,23 @@ func (e DebsEnv) DoDebs(ctx context.Context, k DebsKind, v uint64, serving bool)
 	// restarts and the rollback run on a context that keeps ctx's values and ignores its end. They are
 	// bounded by apt's own lock timeout and by the health budget.
 	ctx = context.WithoutCancel(ctx)
-	if err := e.Runner.Run(ctx, e.Stdout, e.Stderr, "sh", script, "unbound", "--stage", stage); err != nil {
-		// The dry run only shows that the set resolves; apt can still fail in dpkg and leave some of the
-		// three packages replaced or half configured. The rollback installs only the owned packages that
-		// differ from the kept set, so it is a no-op (and reports so) when nothing had changed.
+	// The script records the three packages' versions as its first act (see apply-debs.sh). A record
+	// left by an earlier run is never taken for this one's.
+	before := filepath.Join(e.KeepDir, "unbound-before")
+	_ = os.Remove(before)
+	defer os.Remove(before)
+	if err := e.Runner.Run(ctx, e.Stdout, e.Stderr, "sh", script, "unbound", "--stage", stage, "--before", before); err != nil {
 		ierr := "the install of the packages failed; see the messages above"
-		changed, rerr := e.putBack(ctx, script, prev)
+		// No record: the script stopped before it looked at the host, so nothing changed and nothing is
+		// put back. Without this, the rollback would take a host that is newer than the kept set (a
+		// security update of its own apt) down to the kept set after a refusal that touched nothing.
+		if _, serr := os.Lstat(before); serr != nil {
+			return errors.New(ierr)
+		}
+		// The dry run only shows that the set resolves; apt can still fail in dpkg and leave some of the
+		// three packages replaced or half configured. The rollback installs only the packages whose
+		// version differs from the record, so it is a no-op (and reports so) when nothing had changed.
+		changed, rerr := e.putBack(ctx, script, prev, before)
 		switch {
 		case rerr != nil:
 			return errors.New(ierr + "; putting the previous set back failed too, the resolver needs attention by hand")
@@ -270,7 +281,7 @@ func (e DebsEnv) DoDebs(ctx context.Context, k DebsKind, v uint64, serving bool)
 		// ran before goes back, and the two processes are started on it again. The exit is non-zero
 		// in every case, and the installed number does not rise.
 		fmt.Fprintf(e.Stderr, "the resolver is not healthy on the new package (%v); putting the previous set back\n", herr)
-		if _, rerr := e.putBack(ctx, script, prev); rerr != nil {
+		if _, rerr := e.putBack(ctx, script, prev, before); rerr != nil {
 			return errors.New("the new package is not healthy and the rollback failed too; the resolver needs attention by hand")
 		}
 		if herr2 := e.restartBoth(ctx); herr2 != nil {
@@ -286,12 +297,15 @@ func (e DebsEnv) DoDebs(ctx context.Context, k DebsKind, v uint64, serving bool)
 	return nil
 }
 
-// putBack runs the script's rollback onto the kept set prev. changed is false when the script
-// reported that every owned package already was at the kept set's version, so nothing needs a
-// restart; any other success counts as a change.
-func (e DebsEnv) putBack(ctx context.Context, script, prev string) (changed bool, err error) {
+// putBack runs the script's rollback onto the kept set prev, for the owned packages whose version
+// differs from the record before of the run that failed. changed is false when the script reported
+// that there was nothing to install, so nothing needs a restart; any other success counts as a
+// change. A package the run changed goes to the kept set's version, which can be older than the one
+// the host had before the run (no .deb of that version is kept); the first run of a node has no
+// better set to offer.
+func (e DebsEnv) putBack(ctx context.Context, script, prev, before string) (changed bool, err error) {
 	var out bytes.Buffer
-	if err := e.Runner.Run(ctx, io.MultiWriter(e.Stdout, &out), e.Stderr, "sh", script, "rollback", "--stage", prev); err != nil {
+	if err := e.Runner.Run(ctx, io.MultiWriter(e.Stdout, &out), e.Stderr, "sh", script, "rollback", "--stage", prev, "--before", before); err != nil {
 		return false, err
 	}
 	return !bytes.Contains(out.Bytes(), []byte("nothing to install")), nil

@@ -846,6 +846,29 @@ func TestAbandonedStagingIsRemoved(t *testing.T) {
 	}
 }
 
+// Run's first pass comes before any NodeConfig: the wanted list is unknown then, and a partial
+// download must survive it (O7-r2-2, O7-r2-4). After the first Config the same directory of a kind
+// the hub does not want goes.
+func TestStagingSurvivesThePassBeforeTheFirstConfig(t *testing.T) {
+	r := newRig(t)
+	p := filepath.Join(r.dir, "xray", ".staging", "9")
+	if err := os.MkdirAll(p, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(p, "part"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.pass()
+	if _, err := os.Stat(p); err != nil {
+		t.Fatalf("the partial download was removed before any config arrived: %v", err)
+	}
+	r.m.Config(want())
+	r.pass()
+	if _, err := os.Stat(p); err == nil {
+		t.Fatal("the staging of a kind the hub does not want is still there after the config")
+	}
+}
+
 // The kind directories other than geoip are entered by the agent alone, even when an older agent
 // made one looser (bundles/ is group ctrlz and dns is in the group).
 func TestKindDirectoryIsTightened(t *testing.T) {

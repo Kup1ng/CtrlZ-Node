@@ -46,6 +46,11 @@ type debsRunner struct {
 	restart func(unit string) error
 	// rootCode is the exit code of `ctrlz-verify root` when not 0.
 	rootCode int
+	// noRecord makes the fake `unbound` script die before it writes its record of the host, as the
+	// real one does on a bad argument.
+	noRecord bool
+	// shArgs is every script call's arguments after the script path.
+	shArgs [][]string
 }
 
 func (r *debsRunner) log(s string) {
@@ -74,6 +79,15 @@ func (r *debsRunner) Run(ctx context.Context, stdout, stderr io.Writer, name str
 	case "sh":
 		mode, stage := args[1], args[3]
 		r.log("apply " + mode)
+		r.mu.Lock()
+		r.shArgs = append(r.shArgs, append([]string(nil), args[1:]...))
+		r.mu.Unlock()
+		// The real script writes the versions the owned packages have, first of all.
+		if mode == "unbound" && !r.noRecord && len(args) == 6 && args[4] == "--before" {
+			if err := os.WriteFile(args[5], []byte("unbound 1.19.2-1ubuntu3.4\nlibunbound8 1.19.2-1ubuntu3.4\ndns-root-data 2024071801~ubuntu0.24.04.1\n"), 0o600); err != nil {
+				return err
+			}
+		}
 		if r.onSh != nil {
 			return r.onSh(mode, stage, stdout)
 		}
@@ -472,6 +486,65 @@ func TestUpgradeUnboundWhenTheInstallFails(t *testing.T) {
 	}
 	if got := h.kept(t); len(got) != 0 {
 		t.Fatalf("kept %v", got)
+	}
+}
+
+// The script is given the record's path on the install and on the rollback, the same path, so the
+// rollback can tell what the failed run changed (O7-r2-1, O7-r2-3).
+func TestUpgradeUnboundPassesTheRecordToInstallAndRollback(t *testing.T) {
+	h := newDebsHost(t)
+	h.withPreviousNodeCopy(t)
+	h.publish(t, signv1.Kind_KIND_UNBOUND, "unbound", 7, goodFiles("v7"))
+	h.runner.onSh = func(mode, _ string, _ io.Writer) error {
+		if mode == "unbound" {
+			return errors.New("exit 1")
+		}
+		return nil
+	}
+	_ = h.env.DoDebs(context.Background(), KindUnbound, 7, false)
+	var paths []string
+	for _, a := range h.runner.shArgs {
+		if len(a) != 5 || a[3] != "--before" || !filepath.IsAbs(a[4]) {
+			t.Fatalf("a script call without the record: %v", a)
+		}
+		paths = append(paths, a[4])
+	}
+	if len(paths) != 2 || paths[0] != paths[1] {
+		t.Fatalf("install and rollback do not share one record: %v", paths)
+	}
+	if _, err := os.Lstat(paths[0]); err == nil {
+		t.Fatal("the record outlived the run")
+	}
+}
+
+// A script that stopped before it looked at the host (it left no record) changed nothing: no
+// rollback runs, so a host newer than the kept set is never taken down to it, and nothing restarts.
+func TestUpgradeUnboundWithNoRecordPutsNothingBack(t *testing.T) {
+	h := newDebsHost(t)
+	h.withPreviousNodeCopy(t)
+	h.publish(t, signv1.Kind_KIND_UNBOUND, "unbound", 7, goodFiles("v7"))
+	h.runner.noRecord = true
+	h.runner.onSh = func(mode, _ string, _ io.Writer) error { return errors.New("exit 1") }
+	err := h.env.DoDebs(context.Background(), KindUnbound, 7, false)
+	if err == nil || strings.Contains(err.Error(), "put back") {
+		t.Fatalf("err = %v", err)
+	}
+	if ev := h.runner.seen(); strings.Contains(ev, "apply rollback") || strings.Contains(ev, "restart") {
+		t.Fatalf("something was put back or restarted: %s", ev)
+	}
+}
+
+// A record left by an earlier run is not this run's: it is removed before the script starts.
+func TestUpgradeUnboundIgnoresAStaleRecord(t *testing.T) {
+	h := newDebsHost(t)
+	h.withPreviousNodeCopy(t)
+	h.publish(t, signv1.Kind_KIND_UNBOUND, "unbound", 7, goodFiles("v7"))
+	write(t, filepath.Join(h.env.KeepDir, "unbound-before"), "unbound 9\n")
+	h.runner.noRecord = true
+	h.runner.onSh = func(mode, _ string, _ io.Writer) error { return errors.New("exit 1") }
+	_ = h.env.DoDebs(context.Background(), KindUnbound, 7, false)
+	if strings.Contains(h.runner.seen(), "apply rollback") {
+		t.Fatalf("a stale record was taken for the run's: %s", h.runner.seen())
 	}
 }
 

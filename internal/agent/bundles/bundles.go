@@ -138,6 +138,9 @@ type Manager struct {
 
 	mu     sync.Mutex
 	wanted map[signv1.Kind]*entry
+	// configured is set by the first Config. Until then the wanted list is empty because it is not
+	// known yet, not because the hub wants nothing, so no staging area may be called unwanted.
+	configured bool
 }
 
 // New returns a Manager.
@@ -207,6 +210,7 @@ func (m *Manager) Config(nc *hubv1.NodeConfig) {
 		next[w.Kind] = &entry{version: w.Version, state: hubv1.BundleReportState_BUNDLE_REPORT_STATE_FETCHING}
 	}
 	m.wanted = next
+	m.configured = true
 	m.mu.Unlock()
 	select {
 	case m.wake <- struct{}{}:
@@ -557,6 +561,13 @@ func (m *Manager) sweepStaging(kdir, keep string) {
 // sweepUnwanted removes the staging area of every kind the hub does not want any more.
 func (m *Manager) sweepUnwanted() {
 	m.mu.Lock()
+	if !m.configured {
+		// Run's first pass comes before the hub has handed over any config. Sweeping now would delete
+		// the partial download of a version that is still wanted on every agent start, and a download
+		// slower than the restarts would never finish.
+		m.mu.Unlock()
+		return
+	}
 	want := map[signv1.Kind]bool{}
 	for k := range m.wanted {
 		want[k] = true

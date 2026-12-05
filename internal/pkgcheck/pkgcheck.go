@@ -771,7 +771,7 @@ func checkDebsScript(debs string, bad func(string, ...any)) {
 	if !strings.Contains(debs, "apt-get -s ") || !strings.Contains(debs, "would remove other packages") {
 		bad("apply-debs.sh: a dry run that refuses a removal must come before the real run")
 	}
-	for _, s := range []string{"trap cleanup EXIT", "hold_services", "--allow-downgrades", "UNBOUND_FLOOR='1.19.2-1ubuntu3.1'", "ROOT_TAG=38696", "NEEDRESTART_MODE=l"} {
+	for _, s := range []string{"trap cleanup EXIT", "hold_services", "--allow-downgrades", "UNBOUND_FLOOR='1.19.2-1ubuntu3.1'", "ROOT_TAG=38696", "NEEDRESTART_MODE=l", "--before", "HANDED"} {
 		if !strings.Contains(debs, s) {
 			bad("apply-debs.sh: %q is missing", s)
 		}
