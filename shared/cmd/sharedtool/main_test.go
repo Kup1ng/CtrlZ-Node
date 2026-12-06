@@ -194,3 +194,25 @@ func TestUsageErrors(t *testing.T) {
 		t.Error("missing directory should be an I/O error")
 	}
 }
+
+func TestFailoverVectorsWriteAndCheck(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "zone-failover.json")
+	if code, out := do(t, "failover-vectors", "--out", path); code != exitOK {
+		t.Fatalf("write: %d %s", code, out)
+	}
+	if code, out := do(t, "failover-vectors", "--check", path); code != exitOK {
+		t.Fatalf("check of a fresh file: %d %s", code, out)
+	}
+	if err := os.WriteFile(path, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := do(t, "failover-vectors", "--check", path); code != exitMismatch || !strings.Contains(out, "differs") {
+		t.Fatalf("check of an edited file: %d %s", code, out)
+	}
+	if code, _ := do(t, "failover-vectors"); code != exitUsage {
+		t.Fatalf("no flag: %d", code)
+	}
+	if code, _ := do(t, "failover-vectors", "--out", path, "--check", path); code != exitUsage {
+		t.Fatalf("both flags: %d", code)
+	}
+}

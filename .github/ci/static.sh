@@ -9,6 +9,10 @@ here=$(cd "$(dirname "$0")/../.." && pwd)
 "$here/scripts/go-pin-check.sh"
 # One copy of shared is here; the equality with the Panel's copy is checked by the local run.
 "$here/scripts/shared-verify.sh"
+# A test file that go leaves out on this runner (a _windows_test.go name, a build tag) is run by
+# no job below, and the run would stay green: refuse it (CI review round 6, ci-r6-1).
+sh "$here/.github/ci/gofiles.sh" "$here" "$here"
+sh "$here/.github/ci/gofiles.sh" "$here/shared" "$here"
 # Not a bare `go test`: shardrun reads the -json result, so a skip is judged. The linear-time
 # guard of shared/quarantine skips when the host is too noisy to measure it; that guard is
 # what keeps a hostile config entry from costing a node quadratic time, so shardrun repeats

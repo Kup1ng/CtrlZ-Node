@@ -97,4 +97,6 @@ message Snapshot {
   repeated ctrlz.policy.v1.ClaimRecord claims = 5;
   ctrlz.policy.v1.PairTable pair_table = 6;
   ctrlz.policy.v1.CatalogRef catalog = 7;
+  // The free DNS value in force at seq (contract 5.2a).
+  ctrlz.policy.v1.FreeDns free_dns = 8;
 }

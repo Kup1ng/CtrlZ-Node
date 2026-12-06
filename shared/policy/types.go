@@ -8,11 +8,13 @@ package policy
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 
 	"github.com/Kup1ng/CtrlZ-Shared/blob"
 	"github.com/Kup1ng/CtrlZ-Shared/gtable"
 	"github.com/Kup1ng/CtrlZ-Shared/names"
+	"github.com/Kup1ng/CtrlZ-Shared/noredirect"
 )
 
 // Action, TargetKind: the numbers equal the proto enums and the blob records.
@@ -76,6 +78,9 @@ const (
 	ProtoDoH Protocol = 3
 	ProtoDoT Protocol = 4
 	ProtoDoQ Protocol = 5
+	// ProtoDoH3 is DoH on HTTP/3 (D51). It is a transport of its own: its limits and
+	// counters are separate, but a name is decided exactly as over DoH.
+	ProtoDoH3 Protocol = 6
 )
 
 // Validation is the DNSSEC state of a true answer. Only Unbound sets it.
@@ -99,6 +104,11 @@ const (
 	RefExfiltration RefKind = 4
 	RefDefault      RefKind = 5
 	RefSystem       RefKind = 6
+	// RefDegraded is the reference of an answer given in the degraded mode of contract
+	// 9.7 (an Endpoint whose profile is missing). The evaluator never returns it: the
+	// node's recorder names it, so the log row says "degraded" and not "default"
+	// (p5-analytics 3.1).
+	RefDegraded RefKind = 7
 )
 
 // Ref identifies what decided: a rule id, a service wire id, a filter id, or
@@ -119,9 +129,13 @@ const (
 	FlagRebindBlocked
 	FlagSafeSearch
 	FlagDeferred
+	// FlagGrantRefused is set by the node when the Grant table refused the Grant of an
+	// answer and the answer was redone without the proxy (p4b-proxy 4.2). The
+	// evaluator never sets it: it is the reason P5 shows for a refused Grant.
+	FlagGrantRefused
 )
 
-var flagNames = [...]string{"location_unavailable", "do_not_log", "via_cname", "rebind_blocked", "safe_search", "deferred"}
+var flagNames = [...]string{"location_unavailable", "do_not_log", "via_cname", "rebind_blocked", "safe_search", "deferred", "grant_refused"}
 
 // Names lists the set flags in declaration order.
 func (f Flags) Names() []string {
@@ -206,6 +220,11 @@ type Stack struct {
 	Explicit   bool             // any rule, service, filter or exfiltration in either slot
 	MaxDepth   uint8
 	PairLocs   []uint64 // location bitmap of the Endpoint's pair (R1)
+	// ProfileIDs are the ids of the two profiles, zero for an absent slot or a record
+	// the compiler wrote before P5 (p5-analytics 3.2 item 1). The node's stackOf sets
+	// them for the recorder; Decide reads nothing from them, so they cannot change an
+	// answer.
+	ProfileIDs [2][16]byte
 
 	eff [3]blob.Effective // 0: both active, 1: slot 1 only, 2: slot 2 only
 }
@@ -257,6 +276,13 @@ type SelfAddrs struct {
 	ProxyIP         netip.Addr
 	PeerProxyIP     netip.Addr // zero when there is no peer
 	PeerProxyUsable bool       // false when the peer is proxy_blocked or down
+	// ProxyBlocked is this node's own proxy_blocked flag of the PairTable: its
+	// PROXY_IP is filtered on the way to some clients, so it goes last in an answer
+	// while the peer is usable (p4b-proxy 4.4).
+	ProxyBlocked bool
+	// ProxyDown is true while the node's own proxy is not listening, as its dns
+	// process knows it. Its PROXY_IP is then left out of every answer.
+	ProxyDown bool
 }
 
 // Rewrite is the versioned exact-name table behind Safe Search and Restricted
@@ -272,12 +298,64 @@ type Catalog struct {
 	// Filters maps (filter_id<<16 | mode_wire) to that mode's table.
 	Filters  map[uint32]*gtable.Table
 	Category *gtable.Table
-	Rewrite  Rewrite
+	// NoRedirect is the never-proxied table (kind 4), nil when the catalogue has none.
+	NoRedirect *gtable.Table
+	Rewrite    Rewrite
 	// Key is the SipHash key shared by every table of this catalog_version.
 	Key [16]byte
 	// MaxDepth is the deepest name in any table, so a query hashes at most
 	// this many suffixes.
 	MaxDepth int
+	// Version is the catalog_version every table carries, 0 when there is no table.
+	Version uint64
+}
+
+// CatalogSet is what a node swaps as one pointer when a catalogue version is applied: the
+// opened tables, the never-proxied list over its table and the version. A query loads the
+// pointer once and reads everything from that one set, so a swap in the middle of a query
+// cannot mix two versions (p6-catalog 11.3).
+type CatalogSet struct {
+	Cat *Catalog
+	// NoRedirect is the never-proxied list, nil when the set has none.
+	NoRedirect noredirect.List
+	Version    uint64
+}
+
+// NewCatalogSet returns the set of c: its list is the one over c.NoRedirect, and none when
+// c has no such table. A kind 4 table with no entry is refused: the real list has about
+// 129,000 rows, and an empty one means the builder fetched nothing, not that no name is
+// Iranian. Taken as a list it would answer "never proxied" for .ir and nothing else, so
+// every Redirect to Digikala or Snapp would be proxied on every node; refused, the node
+// keeps the set it has, and a node with none falls back to the nil list, which fails
+// closed (D42).
+func NewCatalogSet(c *Catalog) (*CatalogSet, error) {
+	if c == nil {
+		return nil, errors.New("policy: no catalog")
+	}
+	cs := &CatalogSet{Cat: c, Version: c.Version}
+	if c.NoRedirect != nil {
+		if c.NoRedirect.Count() == 0 {
+			return nil, errors.New("policy: the never-proxied table has no entry")
+		}
+		l, err := noredirect.FromTable(c.NoRedirect)
+		if err != nil {
+			return nil, err
+		}
+		cs.NoRedirect = l
+	}
+	return cs, nil
+}
+
+// NeverProxied is the predicate of Env.NeverProxied over the set (D42, contract 10.5). A
+// set with no list, and no set at all, answers true for every name: with nothing to judge
+// by, a Redirect must not go to a location, so every Redirect becomes Bypass until a list
+// arrives (p6-catalog 11.3). It is a method so a node passes cs.NeverProxied without a
+// closure over a field that could change under it.
+func (cs *CatalogSet) NeverProxied(n names.Name) bool {
+	if cs == nil || cs.NoRedirect == nil {
+		return true
+	}
+	return noredirect.NameIn(n, cs.NoRedirect)
 }
 
 // Env is everything the evaluator reads that is not the query.
@@ -286,6 +364,16 @@ type Env struct {
 	Geo  GeoView
 	Locs LocationView
 	Self SelfAddrs
+	// NeverProxied reports whether a name is Iranian under D42 (contract 10.5): at or
+	// under .ir or .ایران, or on catalog_no_redirect_domain. A Redirect for such a name
+	// is a Bypass (T-524). The caller passes the one predicate of the shared module
+	// (P2's noredirect.Name over the catalog rows it holds), so the write path and this
+	// evaluator cannot disagree about which names are Iranian. policy takes it as a
+	// function so it stays free of the catalog and the generated code. A nil function
+	// means no name is on the list, which is right only where there is no list (a
+	// test), so the node and Domain Test must always set it. A node sets CatalogSet.NeverProxied,
+	// which answers true, not false, when its set has no list (D42 fails closed).
+	NeverProxied func(n names.Name) bool
 }
 
 // Answer is the response body the node sends.
@@ -331,17 +419,21 @@ type PreResult struct {
 
 // Final is the outcome.
 type Final struct {
-	Action     Action
-	Stage      Stage
-	Ref        Ref
-	Slot       uint8 // 1 or 2, 0 if none
-	Target     TargetKind
-	Location   uint16   // chosen location wire id
-	Effective  []uint16 // set Auto or Random drew from, for grant acceptance
-	DialHost   names.Name
-	WantGrant  bool  // true only when a proxy A answer was synthesized
-	Widenable  bool  // false for a wildcard rule match (10.4)
-	GrantKind  uint8 // 1 redirect, 2 block page
+	Action    Action
+	Stage     Stage
+	Ref       Ref
+	Slot      uint8 // 1 or 2, 0 if none
+	Target    TargetKind
+	Location  uint16   // chosen location wire id
+	Effective []uint16 // set Auto or Random drew from, for grant acceptance
+	DialHost  names.Name
+	WantGrant bool  // true only when a proxy A answer was synthesized
+	Widenable bool  // false for a wildcard rule match (10.4)
+	GrantKind uint8 // 1 redirect, 2 block page
+	// PageHash is the block page the Branded answer of a kind 2 Grant names, from the
+	// effective options; all zero is the default page. The receiver of a forwarded
+	// Grant stores it with the holder (p4b-proxy 3.4, item 10).
+	PageHash   [32]byte
 	Flags      Flags
 	HopIndex   uint8 // Chain index of the deciding hop
 	TrafficCat uint16
@@ -351,6 +443,11 @@ type Final struct {
 	// not on this node. The node reports it; the lookup counts as no match.
 	TableMissing bool
 }
+
+// MaxProxyTTL caps the TTL of an answer that carries PROXY_IPs, in seconds, so no
+// cached answer outlives its Grant (p4b-proxy 4.4). A Redirect or Block TTL above it
+// is cut to it in that answer only.
+const MaxProxyTTL = 3600
 
 // Grant kinds.
 const (

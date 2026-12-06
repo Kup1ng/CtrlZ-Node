@@ -51,22 +51,105 @@ message LogRow {
   uint32 latency_us = 25;
 }
 
+// Exactly one of free, sealed and lost is set (wire.ValidateCountersBatch).
 message CountersBatch {
   uint64 batch_id = 1;
   int64 bucket_start = 2;
-  repeated Counter counters = 3;
+  // P5 (p5-analytics 3.2 item 2): the plain counters of P4 were never sent by a node.
+  // Per-Endpoint counts travel sealed, so a seized node holds no per-Endpoint
+  // categories in clear (R16).
+  reserved 3;
+  reserved "counters";
+  // Free DNS counts of one 5-minute bucket (contract 5.2a, Counters). They hold
+  // no name and no address.
+  repeated FreeCounter free = 4;
+  // HPKE enc of the sealed field (shared/spool, SealCounters).
+  bytes ephemeral_pub = 5;
+  // Sealed zstd of a CounterRows, opened by the hub with its spool key.
+  bytes sealed = 6;
+  // A window the node could not write or seal: it names the time only, so the
+  // reader shows the gap as lost and not as quiet (p5-analytics 4.4).
+  bool lost = 7;
+  // The window length in seconds, 300 or 1800, with sealed or lost.
+  uint32 window = 8;
 }
 
+// What decided the answer to a Plain DNS query from a source with no identity
+// (contract 5.2a, Counters). hop is the one outcome that sends no reply.
+enum FreeOutcome {
+  FREE_OUTCOME_UNSPECIFIED = 0;
+  FREE_OUTCOME_ANSWERED = 1;
+  FREE_OUTCOME_OFF = 2;
+  FREE_OUTCOME_HOP = 3;
+  FREE_OUTCOME_NOT_CAUGHT_UP = 4;
+  FREE_OUTCOME_RD0 = 5;
+  FREE_OUTCOME_RATE_LIMITED = 6;
+  FREE_OUTCOME_PREFIX_SHARE = 7;
+  FREE_OUTCOME_UNVALIDATED_SHARE = 8;
+  FREE_OUTCOME_VALIDATED_SHARE = 9;
+  FREE_OUTCOME_SOURCE_SHARE = 10;
+  FREE_OUTCOME_OVER_BUDGET = 11;
+  FREE_OUTCOME_ISOLATED = 12;
+  FREE_OUTCOME_OVER_MISS_CAP = 13;
+  FREE_OUTCOME_MYIP = 14;
+}
+
+// One item of CountersBatch.free: the key is (protocol, outcome, rcode), with
+// protocol udp or tcp only.
+message FreeCounter {
+  ctrlz.common.v1.Protocol protocol = 1;
+  FreeOutcome outcome = 2;
+  uint32 rcode = 3;
+  uint64 count = 4;
+}
+
+// One item of CounterRows. Exactly one of action and refusal is set: a refusal is
+// the counter-only record of a query that step 4b refused (p5-analytics 4.6).
+// client_id is a ClientHash and may be empty, and so are the profile ids.
 message Counter {
   bytes endpoint_id = 1;
   ctrlz.common.v1.Protocol protocol = 2;
   ctrlz.common.v1.Action action = 3;
   uint64 count = 4;
+  bytes client_id = 5;
+  bytes profile_id = 6;
+  bytes profile2_id = 7;
+  RefusalReason refusal = 8;
+}
+
+// Why step 4b refused a query to an Endpoint (p4-nodes 7.6).
+enum RefusalReason {
+  REFUSAL_REASON_UNSPECIFIED = 0;
+  REFUSAL_REASON_HARD_DISABLED = 1;
+  REFUSAL_REASON_NOT_AUTHORIZED = 2;
+  REFUSAL_REASON_REVOKED = 3;
+}
+
+// Traffic Categories counted at Some and Full (p5-analytics 3.1). traffic_cat is at
+// most 65535.
+message CategoryCounter {
+  bytes endpoint_id = 1;
+  bytes profile_id = 2;
+  bytes profile2_id = 3;
+  ctrlz.common.v1.Action action = 4;
+  uint32 traffic_cat = 5;
+  uint64 count = 6;
+}
+
+// The plaintext of CountersBatch.sealed.
+message CounterRows {
+  repeated Counter counters = 1;
+  repeated CategoryCounter categories = 2;
 }
 
 message ActivityBatch {
   uint64 batch_id = 1;
   repeated ActivityEntry entries = 2;
+  // P5 (p5-analytics 5.5): the Endpoints whose activity the node dropped since its
+  // last report (junk labels, a full table), at most 20,000 ids of 16 bytes, and
+  // whether more were dropped than fit. A quiet node and a dropping one differ.
+  repeated bytes dropped_endpoints = 3;
+  bool dropped_more = 4;
 }
 
 // Buckets are 5 minutes. Never a qname. Sent at every analytics level and for
@@ -86,4 +169,19 @@ message ActivityEntry {
 message Ack {
   uint64 batch_id = 1;
   bool durable = 2;
+  // P5 (p5-analytics 3.2 item 6): why a batch was not stored. A refusal names its
+  // batch and leaves the stream open.
+  AckRefusal refused = 3;
+}
+
+// ACK_REFUSAL_UNSPECIFIED is "none": the batch was taken (buf lint wants the zero value
+// to end in _UNSPECIFIED, as BindError does).
+enum AckRefusal {
+  ACK_REFUSAL_UNSPECIFIED = 0;
+  // Never send this batch again.
+  ACK_REFUSAL_INVALID = 1;
+  // Send it later: the hub's quota or disk for this node is full.
+  ACK_REFUSAL_FULL = 2;
+  // Send it later: a rate limit.
+  ACK_REFUSAL_RATE = 3;
 }

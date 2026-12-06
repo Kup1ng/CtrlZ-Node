@@ -14,6 +14,9 @@ enum Protocol {
   PROTOCOL_DOH = 3;
   PROTOCOL_DOT = 4;
   PROTOCOL_DOQ = 5;
+  // DoH over HTTP/3 and QUIC on UDP 443 of DNS_IP (Plan.md D51). It is DoH with
+  // the same host names, path, token and certificate, on a transport of its own.
+  PROTOCOL_DOH3 = 6;
 }
 
 enum Action {

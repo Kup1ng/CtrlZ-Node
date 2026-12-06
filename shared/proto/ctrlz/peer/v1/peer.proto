@@ -1,5 +1,7 @@
 // Node to node grant forwarding inside a pair (contract sections 10.3, 10.4, 12).
-// mTLS only; the peer SPKI must be in the signed PairTable.
+// mTLS only. The peer certificate's SPKI must equal a non-empty spki_sha256 of the
+// PairTable of the receiver's applied log entry, never of a push (contract 8a.7),
+// so a revoked node is refused once the receiver applies the entry that empties it.
 syntax = "proto3";
 
 package ctrlz.peer.v1;
@@ -21,6 +23,11 @@ message GrantForward {
   uint32 grant_kind = 7;
   int64 expires_at = 8;
   uint64 sender_config_seq = 9;
+  // The client of the Endpoint whose query decided the Grant, as its 16-byte
+  // client_hash, or empty when the Endpoint's own profile decided (P4b 3.4). The
+  // receiver needs it to pick the stack AcceptGrant runs with, because a client
+  // can have a profile of its own. source_prefix is always a full-length prefix.
+  bytes client_hash = 10;
 }
 
 message GrantAck {

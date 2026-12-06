@@ -86,9 +86,16 @@ message NodeMessage {
     RevocationAck revocation_ack = 4;
     AcmeAck acme_ack = 5;
     LearnedIP learned_ip = 6;
-    ProofObservation proof_observation = 7;
     BlockUnblockRequest block_unblock_request = 8;
+    BlockKeyRequest block_key_request = 9;
+    // P5 (p5-analytics 10.2): the node's answer to a DomainTest it was sent.
+    DomainTestResult domain_test_result = 10;
   }
+  // D82 (contract 5.2b, 3.5): the claim link replaced the proof code, so a node
+  // reports no proof observation. The number and name stay reserved so no later
+  // field can be read by an old node as one.
+  reserved 7;
+  reserved "proof_observation";
 }
 
 message Heartbeat {
@@ -104,6 +111,174 @@ message Heartbeat {
   repeated UpstreamHealth upstreams = 10;
   repeated LocationHealth locations = 11;
   bytes peer_view = 12;
+  // The three fields below are P4 additions (p4-nodes 3.2 item 8 and 4.4 L1). A P0 node
+  // sends none of them, and a zero reads as "not reported".
+  // node_config_version is the NodeConfig.version dns on the node runs. It equals the highest
+  // version applied, except while a dns restart is owed, under way or failing, when it is the
+  // version dns still serves; a node that starts with an owed restart reports 0 until dns has
+  // restarted. The hub floors a new version on its own record (p4-nodes 4.4 L1, D84). This report
+  // is the node's untrusted word: it may lift the next version only within the hub's bound
+  // (maxReportedAhead), so a reader must never stop bounding it.
+  uint64 node_config_version = 13; // the NodeConfig.version dns on the node runs
+  uint32 qps = 14;                 // queries a second, node-wide, over the last 60 s
+  uint32 cache_hit_permille = 15;  // cache hits per 1000 queries over the same 60 s, 0 to 1000
+  // P4b additions (p4b-proxy 3.4). A node of an earlier build sends none of them.
+  repeated XrayConfigState xray_configs = 16; // at most 64
+  ProxyState proxy = 17;                      // from the proxy_state message; not listening when 30 s old
+  repeated NodeFault faults = 18;             // no value twice; a value stays while its condition holds
+  XrayUpgradeState xray_upgrade = 19;
+  BindError bind_error = 20;
+  // P5 additions (p5-analytics 3.2 item 7). 23 to 27 are P6's and 28 is P7's. Both are
+  // counted since the agent's start, and a node of an earlier build sends neither.
+  uint64 spool_bytes = 21;        // bytes of sealed files waiting in the node's spool
+  uint64 spool_dropped_rows = 22; // log rows the agent deleted over its spool cap
+  // P6 additions (p6-ops 7.4). A node of an earlier build sends none of them. 28 is P7's.
+  repeated BundleReport bundles = 23;
+  uint64 root_version = 24;
+  RootZoneReport root_zone = 25;
+  bool reboot_required = 26;
+  string os_version = 27;
+}
+
+// BundleReportState is where one fetch of a signed bundle stands on the node.
+enum BundleReportState {
+  BUNDLE_REPORT_STATE_UNSPECIFIED = 0;
+  BUNDLE_REPORT_STATE_FETCHING = 1;
+  BUNDLE_REPORT_STATE_READY = 2;
+  BUNDLE_REPORT_STATE_FAILED = 3;
+}
+
+// One kind the node was told to fetch (NodeConfig.wanted_bundles): what it holds of it
+// and where the fetch of `version` stands. code is a short code of p6-ops 6.6, set with
+// FAILED. installed_version is read from /etc/ctrlz/versions, 0 when the node holds none.
+message BundleReport {
+  ctrlz.sign.v1.Kind kind = 1;
+  uint64 version = 2;
+  BundleReportState state = 3;
+  string code = 4;
+  uint64 installed_version = 5;
+}
+
+// RootZoneState is the state machine of the local root zone (p6-ops 8.3).
+enum RootZoneState {
+  ROOT_ZONE_STATE_UNSPECIFIED = 0;
+  ROOT_ZONE_STATE_NONE = 1;
+  ROOT_ZONE_STATE_FRESH = 2;
+  ROOT_ZONE_STATE_STALE_ONLINE = 3;
+  ROOT_ZONE_STATE_STALE_ISOLATED = 4;
+}
+
+// What the node's local root zone is: its state, the SOA serial of the zone in use and
+// the Unix second its signatures end (0 with NONE).
+message RootZoneReport {
+  RootZoneState state = 1;
+  uint32 serial = 2;
+  int64 expires_at = 3;
+}
+
+// One bundle the hub wants a node to hold (p6-ops 7.1). FetchBundle answers a kind and
+// version only while it is in the calling node's list.
+message WantedBundle {
+  ctrlz.sign.v1.Kind kind = 1;
+  uint64 version = 2;
+}
+
+enum XrayConfigStateKind {
+  XRAY_CONFIG_STATE_KIND_UNSPECIFIED = 0;
+  XRAY_CONFIG_STATE_KIND_PENDING = 1;
+  XRAY_CONFIG_STATE_KIND_APPLIED = 2;
+  XRAY_CONFIG_STATE_KIND_REFUSED = 3;
+  XRAY_CONFIG_STATE_KIND_LAST_GOOD = 4;
+}
+
+// What the node did with one stored config. error holds no value of the fragment
+// (p4b-proxy 7.5 step 1) and is at most 500 characters.
+message XrayConfigState {
+  bytes id = 1;
+  bytes fragment_sha256 = 2;
+  XrayConfigStateKind state = 3;
+  string error = 4;
+  bool healthy = 5;
+  uint32 latency_ms = 6;
+}
+
+message ProxyState {
+  bool listening = 1;
+  uint32 open_connections = 2;
+}
+
+enum NodeFault {
+  NODE_FAULT_UNSPECIFIED = 0;
+  NODE_FAULT_NFT_FAILED = 1;
+  NODE_FAULT_XRAY_DOWN = 2;
+  NODE_FAULT_BLOCK_KEY_MISSING = 3;
+  NODE_FAULT_GRANTS_FULL = 4;
+  // Set while any remote is under the backoff of p4b-proxy 5.5. It takes 5, the next free
+  // number, so the numbers 1 to 4 that nodes already send stay; p6-ops 7.4 starts at 6.
+  NODE_FAULT_XRAY_STUCK = 5;
+  // P6 (p6-ops 7.4): a root of the chain, or the local root zone, was refused; the zone
+  // is stale with the node cut off (8.3); another table of the host filters traffic (7.5).
+  NODE_FAULT_ROOT_REFUSED = 6;
+  NODE_FAULT_ROOT_ZONE_REFUSED = 7;
+  NODE_FAULT_ROOT_STALE_ISOLATED = 8;
+  NODE_FAULT_HOST_FILTER = 9;
+  // 6 to 9 are P6's (p6-ops 7.4) and no spec reserves 10, so D83 choice (2) takes it.
+  // Set by the node while dns cannot open its FREE_IP listeners, and cleared when they
+  // open. The hub reads it only for the role-hold rule of contract 5.2b: a hold whose
+  // DNS_IP probe matches and whose FREE_IP probe gives no result ends while this fault
+  // stands.
+  NODE_FAULT_FREE_BIND_FAILED = 10;
+}
+
+// fetched is the newest verified Xray bundle on the node, version the last upgrade
+// tried, ok its result and failed_ids the configs the new release refused (at most 64).
+message XrayUpgradeState {
+  string fetched = 1;
+  string version = 2;
+  bool ok = 3;
+  repeated bytes failed_ids = 4;
+  // blocked is the node's own verdict that the upgrade is stuck (p4b-proxy 7.7, G-PG1-19):
+  // the node gave up after its waits, or the new release refused configs it could not
+  // run. It is set only with a version and never with ok. A node on a shared before 1.14.0
+  // never sets it, and the hub then infers the state after UpgradeBlockedAfter as before.
+  bool blocked = 5;
+}
+
+// BIND_ERROR_UNSPECIFIED is "none": the bind addresses are in use as configured.
+enum BindError {
+  BIND_ERROR_UNSPECIFIED = 0;
+  BIND_ERROR_DNS_NOT_LOCAL = 1;
+  BIND_ERROR_DNS_FAILED = 2;
+  BIND_ERROR_PROXY_NOT_LOCAL = 3;
+  BIND_ERROR_PROXY_FAILED = 4;
+}
+
+// Heartbeat.peer_view holds a serialized PeerView (contract 8a.7). The field stays
+// bytes: turning it into a message type would break WIRE_JSON.
+message PeerView {
+  uint64 pair_table_version = 1; // version of the flags in use, 0 before any push
+  repeated PeerProbe peers = 2;  // one entry for each node this node probes, 8a.4
+  PushRefusal last_refusal = 3;  // the last refused push, 8a.4
+  uint64 refusals = 4;           // refused pushes since the node process started
+}
+
+message PeerProbe {
+  bytes node_id = 1;
+  bool known = 2; // false while this node's probe state of node_id is unknown
+  bool down = 3;  // probe-down by the 3-round rule; false when known is false
+  // P4b: the same two for the peer's PROXY_IP, from the pair probe of p4b-proxy 9.2.
+  bool proxy_known = 4;
+  bool proxy_down = 5; // false when proxy_known is false
+}
+
+enum PushRefusal {
+  PUSH_REFUSAL_UNSPECIFIED = 0;   // none since the process started
+  PUSH_REFUSAL_SIGNATURE = 1;     // empty envelope or payload, or manifest.Verify failed
+  PUSH_REFUSAL_INVALID = 2;       // wire.ValidatePairTablePush failed
+  PUSH_REFUSAL_EXPIRED = 3;       // expires_at <= hub_now
+  PUSH_REFUSAL_LOWER_VERSION = 4; // below the highest version used
+  PUSH_REFUSAL_FLAG_CONFLICT = 5; // equal version, different flags
+  PUSH_REFUSAL_BUILD = 6;         // zone.Build failed or panicked
 }
 
 message UpstreamHealth {
@@ -149,18 +324,19 @@ message LearnedIP {
   int64 observed_at = 4;
 }
 
-message ProofObservation {
-  string label = 1;
-  bytes source_ip = 2;
-  ctrlz.common.v1.Protocol protocol = 3;
-  int64 observed_at = 4;
-}
-
 message BlockUnblockRequest {
   bytes endpoint_id = 1;
   bytes qname_wire = 2;
   string message = 3;
   int64 at = 4;
+  // The profile of the block page that showed the form, from BlockPage.profile_id (16 bytes).
+  bytes profile_id = 5;
+}
+
+// Asks the hub for the short-lived block page intermediate of the Endpoint's account
+// (p4b-proxy 10.3). The account is the Endpoint's: the node never names one.
+message BlockKeyRequest {
+  bytes endpoint_id = 1;
 }
 
 message HubMessage {
@@ -171,7 +347,53 @@ message HubMessage {
     CertBundle cert_bundle = 4;
     AcmeChallenge acme_challenge = 5;
     ServerTime server_time = 6;
+    // The priority push of a signed PairTable, payload type ctrlz/pair-table
+    // (contract 8a.4 Publication, 8a.7). A node takes only the withdrawal flags
+    // and the version from it; membership comes from the log.
+    ctrlz.sign.v1.Envelope pair_table = 7;
+    // Raises the node's free DNS off floor (contract 5.2a, Turning it off fast).
+    // The one HubMessage that may come before a stream's first ServerTime.
+    FreeDnsOff free_dns_off = 8;
+    // D82 (contract 5.2b, Role check): holds or releases the node's Plain
+    // listeners after the hub's role probe. Like FreeDnsOff it may come before a
+    // stream's first ServerTime.
+    RoleHold role_hold = 9;
+    // P5 (p5-analytics 10.2): a tenant's Domain Test, to be run by the node that
+    // would serve the Endpoint.
+    DomainTest domain_test = 10;
   }
+}
+
+// version is the version of free_dns_settings. The free path stays off until the
+// node applies a free_dns value of that version or a later one. The node refuses
+// a version of 0.
+message FreeDnsOff {
+  uint64 version = 1;
+}
+
+// held true: the Plain listeners answer only the role TXT of step 4a and
+// REFUSED to everything else. The node keeps the last value on disk. With none
+// stored it starts held only when its applied NodeConfig carries a
+// free_bind_ip: a node with no third address has no second role to cross, and
+// a hub from before D82 never sends RoleHold, so holding such a node would
+// refuse all Plain DNS until the hub is upgraded (contract 5.2b, Role check).
+//
+// A stored held=false was decided for the four addresses of the NodeConfig
+// that was applied when it arrived. When the node applies a NodeConfig that
+// changes any of dns_bind_ip, dns_advertised_ip, free_bind_ip or
+// free_advertised_ip (wire.RoleAddrsChanged), it sets held=true on its own, at
+// once and on disk, and clears it only by a RoleHold{held:false} that arrives on
+// a stream after that config was applied. It never waits for the hub's
+// RoleHold{true}, which may be lost with the stream (S-r2-4).
+//
+// role_addrs_sha256 ties a decision to the addresses it was made for
+// (wire.RoleAddrsDigest of the NodeConfig the hub decided on). A held=false
+// carries it and the node clears its hold only when it equals the digest of the
+// NodeConfig it has applied, so a clear that was decided before an address edit
+// and arrives after it lifts nothing (S-r1-4). A held=true may leave it empty.
+message RoleHold {
+  bool held = 1;
+  bytes role_addrs_sha256 = 2;
 }
 
 message HeadNotice {
@@ -185,6 +407,17 @@ message CertBundle {
   bytes wrapped_key = 2;
   bytes chain_pem = 3;
   int64 not_after = 4;
+  // CERT_USE_UNSPECIFIED is the zone certificate every earlier bundle was.
+  CertUse use = 5;
+  // Set exactly with use block_intermediate: the account's 16-byte hash and the 8-byte
+  // epoch of its root, so a node drops a bundle of an old block_root_key.
+  bytes account_hash = 6;
+  bytes block_root_epoch = 7;
+}
+
+enum CertUse {
+  CERT_USE_UNSPECIFIED = 0; // zone
+  CERT_USE_BLOCK_INTERMEDIATE = 1;
 }
 
 message AcmeChallenge {
@@ -210,10 +443,38 @@ message NodeConfig {
   repeated Upstream upstreams = 9;
   repeated UpstreamGroup groups = 10;
   repeated ResolverRule rules = 11;
-  bytes proof_key = 12;
+  // D82: the proof code is withdrawn (contract 3.5), so no node holds a key.
+  // A node from before D82 refuses every NodeConfig without it (its validator
+  // wants 16 bytes), so it keeps its last policy until it is upgraded
+  // (contract 5.2b, Mixed versions). A D82 node drops any unknown field before
+  // it stores a config, so a key sent by an older hub never reaches a file.
+  reserved 12;
+  reserved "proof_key";
   bytes spool_public_key = 13;
   string xray_schema_version = 14;
   repeated XrayConfig xray_configs = 15;
+  // P4b additions (p4b-proxy 3.4). Unspecified grant_width reads as exact.
+  GrantWidth grant_width = 16;
+  repeated string probe_urls = 17; // 0 to 2
+  string xray_fetch_version = 18;
+  bytes block_root_epoch = 19; // empty or 8 bytes
+  // D82 (contract 5.2b): the node's third address, free Plain DNS only. Both
+  // empty when the node has none, both set otherwise.
+  bytes free_bind_ip = 20;
+  bytes free_advertised_ip = 21;
+  // 22 is P7's (node_target_version, p7-admin-ops 10.3). p6-ops 7.4 counted on 20 and 21
+  // for these two, which D82 took first, so they follow P7's number.
+  // root_chain is the marshalled Envelopes of the newest 16 root versions from 2 up (p6-ops 4.2).
+  repeated bytes root_chain = 23;
+  // wanted_bundles replaces xray_fetch_version (p6-ops 7.1); O13b reserves 18 afterwards.
+  repeated WantedBundle wanted_bundles = 24;
+}
+
+enum GrantWidth {
+  GRANT_WIDTH_UNSPECIFIED = 0; // exact
+  GRANT_WIDTH_EXACT = 1;
+  GRANT_WIDTH_PREFIX24 = 2;
+  GRANT_WIDTH_CARRIER = 3;
 }
 
 message Upstream {
@@ -248,4 +509,59 @@ message XrayConfig {
   uint32 priority = 4;
   bool enabled = 5;
   bytes fragment_json = 6;
+  // Paths the admin accepted as unknown to the allow-list (p4b-proxy 7.3), each inside
+  // one outbound. enabled is always true on the wire: disabled rows are not sent.
+  repeated string accepted_unknown = 7;
+}
+
+// P5 (p5-analytics 10.2): one Domain Test. The node that `zone.Target` names for the
+// Endpoint runs its own DecideWithPre with Trace on the name and reports what it
+// would do. test_id is 16 bytes, qname_wire a canonical wire name, qtype 1 (A) or 28
+// (AAAA), source_ip the browser's address (4 or 16 bytes, or empty) for the source
+// geography, and client_label empty or a client label of the Endpoint.
+message DomainTest {
+  bytes test_id = 1;
+  bytes endpoint_id = 2;
+  string client_label = 3;
+  bytes qname_wire = 4;
+  uint32 qtype = 5;
+  bytes source_ip = 6;
+}
+
+// The answer to a DomainTest. A non-empty error (endpoint_unknown, hard_disabled, busy)
+// means the other fields are empty. Every string is printable ASCII.
+message DomainTestResult {
+  bytes test_id = 1;
+  string error = 2;
+  uint32 rcode = 3;
+  bool rd = 4;
+  bool ra = 5;
+  bool ad = 6;
+  bool cd = 7;
+  repeated DomainTestAnswer answers = 8;
+  ctrlz.common.v1.Action action = 9;
+  ctrlz.common.v1.Stage stage = 10;
+  string decision_ref = 11;
+  uint32 slot = 12;
+  uint32 location = 13;
+  repeated string flags = 14;
+  uint32 traffic_cat = 15;
+  repeated DomainTestTrace trace = 16;
+  uint64 config_seq = 17;
+  uint64 catalog_version = 18;
+  uint32 latency_us = 19;
+}
+
+message DomainTestAnswer {
+  string type = 1;
+  uint32 ttl = 2;
+  string data = 3;
+}
+
+message DomainTestTrace {
+  uint32 level = 1;
+  ctrlz.common.v1.Stage stage = 2;
+  uint32 slot = 3;
+  bool hit = 4;
+  string detail = 5;
 }

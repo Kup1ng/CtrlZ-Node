@@ -17,6 +17,7 @@
 //	sharedtool hash <dir>
 //	sharedtool verify <dir> [<dir>...]
 //	sharedtool sync --from <dir> --to <dir> [--force]
+//	sharedtool failover-vectors (--out <file> | --check <file>)
 //
 // Exit codes: 0 ok, 1 mismatch, 2 usage or I/O error. Output names paths and
 // hashes and never prints file contents.
@@ -69,13 +70,15 @@ func run(args []string, out, errw io.Writer) int {
 		return cmdVerify(args[1:], out, errw)
 	case "sync":
 		return cmdSync(args[1:], out, errw)
+	case "failover-vectors":
+		return cmdFailover(args[1:], out, errw)
 	}
 	usage(errw)
 	return exitUsage
 }
 
 func usage(w io.Writer) {
-	fmt.Fprintln(w, "usage:\n  sharedtool hash <dir>\n  sharedtool verify <dir> [<dir>...]\n  sharedtool sync --from <dir> --to <dir> [--force]")
+	fmt.Fprintln(w, "usage:\n  sharedtool hash <dir>\n  sharedtool verify <dir> [<dir>...]\n  sharedtool sync --from <dir> --to <dir> [--force]\n  sharedtool failover-vectors (--out <file> | --check <file>)")
 }
 
 // file is one tracked file: its slash path relative to the root and SHA-256.

@@ -29,6 +29,7 @@
     {"id": "id-host-022", "why": "A short label under .verify is malformed", "op": "parse_host", "input": "short.verify.dns.example.com", "args": ["dns.example.com"], "expect": "malformed"},
     {"id": "id-host-023", "why": "During a domain change either zone resolves", "op": "parse_host", "input": "abcdefghijklmnopqrstuvwxy2.dns.old.example", "args": ["dns.new.example", "dns.old.example"], "expect": "resolver rid=abcdefghijklmnopqrstuvwxy2 client="},
     {"id": "id-host-024", "why": "Missing SNI is the empty host: out of zone, and the handshake still completes", "op": "parse_host", "input": "", "args": ["dns.example.com"], "expect": "out_of_zone"},
+    {"id": "id-host-025", "why": "_acme-challenge.verify is reserved: the DNS-01 name of the *.verify SAN (SC 3 step 5)", "op": "parse_host", "input": "_acme-challenge.verify.dns.example.com", "args": ["dns.example.com"], "expect": "reserved name=_acme-challenge.verify"},
 
     {"id": "id-doh-001", "why": "Form A: token only, resolver id comes from :authority", "op": "parse_doh_path", "input": "/abcdefghijklmnopqrstuvwxyz234567", "expect": "form=A rid= token=abcdefghijklmnopqrstuvwxyz234567 client="},
     {"id": "id-doh-002", "why": "Form A with a client", "op": "parse_doh_path", "input": "/abcdefghijklmnopqrstuvwxyz234567/kid", "expect": "form=A rid= token=abcdefghijklmnopqrstuvwxyz234567 client=kid"},

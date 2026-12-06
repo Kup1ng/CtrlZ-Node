@@ -527,18 +527,33 @@ func TestWrongSizeWithTheRightHashIsNotAdmitted(t *testing.T) {
 //
 // The test compares two entry sizes instead of a wall-clock bound, so the speed
 // of the machine cancels. Sixteen times the blobs may cost about sixteen times as
-// much, and a quadratic scan costs over a hundred times as much. A load that
-// comes and goes still moves one window and not the other, so the sizes are
-// timed in turn, every round, and each keeps its best time: the minimum over all
-// rounds is the run that nothing interrupted. The test never judges after the
-// first round that looks good, because one disturbed window of the small size
-// would then make a quadratic scan look linear. A control that is linear by
-// construction is timed in the same windows. When the control itself scaled far
-// beyond linear, the machine is too busy to judge: the test says so and skips,
-// and it never passes in that zone. Otherwise Apply may scale by what the
-// control did, with some margin, and by no more.
+// much, and a quadratic scan costs over a hundred times as much.
+//
+// Each sample is a window of the same length for both sizes: the large entry is
+// applied once, and the small entry large/small times in a row, so both windows
+// do the same amount of work and last about as long. A sample of one small call
+// lasts about a millisecond, which is below the step of the clock on Windows (0.3
+// ms to 30 ms, and sometimes no step at all, so the reading was 0) and below one
+// scheduler quantum (about 15 ms). A load that comes and goes then took a quantum
+// from some small samples and none from others, while the large sample, which
+// lasts about 300 ms, always lost a share. Keeping the best small sample kept
+// the one the scheduler left alone, and the ratio came out 60 to 450 for linear
+// code. Equal windows lose the same share, so the minimum over the rounds is the
+// run that nothing interrupted for both sizes. Each size is timed in turn, every
+// round, and the test never judges before the last round, because one disturbed
+// window of the small size would otherwise make a quadratic scan look linear.
+//
+// A control that is linear by construction is timed in the same windows. When
+// the control itself scaled far beyond linear, the machine is too busy to judge:
+// the test says so and skips, and it never passes in that zone. Otherwise Apply
+// may scale by what the control did, with some margin, and by no more.
 func TestApplyOfAWithheldEntryIsLinear(t *testing.T) {
 	const small, large, rounds = 2500, 40000, 5
+	// One large window holds this many small calls, so the work is the same.
+	const reps = large / small
+	// The control costs about a fifth of Apply, so its windows are repeated to
+	// last as long as Apply's, and a short window of it does not mislead.
+	const ctlRepeat = 4
 	// A linear cost scales to about large/small = 16, and a little more in the
 	// cache. The quadratic scan scales to over 200, and to 50 or more even when
 	// it is 30 times cheaper than the full scan.
@@ -572,20 +587,25 @@ func TestApplyOfAWithheldEntryIsLinear(t *testing.T) {
 			t.Fatalf("control: %d entries, want %d", len(m), n)
 		}
 	}
-	best := func(cur *time.Duration, f func(int), n int) {
+	// best times one window of calls of f(n) and keeps the shortest window. The
+	// figure the test works with is per call: a window of reps small calls is
+	// divided by reps, and the large window of one call by one.
+	best := func(cur *time.Duration, f func(int), n, calls int) {
 		runtime.GC()
 		start := time.Now()
-		f(n)
-		if d := time.Since(start); *cur == 0 || d < *cur {
+		for i := 0; i < calls; i++ {
+			f(n)
+		}
+		if d := time.Since(start) / time.Duration(calls); *cur == 0 || d < *cur {
 			*cur = d
 		}
 	}
 	var as, al, cs, cl time.Duration
 	for round := 0; round < rounds; round++ {
-		best(&cs, control, small)
-		best(&as, apply, small)
-		best(&cl, control, large)
-		best(&al, apply, large)
+		best(&cs, control, small, reps*ctlRepeat)
+		best(&as, apply, small, reps)
+		best(&cl, control, large, ctlRepeat)
+		best(&al, apply, large, 1)
 	}
 	got, ctl := float64(al)/float64(as), float64(cl)/float64(cs)
 	t.Logf("apply: %d blobs %v, %d blobs %v, ratio %.1f; control: %v and %v, ratio %.1f", small, as, large, al, got, cs, cl, ctl)

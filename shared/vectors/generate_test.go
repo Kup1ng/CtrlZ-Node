@@ -103,8 +103,9 @@ func secOffset(b []byte, id int) int {
 
 func TestGenerate(t *testing.T) {
 	if os.Getenv("CTRLZ_WRITE_VECTORS") == "" {
-		t.Skip("set CTRLZ_WRITE_VECTORS=1 to regenerate blob.json and gtable.json")
+		t.Skip("set CTRLZ_WRITE_VECTORS=1 to regenerate blob.json, gtable.json and zonemd.json")
 	}
+	t.Run("zonemd", generateZonemd)
 	good := sampleBlob(t)
 	empty, _ := blob.Build(&blob.Spec{})
 	cp := func() []byte { return append([]byte(nil), good...) }
@@ -250,6 +251,8 @@ func TestGenerate(t *testing.T) {
 	gadd("gt-valid-service", "A service table", gsv, "")
 	gadd("gt-valid-category", "A category table", gc, "")
 	emptyT, _ := (&gtable.Builder{Kind: gtable.KindFilter, Key: key}).Build()
+	gnr := mk(gtable.KindNoRedirect)
+	gadd("gt-valid-no-redirect", "A never-proxied table (kind 4): the entry of a filter, its own kind", gnr, "")
 	gadd("gt-valid-empty", "A table with no entries", emptyT, "")
 	g := func(base []byte) []byte { return append([]byte(nil), base...) }
 	bits := int(gsv[10])
@@ -294,6 +297,18 @@ func TestGenerate(t *testing.T) {
 	cb := (gtable.HeaderLen + 4*((1<<int(gc[10]))+1) + 7) &^ 7
 	d[cb+12] = 7
 	gadd("gt-bad-service-category", "A service category outside 101 to 112", d, reason.BadEnum)
+	nrBits := int(gnr[10])
+	nrBody := (gtable.HeaderLen + 4*((1<<nrBits)+1) + 7) &^ 7
+	d = g(gnr)
+	copy(d[nrBody+8:nrBody+16], d[nrBody:nrBody+8])
+	gadd("gt-no-redirect-duplicate-entry", "Two identical keys in a never-proxied table", d, reason.Unsorted)
+	d = g(gnr)
+	d[8] = 5
+	gadd("gt-kind-5", "The first kind this version does not know", d, reason.BadEnum)
+	gadd("gt-no-redirect-truncated", "A never-proxied table missing its last byte", gnr[:len(gnr)-1], reason.LengthMismatch)
+	d = g(gnr)
+	d[nrBody+7] ^= 0x80
+	gadd("gt-no-redirect-key-outside-bucket", "A key of the list that hashes to another bucket", d, reason.IndexRange)
 	for _, cut := range []int{0, 10, gtable.HeaderLen - 1, gtable.HeaderLen, body, len(gsv) - 1} {
 		gadd(fmt.Sprintf("gt-truncated-%d", cut), "File cut at this byte", gsv[:cut], reason.LengthMismatch)
 	}

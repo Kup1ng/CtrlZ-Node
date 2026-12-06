@@ -79,3 +79,41 @@ func TestParseRuleRejects(t *testing.T) {
 		}
 	}
 }
+
+func TestServiceTag(t *testing.T) {
+	for _, w := range []uint32{1, 7, 1000, 4294967295} {
+		got, ok := ParseServiceTag(ServiceTag(w))
+		if !ok || got != w {
+			t.Errorf("%d: tag %q parses to %d, %v", w, ServiceTag(w), got, ok)
+		}
+	}
+	for _, bad := range []string{
+		"", "geosite:ir", "geosite:svc-", "geosite:svc-0", "geosite:svc-007", "geosite:svc--1", "geosite:svc-+1",
+		"geosite:svc-4294967296", "geosite:svc-99999999999", "geosite:svc-1a", "geosite:svc-1.5", "geosite:svc- 1",
+		"svc-1", "geosite:SVC-1", "geosite:svc-1-2", "geosite:google",
+	} {
+		if w, ok := ParseServiceTag(bad); ok {
+			t.Errorf("%q parsed to %d", bad, w)
+		}
+	}
+}
+
+func TestRuleServiceWire(t *testing.T) {
+	r := mustRule(t, 1, "geosite", "geosite:svc-42", "g", false)
+	if w, ok := r.ServiceWire(); !ok || w != 42 {
+		t.Errorf("service rule: %d, %v", w, ok)
+	}
+	for _, other := range []Rule{
+		mustRule(t, 1, "geosite", "geosite:ir", "g", false),
+		mustRule(t, 1, "suffix", "example.com", "g", false),
+	} {
+		if _, ok := other.ServiceWire(); ok {
+			t.Errorf("%+v is not a service rule", other)
+		}
+	}
+	// The tag is a valid geosite value, and Match hands it to the node's set unchanged.
+	n := names.MustString("a.example.com")
+	if g, ok := Match([]Rule{r}, &n, 1, geo{"geosite:svc-42": {"a.example.com": true}}); !ok || g != "g" {
+		t.Errorf("match %q %v", g, ok)
+	}
+}

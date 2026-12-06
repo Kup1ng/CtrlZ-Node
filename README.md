@@ -77,14 +77,20 @@ go run ./cmd/ctrlz-node version
 ```
 
 Go 1.27.4. A release stamps the version with
-`-ldflags "-X main.version=<version>"`.
+`-ldflags "-X main.version=<version>"`, which must not be below the version of its shared module. A build with no stamp reports "dev" until the tree holds the free listener (`freeListenerBuilt` in `cmd/ctrlz-node/main.go`), and the shared contract version after it, so the free-DNS gate of the hub (shared contract 5.2b) passes only for a node that can serve the free listener.
 
-## Proof queries (to build in P4)
+## Three addresses (D82, shared contract 5.2b)
 
-A query for `<label>.verify.<zone>` is answered, over UDP, with a TXT record that
-holds the proof code (shared contract 3.5, `identity.ProofCode` with the
-`proof_key` of `NodeConfig`). The node reports **every** proof query, UDP
-included, to the hub with `ProofObservation` and the transport it arrived on;
-the hub derives the same code and records the observation, after it has
-checked the message with `wire.ValidateNodeMessage`. The node never logs the
-code.
+A node has `DNS_IP`, `PROXY_IP` and an optional `FREE_IP`. `FREE_IP` has Plain UDP and
+TCP port 53 and nothing else, opened and closed from `NodeConfig.free_bind_ip` with no
+restart; a query to it is never identified (no claim, Revocation or Endpoint record is read)
+and goes to the free path. A query to `DNS_IP` from a source no claim covers is REFUSED, or
+dropped when the source is the `dns_ip` or `free_ip` of a node. `FREE_IP` and `DNS_IP` are
+told apart by the socket a packet arrives on.
+
+The role check: `role.verify.<zone>` answers a TXT of `dns <address>` or `free <address>`
+over TCP on Plain DNS, held or not (over UDP the name gets an empty TC reply with no
+cookie, never larger than the query, so test it with `dig +tcp`). While the node is held (the hub's `RoleHold`, and the node's own
+hold when a `NodeConfig` changes one of the four role addresses) both Plain listeners answer
+only that TXT and REFUSED. The hold is kept in `config/role-hold` with the digest of the
+addresses it was decided for. The old proof query (`ProofObservation`, `proof_key`) is gone.

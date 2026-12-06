@@ -65,6 +65,14 @@ type Entry struct {
 	// OutcomeSynthDNSIP instead of SERVFAIL. That keeps Android's check passing
 	// while the upstream is down.
 	FallbackSynth bool
+	// Wildcard is true when the row matched a name it does not list itself: a
+	// star pattern ("*.localhost", the glob row) or an "and below" row asked
+	// below its own name. Such a row lets the asker pick a name that misses every
+	// cache, so the node must not answer a true_answer or isolated_synth one for a
+	// source with no identity except as a free query (contract 8, Queries with no
+	// identity). The node used to read this from a leading star in Pattern; a
+	// field cannot drift from the table the way a string test can.
+	Wildcard bool
 }
 
 // Type numbers used here, kept local so this package needs only names.
@@ -95,6 +103,20 @@ type row struct {
 }
 
 func (r *row) score() int { return r.labels*4 + int(r.match) }
+
+// wildcardFor says whether n, which r matches, is a name the row does not list
+// itself. An exact row lists only its own name. A strictly-below row and a glob
+// row never match their own name. An "and below" row lists its own name and
+// matches everything under it, so only a longer name is a wildcard hit.
+func (r *row) wildcardFor(n *names.Name) bool {
+	switch r.match {
+	case mSub, mGlob:
+		return true
+	case mAtBelow:
+		return n.Labels() > r.labels
+	}
+	return false
+}
 
 func (r *row) matches(n *names.Name) bool {
 	switch r.match {
@@ -198,8 +220,8 @@ func itoa(i int) string {
 const localTTL = 3600
 const synthTTL = 60
 
-func (r *row) entry(qtype uint16, isolated bool) Entry {
-	e := Entry{Pattern: r.pattern, Kind: r.kind, TTL: localTTL}
+func (r *row) entry(n *names.Name, qtype uint16, isolated bool) Entry {
+	e := Entry{Pattern: r.pattern, Kind: r.kind, TTL: localTTL, Wildcard: r.wildcardFor(n)}
 	switch r.kind {
 	case KindTrueAnswer:
 		e.Outcome = OutcomeTrue
@@ -246,7 +268,7 @@ func Lookup(n *names.Name, qtype uint16, isolated bool) (Entry, bool) {
 	if best == nil {
 		return Entry{}, false
 	}
-	return best.entry(qtype, isolated), true
+	return best.entry(n, qtype, isolated), true
 }
 
 // Matcher adds the hostnames that only the running node knows: the panel and

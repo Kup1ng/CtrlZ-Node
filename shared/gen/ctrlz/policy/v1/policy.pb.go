@@ -81,6 +81,9 @@ const (
 	TableKind_TABLE_KIND_FILTER      TableKind = 1
 	TableKind_TABLE_KIND_SERVICE     TableKind = 2
 	TableKind_TABLE_KIND_CATEGORY    TableKind = 3
+	// The never-proxied list (D42, contract 10.5): a filter-shaped table of suffix and
+	// exact keys. One per catalog version, wire_id 0.
+	TableKind_TABLE_KIND_NO_REDIRECT TableKind = 4
 )
 
 // Enum value maps for TableKind.
@@ -90,12 +93,14 @@ var (
 		1: "TABLE_KIND_FILTER",
 		2: "TABLE_KIND_SERVICE",
 		3: "TABLE_KIND_CATEGORY",
+		4: "TABLE_KIND_NO_REDIRECT",
 	}
 	TableKind_value = map[string]int32{
 		"TABLE_KIND_UNSPECIFIED": 0,
 		"TABLE_KIND_FILTER":      1,
 		"TABLE_KIND_SERVICE":     2,
 		"TABLE_KIND_CATEGORY":    3,
+		"TABLE_KIND_NO_REDIRECT": 4,
 	}
 )
 
@@ -124,6 +129,55 @@ func (x TableKind) Number() protoreflect.EnumNumber {
 // Deprecated: Use TableKind.Descriptor instead.
 func (TableKind) EnumDescriptor() ([]byte, []int) {
 	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{1}
+}
+
+type RewriteKind int32
+
+const (
+	RewriteKind_REWRITE_KIND_UNSPECIFIED RewriteKind = 0
+	RewriteKind_REWRITE_KIND_SAFE_SEARCH RewriteKind = 1
+	RewriteKind_REWRITE_KIND_YOUTUBE     RewriteKind = 2
+)
+
+// Enum value maps for RewriteKind.
+var (
+	RewriteKind_name = map[int32]string{
+		0: "REWRITE_KIND_UNSPECIFIED",
+		1: "REWRITE_KIND_SAFE_SEARCH",
+		2: "REWRITE_KIND_YOUTUBE",
+	}
+	RewriteKind_value = map[string]int32{
+		"REWRITE_KIND_UNSPECIFIED": 0,
+		"REWRITE_KIND_SAFE_SEARCH": 1,
+		"REWRITE_KIND_YOUTUBE":     2,
+	}
+)
+
+func (x RewriteKind) Enum() *RewriteKind {
+	p := new(RewriteKind)
+	*p = x
+	return p
+}
+
+func (x RewriteKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (RewriteKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_ctrlz_policy_v1_policy_proto_enumTypes[2].Descriptor()
+}
+
+func (RewriteKind) Type() protoreflect.EnumType {
+	return &file_ctrlz_policy_v1_policy_proto_enumTypes[2]
+}
+
+func (x RewriteKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use RewriteKind.Descriptor instead.
+func (RewriteKind) EnumDescriptor() ([]byte, []int) {
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{2}
 }
 
 type UnblockMode int32
@@ -162,11 +216,11 @@ func (x UnblockMode) String() string {
 }
 
 func (UnblockMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_ctrlz_policy_v1_policy_proto_enumTypes[2].Descriptor()
+	return file_ctrlz_policy_v1_policy_proto_enumTypes[3].Descriptor()
 }
 
 func (UnblockMode) Type() protoreflect.EnumType {
-	return &file_ctrlz_policy_v1_policy_proto_enumTypes[2]
+	return &file_ctrlz_policy_v1_policy_proto_enumTypes[3]
 }
 
 func (x UnblockMode) Number() protoreflect.EnumNumber {
@@ -175,7 +229,7 @@ func (x UnblockMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use UnblockMode.Descriptor instead.
 func (UnblockMode) EnumDescriptor() ([]byte, []int) {
-	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{2}
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{3}
 }
 
 type RevocationKind int32
@@ -214,11 +268,11 @@ func (x RevocationKind) String() string {
 }
 
 func (RevocationKind) Descriptor() protoreflect.EnumDescriptor {
-	return file_ctrlz_policy_v1_policy_proto_enumTypes[3].Descriptor()
+	return file_ctrlz_policy_v1_policy_proto_enumTypes[4].Descriptor()
 }
 
 func (RevocationKind) Type() protoreflect.EnumType {
-	return &file_ctrlz_policy_v1_policy_proto_enumTypes[3]
+	return &file_ctrlz_policy_v1_policy_proto_enumTypes[4]
 }
 
 func (x RevocationKind) Number() protoreflect.EnumNumber {
@@ -227,24 +281,27 @@ func (x RevocationKind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RevocationKind.Descriptor instead.
 func (RevocationKind) EnumDescriptor() ([]byte, []int) {
-	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{3}
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{4}
 }
 
 type ConfigEntry struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Seq           uint64                 `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`
-	Class         v1.EntryClass          `protobuf:"varint,2,opt,name=class,proto3,enum=ctrlz.common.v1.EntryClass" json:"class,omitempty"`
-	PrevHash      []byte                 `protobuf:"bytes,3,opt,name=prev_hash,json=prevHash,proto3" json:"prev_hash,omitempty"`
-	CreatedAt     int64                  `protobuf:"varint,4,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
-	PutBlobs      []*BlobRef             `protobuf:"bytes,5,rep,name=put_blobs,json=putBlobs,proto3" json:"put_blobs,omitempty"`
-	DelBlobs      [][]byte               `protobuf:"bytes,6,rep,name=del_blobs,json=delBlobs,proto3" json:"del_blobs,omitempty"`
-	PutEndpoints  []*EndpointRecord      `protobuf:"bytes,7,rep,name=put_endpoints,json=putEndpoints,proto3" json:"put_endpoints,omitempty"`
-	DelEndpoints  [][]byte               `protobuf:"bytes,8,rep,name=del_endpoints,json=delEndpoints,proto3" json:"del_endpoints,omitempty"`
-	PutClaims     []*ClaimRecord         `protobuf:"bytes,9,rep,name=put_claims,json=putClaims,proto3" json:"put_claims,omitempty"`
-	DelClaims     [][]byte               `protobuf:"bytes,10,rep,name=del_claims,json=delClaims,proto3" json:"del_claims,omitempty"`
-	PairTable     *PairTable             `protobuf:"bytes,11,opt,name=pair_table,json=pairTable,proto3" json:"pair_table,omitempty"`
-	Catalog       *CatalogRef            `protobuf:"bytes,12,opt,name=catalog,proto3" json:"catalog,omitempty"`
-	MinBlobMajor  uint32                 `protobuf:"varint,13,opt,name=min_blob_major,json=minBlobMajor,proto3" json:"min_blob_major,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Seq          uint64                 `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`
+	Class        v1.EntryClass          `protobuf:"varint,2,opt,name=class,proto3,enum=ctrlz.common.v1.EntryClass" json:"class,omitempty"`
+	PrevHash     []byte                 `protobuf:"bytes,3,opt,name=prev_hash,json=prevHash,proto3" json:"prev_hash,omitempty"`
+	CreatedAt    int64                  `protobuf:"varint,4,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	PutBlobs     []*BlobRef             `protobuf:"bytes,5,rep,name=put_blobs,json=putBlobs,proto3" json:"put_blobs,omitempty"`
+	DelBlobs     [][]byte               `protobuf:"bytes,6,rep,name=del_blobs,json=delBlobs,proto3" json:"del_blobs,omitempty"`
+	PutEndpoints []*EndpointRecord      `protobuf:"bytes,7,rep,name=put_endpoints,json=putEndpoints,proto3" json:"put_endpoints,omitempty"`
+	DelEndpoints [][]byte               `protobuf:"bytes,8,rep,name=del_endpoints,json=delEndpoints,proto3" json:"del_endpoints,omitempty"`
+	PutClaims    []*ClaimRecord         `protobuf:"bytes,9,rep,name=put_claims,json=putClaims,proto3" json:"put_claims,omitempty"`
+	DelClaims    [][]byte               `protobuf:"bytes,10,rep,name=del_claims,json=delClaims,proto3" json:"del_claims,omitempty"`
+	PairTable    *PairTable             `protobuf:"bytes,11,opt,name=pair_table,json=pairTable,proto3" json:"pair_table,omitempty"`
+	Catalog      *CatalogRef            `protobuf:"bytes,12,opt,name=catalog,proto3" json:"catalog,omitempty"`
+	MinBlobMajor uint32                 `protobuf:"varint,13,opt,name=min_blob_major,json=minBlobMajor,proto3" json:"min_blob_major,omitempty"`
+	// The free DNS value in force, carried only by an entry that changes it
+	// (contract 5.2a). Absent: the value in force is unchanged.
+	FreeDns       *FreeDns `protobuf:"bytes,14,opt,name=free_dns,json=freeDns,proto3" json:"free_dns,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -370,6 +427,76 @@ func (x *ConfigEntry) GetMinBlobMajor() uint32 {
 	return 0
 }
 
+func (x *ConfigEntry) GetFreeDns() *FreeDns {
+	if x != nil {
+		return x.FreeDns
+	}
+	return nil
+}
+
+// The install-wide free DNS switch and budget (Plan.md D55, contract 5.2a).
+// version is the version of free_dns_settings. wire.DecodeEntry refuses a qps of
+// 0 or above wire.MaxFreeQPS, and a version of 0.
+type FreeDns struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Enabled       bool                   `protobuf:"varint,1,opt,name=enabled,proto3" json:"enabled,omitempty"`
+	Qps           uint32                 `protobuf:"varint,2,opt,name=qps,proto3" json:"qps,omitempty"`
+	Version       uint64                 `protobuf:"varint,3,opt,name=version,proto3" json:"version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FreeDns) Reset() {
+	*x = FreeDns{}
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FreeDns) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FreeDns) ProtoMessage() {}
+
+func (x *FreeDns) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FreeDns.ProtoReflect.Descriptor instead.
+func (*FreeDns) Descriptor() ([]byte, []int) {
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *FreeDns) GetEnabled() bool {
+	if x != nil {
+		return x.Enabled
+	}
+	return false
+}
+
+func (x *FreeDns) GetQps() uint32 {
+	if x != nil {
+		return x.Qps
+	}
+	return 0
+}
+
+func (x *FreeDns) GetVersion() uint64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
+
 type BlobRef struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Hash          []byte                 `protobuf:"bytes,1,opt,name=hash,proto3" json:"hash,omitempty"`
@@ -381,7 +508,7 @@ type BlobRef struct {
 
 func (x *BlobRef) Reset() {
 	*x = BlobRef{}
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[1]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -393,7 +520,7 @@ func (x *BlobRef) String() string {
 func (*BlobRef) ProtoMessage() {}
 
 func (x *BlobRef) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[1]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -406,7 +533,7 @@ func (x *BlobRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BlobRef.ProtoReflect.Descriptor instead.
 func (*BlobRef) Descriptor() ([]byte, []int) {
-	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{1}
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *BlobRef) GetHash() []byte {
@@ -449,13 +576,18 @@ type EndpointRecord struct {
 	Authorized           []*v1.Prefix           `protobuf:"bytes,15,rep,name=authorized,proto3" json:"authorized,omitempty"`
 	ClientCap            uint32                 `protobuf:"varint,16,opt,name=client_cap,json=clientCap,proto3" json:"client_cap,omitempty"`
 	GrantCap             uint32                 `protobuf:"varint,17,opt,name=grant_cap,json=grantCap,proto3" json:"grant_cap,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// The first 16 bytes of the SHA-256 of "ctrlz-account-v1\x00" and the 16 bytes of
+	// the tenant's id (identity.AccountHash), or empty. The record still holds no
+	// tenant_id (R18); this is a one-way label that tells which Endpoints share an
+	// account. A node takes an empty one as the Endpoint's own id (P4b 3.4).
+	AccountHash   []byte `protobuf:"bytes,18,opt,name=account_hash,json=accountHash,proto3" json:"account_hash,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *EndpointRecord) Reset() {
 	*x = EndpointRecord{}
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[2]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -467,7 +599,7 @@ func (x *EndpointRecord) String() string {
 func (*EndpointRecord) ProtoMessage() {}
 
 func (x *EndpointRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[2]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -480,7 +612,7 @@ func (x *EndpointRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EndpointRecord.ProtoReflect.Descriptor instead.
 func (*EndpointRecord) Descriptor() ([]byte, []int) {
-	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{2}
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *EndpointRecord) GetEndpointId() []byte {
@@ -602,6 +734,13 @@ func (x *EndpointRecord) GetGrantCap() uint32 {
 	return 0
 }
 
+func (x *EndpointRecord) GetAccountHash() []byte {
+	if x != nil {
+		return x.AccountHash
+	}
+	return nil
+}
+
 // merged_options is one 96-byte CZPB OPTS record, precomputed by the compiler
 // for the pair of profiles so the hot path never merges (R27).
 type StackRecord struct {
@@ -612,13 +751,20 @@ type StackRecord struct {
 	MaxDepth      uint32                 `protobuf:"varint,4,opt,name=max_depth,json=maxDepth,proto3" json:"max_depth,omitempty"`
 	HasDestGeo    bool                   `protobuf:"varint,5,opt,name=has_dest_geo,json=hasDestGeo,proto3" json:"has_dest_geo,omitempty"`
 	Explicit      bool                   `protobuf:"varint,6,opt,name=explicit,proto3" json:"explicit,omitempty"`
+	// P5 (p5-analytics 3.2 item 1): the ids of the two profiles, empty or 16 bytes, and
+	// only beside the hash of the same slot. A blob hash cannot stand for them, because
+	// two profiles of equal content share one hash; the statistics need the profile that
+	// decided. The compiler fills them from the profile rows, and the evaluator never
+	// reads them.
+	Profile1Id    []byte `protobuf:"bytes,7,opt,name=profile1_id,json=profile1Id,proto3" json:"profile1_id,omitempty"`
+	Profile2Id    []byte `protobuf:"bytes,8,opt,name=profile2_id,json=profile2Id,proto3" json:"profile2_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StackRecord) Reset() {
 	*x = StackRecord{}
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[3]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -630,7 +776,7 @@ func (x *StackRecord) String() string {
 func (*StackRecord) ProtoMessage() {}
 
 func (x *StackRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[3]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -643,7 +789,7 @@ func (x *StackRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StackRecord.ProtoReflect.Descriptor instead.
 func (*StackRecord) Descriptor() ([]byte, []int) {
-	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{3}
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *StackRecord) GetProfile1Hash() []byte {
@@ -688,6 +834,20 @@ func (x *StackRecord) GetExplicit() bool {
 	return false
 }
 
+func (x *StackRecord) GetProfile1Id() []byte {
+	if x != nil {
+		return x.Profile1Id
+	}
+	return nil
+}
+
+func (x *StackRecord) GetProfile2Id() []byte {
+	if x != nil {
+		return x.Profile2Id
+	}
+	return nil
+}
+
 type ScheduleRecord struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Zone          string                 `protobuf:"bytes,1,opt,name=zone,proto3" json:"zone,omitempty"`
@@ -701,7 +861,7 @@ type ScheduleRecord struct {
 
 func (x *ScheduleRecord) Reset() {
 	*x = ScheduleRecord{}
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[4]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -713,7 +873,7 @@ func (x *ScheduleRecord) String() string {
 func (*ScheduleRecord) ProtoMessage() {}
 
 func (x *ScheduleRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[4]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -726,7 +886,7 @@ func (x *ScheduleRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScheduleRecord.ProtoReflect.Descriptor instead.
 func (*ScheduleRecord) Descriptor() ([]byte, []int) {
-	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{4}
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ScheduleRecord) GetZone() string {
@@ -774,7 +934,7 @@ type OffsetTransition struct {
 
 func (x *OffsetTransition) Reset() {
 	*x = OffsetTransition{}
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[5]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -786,7 +946,7 @@ func (x *OffsetTransition) String() string {
 func (*OffsetTransition) ProtoMessage() {}
 
 func (x *OffsetTransition) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[5]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -799,7 +959,7 @@ func (x *OffsetTransition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OffsetTransition.ProtoReflect.Descriptor instead.
 func (*OffsetTransition) Descriptor() ([]byte, []int) {
-	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{5}
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *OffsetTransition) GetAt() int64 {
@@ -826,7 +986,7 @@ type WindowRecord struct {
 
 func (x *WindowRecord) Reset() {
 	*x = WindowRecord{}
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[6]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -838,7 +998,7 @@ func (x *WindowRecord) String() string {
 func (*WindowRecord) ProtoMessage() {}
 
 func (x *WindowRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[6]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -851,7 +1011,7 @@ func (x *WindowRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WindowRecord.ProtoReflect.Descriptor instead.
 func (*WindowRecord) Descriptor() ([]byte, []int) {
-	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{6}
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *WindowRecord) GetWindowId() []byte {
@@ -881,7 +1041,7 @@ type ClientRecord struct {
 
 func (x *ClientRecord) Reset() {
 	*x = ClientRecord{}
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[7]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -893,7 +1053,7 @@ func (x *ClientRecord) String() string {
 func (*ClientRecord) ProtoMessage() {}
 
 func (x *ClientRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[7]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -906,7 +1066,7 @@ func (x *ClientRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClientRecord.ProtoReflect.Descriptor instead.
 func (*ClientRecord) Descriptor() ([]byte, []int) {
-	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{7}
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ClientRecord) GetClientId() []byte {
@@ -955,7 +1115,7 @@ type ClaimRecord struct {
 
 func (x *ClaimRecord) Reset() {
 	*x = ClaimRecord{}
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[8]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -967,7 +1127,7 @@ func (x *ClaimRecord) String() string {
 func (*ClaimRecord) ProtoMessage() {}
 
 func (x *ClaimRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[8]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -980,7 +1140,7 @@ func (x *ClaimRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClaimRecord.ProtoReflect.Descriptor instead.
 func (*ClaimRecord) Descriptor() ([]byte, []int) {
-	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{8}
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ClaimRecord) GetClaimId() []byte {
@@ -1004,6 +1164,9 @@ func (x *ClaimRecord) GetPrefix() *v1.Prefix {
 	return nil
 }
 
+// version orders the withdrawal flags of pushes (contract 8a.4): it is 0 in every
+// log table and never goes backwards. The log carries the membership, and a node
+// takes only the flags and the version from a push (contract 8a.7).
 type PairTable struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Version       uint64                 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
@@ -1017,7 +1180,7 @@ type PairTable struct {
 
 func (x *PairTable) Reset() {
 	*x = PairTable{}
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[9]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1029,7 +1192,7 @@ func (x *PairTable) String() string {
 func (*PairTable) ProtoMessage() {}
 
 func (x *PairTable) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[9]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1042,7 +1205,7 @@ func (x *PairTable) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PairTable.ProtoReflect.Descriptor instead.
 func (*PairTable) Descriptor() ([]byte, []int) {
-	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{9}
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *PairTable) GetVersion() uint64 {
@@ -1080,6 +1243,21 @@ func (x *PairTable) GetPairs() []*Pair {
 	return nil
 }
 
+// dns_ip and proxy_ip are nodes.dns_advertised_ip and nodes.proxy_advertised_ip,
+// what clients and peers reach; the bind addresses never enter the table because
+// they differ behind 1:1 NAT. A node finds its own entry by node_id, never by
+// comparing addresses.
+//
+// spki_sha256 is empty for a revoked node and 32 bytes otherwise (contract 8a.4,
+// Versions). dns_withdrawn is set only by the hub in a push, is false in every
+// log table, and never stops the node serving.
+//
+// slot, 1 to 4, is nodes.slot and names the node's name server ns<slot>
+// (contract 8a.3).
+//
+// free_ip is the node's free_advertised_ip (D82, contract 5.2b), served for free
+// Plain DNS only, and empty when the node has none. Its bind address never enters
+// the table, as for the other two.
 type NodeEntry struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	NodeId        []byte                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
@@ -1088,13 +1266,15 @@ type NodeEntry struct {
 	SpkiSha256    []byte                 `protobuf:"bytes,4,opt,name=spki_sha256,json=spkiSha256,proto3" json:"spki_sha256,omitempty"`
 	ProxyBlocked  bool                   `protobuf:"varint,5,opt,name=proxy_blocked,json=proxyBlocked,proto3" json:"proxy_blocked,omitempty"`
 	DnsWithdrawn  bool                   `protobuf:"varint,6,opt,name=dns_withdrawn,json=dnsWithdrawn,proto3" json:"dns_withdrawn,omitempty"`
+	Slot          uint32                 `protobuf:"varint,7,opt,name=slot,proto3" json:"slot,omitempty"`
+	FreeIp        []byte                 `protobuf:"bytes,8,opt,name=free_ip,json=freeIp,proto3" json:"free_ip,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *NodeEntry) Reset() {
 	*x = NodeEntry{}
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[10]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1106,7 +1286,7 @@ func (x *NodeEntry) String() string {
 func (*NodeEntry) ProtoMessage() {}
 
 func (x *NodeEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[10]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1119,7 +1299,7 @@ func (x *NodeEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeEntry.ProtoReflect.Descriptor instead.
 func (*NodeEntry) Descriptor() ([]byte, []int) {
-	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{10}
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *NodeEntry) GetNodeId() []byte {
@@ -1164,6 +1344,25 @@ func (x *NodeEntry) GetDnsWithdrawn() bool {
 	return false
 }
 
+func (x *NodeEntry) GetSlot() uint32 {
+	if x != nil {
+		return x.Slot
+	}
+	return 0
+}
+
+func (x *NodeEntry) GetFreeIp() []byte {
+	if x != nil {
+		return x.FreeIp
+	}
+	return nil
+}
+
+// primary is the address advertised to hostname clients. fallback is advertised
+// only while the primary is withdrawn or revoked or, on a node in local mode, the
+// node's own view marks the primary down (contract 8a.2 Target, 8a.5), and may be
+// empty.
+//
 // location_bitmap is indexed by location wire id (R1): bit i of byte i/8.
 type Pair struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
@@ -1177,7 +1376,7 @@ type Pair struct {
 
 func (x *Pair) Reset() {
 	*x = Pair{}
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[11]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1189,7 +1388,7 @@ func (x *Pair) String() string {
 func (*Pair) ProtoMessage() {}
 
 func (x *Pair) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[11]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1202,7 +1401,7 @@ func (x *Pair) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Pair.ProtoReflect.Descriptor instead.
 func (*Pair) Descriptor() ([]byte, []int) {
-	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{11}
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *Pair) GetPairId() []byte {
@@ -1240,13 +1439,16 @@ type CatalogRef struct {
 	Tables          []*TableRef            `protobuf:"bytes,3,rep,name=tables,proto3" json:"tables,omitempty"`
 	Locations       []*LocationEntry       `protobuf:"bytes,4,rep,name=locations,proto3" json:"locations,omitempty"`
 	SysnamesVersion uint32                 `protobuf:"varint,5,opt,name=sysnames_version,json=sysnamesVersion,proto3" json:"sysnames_version,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// The Safe Search and YouTube host names with their restrict target, at most 2,000
+	// (wire.MaxCatalogRewrites), so the rewrite table needs no file (p6-catalog 4).
+	Rewrites      []*RewriteRow `protobuf:"bytes,6,rep,name=rewrites,proto3" json:"rewrites,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CatalogRef) Reset() {
 	*x = CatalogRef{}
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[12]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1258,7 +1460,7 @@ func (x *CatalogRef) String() string {
 func (*CatalogRef) ProtoMessage() {}
 
 func (x *CatalogRef) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[12]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1271,7 +1473,7 @@ func (x *CatalogRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CatalogRef.ProtoReflect.Descriptor instead.
 func (*CatalogRef) Descriptor() ([]byte, []int) {
-	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{12}
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *CatalogRef) GetCatalogVersion() uint64 {
@@ -1309,6 +1511,75 @@ func (x *CatalogRef) GetSysnamesVersion() uint32 {
 	return 0
 }
 
+func (x *CatalogRef) GetRewrites() []*RewriteRow {
+	if x != nil {
+		return x.Rewrites
+	}
+	return nil
+}
+
+// One rewrite: the canonical wire name of a host and the canonical wire name of the
+// target it is answered as. The target is one of wire.RewriteTargets.
+type RewriteRow struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          []byte                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Target        []byte                 `protobuf:"bytes,2,opt,name=target,proto3" json:"target,omitempty"`
+	Kind          RewriteKind            `protobuf:"varint,3,opt,name=kind,proto3,enum=ctrlz.policy.v1.RewriteKind" json:"kind,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RewriteRow) Reset() {
+	*x = RewriteRow{}
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RewriteRow) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RewriteRow) ProtoMessage() {}
+
+func (x *RewriteRow) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RewriteRow.ProtoReflect.Descriptor instead.
+func (*RewriteRow) Descriptor() ([]byte, []int) {
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *RewriteRow) GetName() []byte {
+	if x != nil {
+		return x.Name
+	}
+	return nil
+}
+
+func (x *RewriteRow) GetTarget() []byte {
+	if x != nil {
+		return x.Target
+	}
+	return nil
+}
+
+func (x *RewriteRow) GetKind() RewriteKind {
+	if x != nil {
+		return x.Kind
+	}
+	return RewriteKind_REWRITE_KIND_UNSPECIFIED
+}
+
 // wire_id for a filter table is (filter_id << 16) | mode_wire. That packing is
 // an implementation decision of this module: the contract gives TableRef one
 // u32 and FLTS records carry (filter_id, mode_wire), so the pair has to fit.
@@ -1324,7 +1595,7 @@ type TableRef struct {
 
 func (x *TableRef) Reset() {
 	*x = TableRef{}
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[13]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1336,7 +1607,7 @@ func (x *TableRef) String() string {
 func (*TableRef) ProtoMessage() {}
 
 func (x *TableRef) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[13]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1349,7 +1620,7 @@ func (x *TableRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TableRef.ProtoReflect.Descriptor instead.
 func (*TableRef) Descriptor() ([]byte, []int) {
-	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{13}
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *TableRef) GetWireId() uint32 {
@@ -1392,7 +1663,7 @@ type LocationEntry struct {
 
 func (x *LocationEntry) Reset() {
 	*x = LocationEntry{}
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[14]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1404,7 +1675,7 @@ func (x *LocationEntry) String() string {
 func (*LocationEntry) ProtoMessage() {}
 
 func (x *LocationEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[14]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1417,7 +1688,7 @@ func (x *LocationEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LocationEntry.ProtoReflect.Descriptor instead.
 func (*LocationEntry) Descriptor() ([]byte, []int) {
-	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{14}
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *LocationEntry) GetWireId() uint32 {
@@ -1449,19 +1720,25 @@ func (x *LocationEntry) GetLabel() string {
 }
 
 type BlockPage struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Title         string                 `protobuf:"bytes,1,opt,name=title,proto3" json:"title,omitempty"`
-	Message       string                 `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"`
-	LogoHash      []byte                 `protobuf:"bytes,3,opt,name=logo_hash,json=logoHash,proto3" json:"logo_hash,omitempty"`
-	UnblockMode   UnblockMode            `protobuf:"varint,4,opt,name=unblock_mode,json=unblockMode,proto3,enum=ctrlz.policy.v1.UnblockMode" json:"unblock_mode,omitempty"`
-	UnblockUrl    string                 `protobuf:"bytes,5,opt,name=unblock_url,json=unblockUrl,proto3" json:"unblock_url,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Title       string                 `protobuf:"bytes,1,opt,name=title,proto3" json:"title,omitempty"`
+	Message     string                 `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"`
+	LogoHash    []byte                 `protobuf:"bytes,3,opt,name=logo_hash,json=logoHash,proto3" json:"logo_hash,omitempty"`
+	UnblockMode UnblockMode            `protobuf:"varint,4,opt,name=unblock_mode,json=unblockMode,proto3,enum=ctrlz.policy.v1.UnblockMode" json:"unblock_mode,omitempty"`
+	UnblockUrl  string                 `protobuf:"bytes,5,opt,name=unblock_url,json=unblockUrl,proto3" json:"unblock_url,omitempty"`
+	// PNG bytes of the logo, at most 256 KiB; logo_hash is their SHA-256. Both or
+	// neither (P4b 3.4). The node serves the page from this blob alone.
+	Logo []byte `protobuf:"bytes,6,opt,name=logo,proto3" json:"logo,omitempty"`
+	// The profile the page belongs to (16 bytes). The node knows no profile id of its
+	// own and an unblock request needs one (P4b 3.4).
+	ProfileId     []byte `protobuf:"bytes,7,opt,name=profile_id,json=profileId,proto3" json:"profile_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *BlockPage) Reset() {
 	*x = BlockPage{}
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[15]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1473,7 +1750,7 @@ func (x *BlockPage) String() string {
 func (*BlockPage) ProtoMessage() {}
 
 func (x *BlockPage) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[15]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1486,7 +1763,7 @@ func (x *BlockPage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BlockPage.ProtoReflect.Descriptor instead.
 func (*BlockPage) Descriptor() ([]byte, []int) {
-	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{15}
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *BlockPage) GetTitle() string {
@@ -1524,6 +1801,20 @@ func (x *BlockPage) GetUnblockUrl() string {
 	return ""
 }
 
+func (x *BlockPage) GetLogo() []byte {
+	if x != nil {
+		return x.Logo
+	}
+	return nil
+}
+
+func (x *BlockPage) GetProfileId() []byte {
+	if x != nil {
+		return x.ProfileId
+	}
+	return nil
+}
+
 type Revocation struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RevSeq        uint64                 `protobuf:"varint,1,opt,name=rev_seq,json=revSeq,proto3" json:"rev_seq,omitempty"`
@@ -1537,7 +1828,7 @@ type Revocation struct {
 
 func (x *Revocation) Reset() {
 	*x = Revocation{}
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[16]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1549,7 +1840,7 @@ func (x *Revocation) String() string {
 func (*Revocation) ProtoMessage() {}
 
 func (x *Revocation) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[16]
+	mi := &file_ctrlz_policy_v1_policy_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1562,7 +1853,7 @@ func (x *Revocation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Revocation.ProtoReflect.Descriptor instead.
 func (*Revocation) Descriptor() ([]byte, []int) {
-	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{16}
+	return file_ctrlz_policy_v1_policy_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *Revocation) GetRevSeq() uint64 {
@@ -1604,7 +1895,7 @@ var File_ctrlz_policy_v1_policy_proto protoreflect.FileDescriptor
 
 const file_ctrlz_policy_v1_policy_proto_rawDesc = "" +
 	"\n" +
-	"\x1cctrlz/policy/v1/policy.proto\x12\x0fctrlz.policy.v1\x1a\x1cctrlz/common/v1/common.proto\"\xc1\x04\n" +
+	"\x1cctrlz/policy/v1/policy.proto\x12\x0fctrlz.policy.v1\x1a\x1cctrlz/common/v1/common.proto\"\xf6\x04\n" +
 	"\vConfigEntry\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x121\n" +
 	"\x05class\x18\x02 \x01(\x0e2\x1b.ctrlz.common.v1.EntryClassR\x05class\x12\x1b\n" +
@@ -1623,11 +1914,16 @@ const file_ctrlz_policy_v1_policy_proto_rawDesc = "" +
 	"\n" +
 	"pair_table\x18\v \x01(\v2\x1a.ctrlz.policy.v1.PairTableR\tpairTable\x125\n" +
 	"\acatalog\x18\f \x01(\v2\x1b.ctrlz.policy.v1.CatalogRefR\acatalog\x12$\n" +
-	"\x0emin_blob_major\x18\r \x01(\rR\fminBlobMajor\"`\n" +
+	"\x0emin_blob_major\x18\r \x01(\rR\fminBlobMajor\x123\n" +
+	"\bfree_dns\x18\x0e \x01(\v2\x18.ctrlz.policy.v1.FreeDnsR\afreeDns\"O\n" +
+	"\aFreeDns\x12\x18\n" +
+	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x10\n" +
+	"\x03qps\x18\x02 \x01(\rR\x03qps\x12\x18\n" +
+	"\aversion\x18\x03 \x01(\x04R\aversion\"`\n" +
 	"\aBlobRef\x12\x12\n" +
 	"\x04hash\x18\x01 \x01(\fR\x04hash\x12\x12\n" +
 	"\x04size\x18\x02 \x01(\x04R\x04size\x12-\n" +
-	"\x04kind\x18\x03 \x01(\x0e2\x19.ctrlz.policy.v1.BlobKindR\x04kind\"\xf7\x05\n" +
+	"\x04kind\x18\x03 \x01(\x0e2\x19.ctrlz.policy.v1.BlobKindR\x04kind\"\x9a\x06\n" +
 	"\x0eEndpointRecord\x12\x1f\n" +
 	"\vendpoint_id\x18\x01 \x01(\fR\n" +
 	"endpointId\x12\x19\n" +
@@ -1652,7 +1948,8 @@ const file_ctrlz_policy_v1_policy_proto_rawDesc = "" +
 	"authorized\x12\x1d\n" +
 	"\n" +
 	"client_cap\x18\x10 \x01(\rR\tclientCap\x12\x1b\n" +
-	"\tgrant_cap\x18\x11 \x01(\rR\bgrantCap\"\xd9\x01\n" +
+	"\tgrant_cap\x18\x11 \x01(\rR\bgrantCap\x12!\n" +
+	"\faccount_hash\x18\x12 \x01(\fR\vaccountHash\"\x9b\x02\n" +
 	"\vStackRecord\x12#\n" +
 	"\rprofile1_hash\x18\x01 \x01(\fR\fprofile1Hash\x12#\n" +
 	"\rprofile2_hash\x18\x02 \x01(\fR\fprofile2Hash\x12%\n" +
@@ -1660,7 +1957,11 @@ const file_ctrlz_policy_v1_policy_proto_rawDesc = "" +
 	"\tmax_depth\x18\x04 \x01(\rR\bmaxDepth\x12 \n" +
 	"\fhas_dest_geo\x18\x05 \x01(\bR\n" +
 	"hasDestGeo\x12\x1a\n" +
-	"\bexplicit\x18\x06 \x01(\bR\bexplicit\"\xd7\x01\n" +
+	"\bexplicit\x18\x06 \x01(\bR\bexplicit\x12\x1f\n" +
+	"\vprofile1_id\x18\a \x01(\fR\n" +
+	"profile1Id\x12\x1f\n" +
+	"\vprofile2_id\x18\b \x01(\fR\n" +
+	"profile2Id\"\xd7\x01\n" +
 	"\x0eScheduleRecord\x12\x12\n" +
 	"\x04zone\x18\x01 \x01(\tR\x04zone\x12\x1f\n" +
 	"\vbase_offset\x18\x02 \x01(\x05R\n" +
@@ -1692,7 +1993,7 @@ const file_ctrlz_policy_v1_policy_proto_rawDesc = "" +
 	"expires_at\x18\x02 \x01(\x03R\texpiresAt\x12$\n" +
 	"\x0eglobal_pair_id\x18\x03 \x01(\fR\fglobalPairId\x120\n" +
 	"\x05nodes\x18\x04 \x03(\v2\x1a.ctrlz.policy.v1.NodeEntryR\x05nodes\x12+\n" +
-	"\x05pairs\x18\x05 \x03(\v2\x15.ctrlz.policy.v1.PairR\x05pairs\"\xc1\x01\n" +
+	"\x05pairs\x18\x05 \x03(\v2\x15.ctrlz.policy.v1.PairR\x05pairs\"\xee\x01\n" +
 	"\tNodeEntry\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\fR\x06nodeId\x12\x15\n" +
 	"\x06dns_ip\x18\x02 \x01(\fR\x05dnsIp\x12\x19\n" +
@@ -1700,19 +2001,27 @@ const file_ctrlz_policy_v1_policy_proto_rawDesc = "" +
 	"\vspki_sha256\x18\x04 \x01(\fR\n" +
 	"spkiSha256\x12#\n" +
 	"\rproxy_blocked\x18\x05 \x01(\bR\fproxyBlocked\x12#\n" +
-	"\rdns_withdrawn\x18\x06 \x01(\bR\fdnsWithdrawn\"~\n" +
+	"\rdns_withdrawn\x18\x06 \x01(\bR\fdnsWithdrawn\x12\x12\n" +
+	"\x04slot\x18\a \x01(\rR\x04slot\x12\x17\n" +
+	"\afree_ip\x18\b \x01(\fR\x06freeIp\"~\n" +
 	"\x04Pair\x12\x17\n" +
 	"\apair_id\x18\x01 \x01(\fR\x06pairId\x12\x18\n" +
 	"\aprimary\x18\x02 \x01(\fR\aprimary\x12\x1a\n" +
 	"\bfallback\x18\x03 \x01(\fR\bfallback\x12'\n" +
-	"\x0flocation_bitmap\x18\x04 \x01(\fR\x0elocationBitmap\"\xe3\x01\n" +
+	"\x0flocation_bitmap\x18\x04 \x01(\fR\x0elocationBitmap\"\x9c\x02\n" +
 	"\n" +
 	"CatalogRef\x12'\n" +
 	"\x0fcatalog_version\x18\x01 \x01(\x04R\x0ecatalogVersion\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\fR\x03key\x121\n" +
 	"\x06tables\x18\x03 \x03(\v2\x19.ctrlz.policy.v1.TableRefR\x06tables\x12<\n" +
 	"\tlocations\x18\x04 \x03(\v2\x1e.ctrlz.policy.v1.LocationEntryR\tlocations\x12)\n" +
-	"\x10sysnames_version\x18\x05 \x01(\rR\x0fsysnamesVersion\"{\n" +
+	"\x10sysnames_version\x18\x05 \x01(\rR\x0fsysnamesVersion\x127\n" +
+	"\brewrites\x18\x06 \x03(\v2\x1b.ctrlz.policy.v1.RewriteRowR\brewrites\"j\n" +
+	"\n" +
+	"RewriteRow\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\fR\x04name\x12\x16\n" +
+	"\x06target\x18\x02 \x01(\fR\x06target\x120\n" +
+	"\x04kind\x18\x03 \x01(\x0e2\x1c.ctrlz.policy.v1.RewriteKindR\x04kind\"{\n" +
 	"\bTableRef\x12\x17\n" +
 	"\awire_id\x18\x01 \x01(\rR\x06wireId\x12.\n" +
 	"\x04kind\x18\x02 \x01(\x0e2\x1a.ctrlz.policy.v1.TableKindR\x04kind\x12\x12\n" +
@@ -1722,14 +2031,17 @@ const file_ctrlz_policy_v1_policy_proto_rawDesc = "" +
 	"\awire_id\x18\x01 \x01(\rR\x06wireId\x12\x18\n" +
 	"\acountry\x18\x02 \x01(\tR\acountry\x12\x12\n" +
 	"\x04city\x18\x03 \x01(\tR\x04city\x12\x14\n" +
-	"\x05label\x18\x04 \x01(\tR\x05label\"\xba\x01\n" +
+	"\x05label\x18\x04 \x01(\tR\x05label\"\xed\x01\n" +
 	"\tBlockPage\x12\x14\n" +
 	"\x05title\x18\x01 \x01(\tR\x05title\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\x12\x1b\n" +
 	"\tlogo_hash\x18\x03 \x01(\fR\blogoHash\x12?\n" +
 	"\funblock_mode\x18\x04 \x01(\x0e2\x1c.ctrlz.policy.v1.UnblockModeR\vunblockMode\x12\x1f\n" +
 	"\vunblock_url\x18\x05 \x01(\tR\n" +
-	"unblockUrl\"\xa8\x01\n" +
+	"unblockUrl\x12\x12\n" +
+	"\x04logo\x18\x06 \x01(\fR\x04logo\x12\x1d\n" +
+	"\n" +
+	"profile_id\x18\a \x01(\fR\tprofileId\"\xa8\x01\n" +
 	"\n" +
 	"Revocation\x12\x17\n" +
 	"\arev_seq\x18\x01 \x01(\x04R\x06revSeq\x123\n" +
@@ -1741,12 +2053,17 @@ const file_ctrlz_policy_v1_policy_proto_rawDesc = "" +
 	"\bBlobKind\x12\x19\n" +
 	"\x15BLOB_KIND_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11BLOB_KIND_PROFILE\x10\x01\x12\x18\n" +
-	"\x14BLOB_KIND_BLOCK_PAGE\x10\x02*o\n" +
+	"\x14BLOB_KIND_BLOCK_PAGE\x10\x02*\x8b\x01\n" +
 	"\tTableKind\x12\x1a\n" +
 	"\x16TABLE_KIND_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11TABLE_KIND_FILTER\x10\x01\x12\x16\n" +
 	"\x12TABLE_KIND_SERVICE\x10\x02\x12\x17\n" +
-	"\x13TABLE_KIND_CATEGORY\x10\x03*r\n" +
+	"\x13TABLE_KIND_CATEGORY\x10\x03\x12\x1a\n" +
+	"\x16TABLE_KIND_NO_REDIRECT\x10\x04*c\n" +
+	"\vRewriteKind\x12\x1c\n" +
+	"\x18REWRITE_KIND_UNSPECIFIED\x10\x00\x12\x1c\n" +
+	"\x18REWRITE_KIND_SAFE_SEARCH\x10\x01\x12\x18\n" +
+	"\x14REWRITE_KIND_YOUTUBE\x10\x02*r\n" +
 	"\vUnblockMode\x12\x1c\n" +
 	"\x18UNBLOCK_MODE_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11UNBLOCK_MODE_NONE\x10\x01\x12\x18\n" +
@@ -1770,67 +2087,73 @@ func file_ctrlz_policy_v1_policy_proto_rawDescGZIP() []byte {
 	return file_ctrlz_policy_v1_policy_proto_rawDescData
 }
 
-var file_ctrlz_policy_v1_policy_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_ctrlz_policy_v1_policy_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
+var file_ctrlz_policy_v1_policy_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
+var file_ctrlz_policy_v1_policy_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
 var file_ctrlz_policy_v1_policy_proto_goTypes = []any{
 	(BlobKind)(0),            // 0: ctrlz.policy.v1.BlobKind
 	(TableKind)(0),           // 1: ctrlz.policy.v1.TableKind
-	(UnblockMode)(0),         // 2: ctrlz.policy.v1.UnblockMode
-	(RevocationKind)(0),      // 3: ctrlz.policy.v1.RevocationKind
-	(*ConfigEntry)(nil),      // 4: ctrlz.policy.v1.ConfigEntry
-	(*BlobRef)(nil),          // 5: ctrlz.policy.v1.BlobRef
-	(*EndpointRecord)(nil),   // 6: ctrlz.policy.v1.EndpointRecord
-	(*StackRecord)(nil),      // 7: ctrlz.policy.v1.StackRecord
-	(*ScheduleRecord)(nil),   // 8: ctrlz.policy.v1.ScheduleRecord
-	(*OffsetTransition)(nil), // 9: ctrlz.policy.v1.OffsetTransition
-	(*WindowRecord)(nil),     // 10: ctrlz.policy.v1.WindowRecord
-	(*ClientRecord)(nil),     // 11: ctrlz.policy.v1.ClientRecord
-	(*ClaimRecord)(nil),      // 12: ctrlz.policy.v1.ClaimRecord
-	(*PairTable)(nil),        // 13: ctrlz.policy.v1.PairTable
-	(*NodeEntry)(nil),        // 14: ctrlz.policy.v1.NodeEntry
-	(*Pair)(nil),             // 15: ctrlz.policy.v1.Pair
-	(*CatalogRef)(nil),       // 16: ctrlz.policy.v1.CatalogRef
-	(*TableRef)(nil),         // 17: ctrlz.policy.v1.TableRef
-	(*LocationEntry)(nil),    // 18: ctrlz.policy.v1.LocationEntry
-	(*BlockPage)(nil),        // 19: ctrlz.policy.v1.BlockPage
-	(*Revocation)(nil),       // 20: ctrlz.policy.v1.Revocation
-	(v1.EntryClass)(0),       // 21: ctrlz.common.v1.EntryClass
-	(v1.AdminState)(0),       // 22: ctrlz.common.v1.AdminState
-	(v1.AnalyticsLevel)(0),   // 23: ctrlz.common.v1.AnalyticsLevel
-	(*v1.Prefix)(nil),        // 24: ctrlz.common.v1.Prefix
+	(RewriteKind)(0),         // 2: ctrlz.policy.v1.RewriteKind
+	(UnblockMode)(0),         // 3: ctrlz.policy.v1.UnblockMode
+	(RevocationKind)(0),      // 4: ctrlz.policy.v1.RevocationKind
+	(*ConfigEntry)(nil),      // 5: ctrlz.policy.v1.ConfigEntry
+	(*FreeDns)(nil),          // 6: ctrlz.policy.v1.FreeDns
+	(*BlobRef)(nil),          // 7: ctrlz.policy.v1.BlobRef
+	(*EndpointRecord)(nil),   // 8: ctrlz.policy.v1.EndpointRecord
+	(*StackRecord)(nil),      // 9: ctrlz.policy.v1.StackRecord
+	(*ScheduleRecord)(nil),   // 10: ctrlz.policy.v1.ScheduleRecord
+	(*OffsetTransition)(nil), // 11: ctrlz.policy.v1.OffsetTransition
+	(*WindowRecord)(nil),     // 12: ctrlz.policy.v1.WindowRecord
+	(*ClientRecord)(nil),     // 13: ctrlz.policy.v1.ClientRecord
+	(*ClaimRecord)(nil),      // 14: ctrlz.policy.v1.ClaimRecord
+	(*PairTable)(nil),        // 15: ctrlz.policy.v1.PairTable
+	(*NodeEntry)(nil),        // 16: ctrlz.policy.v1.NodeEntry
+	(*Pair)(nil),             // 17: ctrlz.policy.v1.Pair
+	(*CatalogRef)(nil),       // 18: ctrlz.policy.v1.CatalogRef
+	(*RewriteRow)(nil),       // 19: ctrlz.policy.v1.RewriteRow
+	(*TableRef)(nil),         // 20: ctrlz.policy.v1.TableRef
+	(*LocationEntry)(nil),    // 21: ctrlz.policy.v1.LocationEntry
+	(*BlockPage)(nil),        // 22: ctrlz.policy.v1.BlockPage
+	(*Revocation)(nil),       // 23: ctrlz.policy.v1.Revocation
+	(v1.EntryClass)(0),       // 24: ctrlz.common.v1.EntryClass
+	(v1.AdminState)(0),       // 25: ctrlz.common.v1.AdminState
+	(v1.AnalyticsLevel)(0),   // 26: ctrlz.common.v1.AnalyticsLevel
+	(*v1.Prefix)(nil),        // 27: ctrlz.common.v1.Prefix
 }
 var file_ctrlz_policy_v1_policy_proto_depIdxs = []int32{
-	21, // 0: ctrlz.policy.v1.ConfigEntry.class:type_name -> ctrlz.common.v1.EntryClass
-	5,  // 1: ctrlz.policy.v1.ConfigEntry.put_blobs:type_name -> ctrlz.policy.v1.BlobRef
-	6,  // 2: ctrlz.policy.v1.ConfigEntry.put_endpoints:type_name -> ctrlz.policy.v1.EndpointRecord
-	12, // 3: ctrlz.policy.v1.ConfigEntry.put_claims:type_name -> ctrlz.policy.v1.ClaimRecord
-	13, // 4: ctrlz.policy.v1.ConfigEntry.pair_table:type_name -> ctrlz.policy.v1.PairTable
-	16, // 5: ctrlz.policy.v1.ConfigEntry.catalog:type_name -> ctrlz.policy.v1.CatalogRef
-	0,  // 6: ctrlz.policy.v1.BlobRef.kind:type_name -> ctrlz.policy.v1.BlobKind
-	22, // 7: ctrlz.policy.v1.EndpointRecord.admin_state:type_name -> ctrlz.common.v1.AdminState
-	23, // 8: ctrlz.policy.v1.EndpointRecord.analytics_level:type_name -> ctrlz.common.v1.AnalyticsLevel
-	7,  // 9: ctrlz.policy.v1.EndpointRecord.base:type_name -> ctrlz.policy.v1.StackRecord
-	8,  // 10: ctrlz.policy.v1.EndpointRecord.schedule:type_name -> ctrlz.policy.v1.ScheduleRecord
-	11, // 11: ctrlz.policy.v1.EndpointRecord.clients:type_name -> ctrlz.policy.v1.ClientRecord
-	24, // 12: ctrlz.policy.v1.EndpointRecord.authorized:type_name -> ctrlz.common.v1.Prefix
-	9,  // 13: ctrlz.policy.v1.ScheduleRecord.transitions:type_name -> ctrlz.policy.v1.OffsetTransition
-	10, // 14: ctrlz.policy.v1.ScheduleRecord.windows:type_name -> ctrlz.policy.v1.WindowRecord
-	7,  // 15: ctrlz.policy.v1.WindowRecord.stack:type_name -> ctrlz.policy.v1.StackRecord
-	7,  // 16: ctrlz.policy.v1.ClientRecord.stack:type_name -> ctrlz.policy.v1.StackRecord
-	23, // 17: ctrlz.policy.v1.ClientRecord.analytics_override:type_name -> ctrlz.common.v1.AnalyticsLevel
-	24, // 18: ctrlz.policy.v1.ClaimRecord.prefix:type_name -> ctrlz.common.v1.Prefix
-	14, // 19: ctrlz.policy.v1.PairTable.nodes:type_name -> ctrlz.policy.v1.NodeEntry
-	15, // 20: ctrlz.policy.v1.PairTable.pairs:type_name -> ctrlz.policy.v1.Pair
-	17, // 21: ctrlz.policy.v1.CatalogRef.tables:type_name -> ctrlz.policy.v1.TableRef
-	18, // 22: ctrlz.policy.v1.CatalogRef.locations:type_name -> ctrlz.policy.v1.LocationEntry
-	1,  // 23: ctrlz.policy.v1.TableRef.kind:type_name -> ctrlz.policy.v1.TableKind
-	2,  // 24: ctrlz.policy.v1.BlockPage.unblock_mode:type_name -> ctrlz.policy.v1.UnblockMode
-	3,  // 25: ctrlz.policy.v1.Revocation.kind:type_name -> ctrlz.policy.v1.RevocationKind
-	26, // [26:26] is the sub-list for method output_type
-	26, // [26:26] is the sub-list for method input_type
-	26, // [26:26] is the sub-list for extension type_name
-	26, // [26:26] is the sub-list for extension extendee
-	0,  // [0:26] is the sub-list for field type_name
+	24, // 0: ctrlz.policy.v1.ConfigEntry.class:type_name -> ctrlz.common.v1.EntryClass
+	7,  // 1: ctrlz.policy.v1.ConfigEntry.put_blobs:type_name -> ctrlz.policy.v1.BlobRef
+	8,  // 2: ctrlz.policy.v1.ConfigEntry.put_endpoints:type_name -> ctrlz.policy.v1.EndpointRecord
+	14, // 3: ctrlz.policy.v1.ConfigEntry.put_claims:type_name -> ctrlz.policy.v1.ClaimRecord
+	15, // 4: ctrlz.policy.v1.ConfigEntry.pair_table:type_name -> ctrlz.policy.v1.PairTable
+	18, // 5: ctrlz.policy.v1.ConfigEntry.catalog:type_name -> ctrlz.policy.v1.CatalogRef
+	6,  // 6: ctrlz.policy.v1.ConfigEntry.free_dns:type_name -> ctrlz.policy.v1.FreeDns
+	0,  // 7: ctrlz.policy.v1.BlobRef.kind:type_name -> ctrlz.policy.v1.BlobKind
+	25, // 8: ctrlz.policy.v1.EndpointRecord.admin_state:type_name -> ctrlz.common.v1.AdminState
+	26, // 9: ctrlz.policy.v1.EndpointRecord.analytics_level:type_name -> ctrlz.common.v1.AnalyticsLevel
+	9,  // 10: ctrlz.policy.v1.EndpointRecord.base:type_name -> ctrlz.policy.v1.StackRecord
+	10, // 11: ctrlz.policy.v1.EndpointRecord.schedule:type_name -> ctrlz.policy.v1.ScheduleRecord
+	13, // 12: ctrlz.policy.v1.EndpointRecord.clients:type_name -> ctrlz.policy.v1.ClientRecord
+	27, // 13: ctrlz.policy.v1.EndpointRecord.authorized:type_name -> ctrlz.common.v1.Prefix
+	11, // 14: ctrlz.policy.v1.ScheduleRecord.transitions:type_name -> ctrlz.policy.v1.OffsetTransition
+	12, // 15: ctrlz.policy.v1.ScheduleRecord.windows:type_name -> ctrlz.policy.v1.WindowRecord
+	9,  // 16: ctrlz.policy.v1.WindowRecord.stack:type_name -> ctrlz.policy.v1.StackRecord
+	9,  // 17: ctrlz.policy.v1.ClientRecord.stack:type_name -> ctrlz.policy.v1.StackRecord
+	26, // 18: ctrlz.policy.v1.ClientRecord.analytics_override:type_name -> ctrlz.common.v1.AnalyticsLevel
+	27, // 19: ctrlz.policy.v1.ClaimRecord.prefix:type_name -> ctrlz.common.v1.Prefix
+	16, // 20: ctrlz.policy.v1.PairTable.nodes:type_name -> ctrlz.policy.v1.NodeEntry
+	17, // 21: ctrlz.policy.v1.PairTable.pairs:type_name -> ctrlz.policy.v1.Pair
+	20, // 22: ctrlz.policy.v1.CatalogRef.tables:type_name -> ctrlz.policy.v1.TableRef
+	21, // 23: ctrlz.policy.v1.CatalogRef.locations:type_name -> ctrlz.policy.v1.LocationEntry
+	19, // 24: ctrlz.policy.v1.CatalogRef.rewrites:type_name -> ctrlz.policy.v1.RewriteRow
+	2,  // 25: ctrlz.policy.v1.RewriteRow.kind:type_name -> ctrlz.policy.v1.RewriteKind
+	1,  // 26: ctrlz.policy.v1.TableRef.kind:type_name -> ctrlz.policy.v1.TableKind
+	3,  // 27: ctrlz.policy.v1.BlockPage.unblock_mode:type_name -> ctrlz.policy.v1.UnblockMode
+	4,  // 28: ctrlz.policy.v1.Revocation.kind:type_name -> ctrlz.policy.v1.RevocationKind
+	29, // [29:29] is the sub-list for method output_type
+	29, // [29:29] is the sub-list for method input_type
+	29, // [29:29] is the sub-list for extension type_name
+	29, // [29:29] is the sub-list for extension extendee
+	0,  // [0:29] is the sub-list for field type_name
 }
 
 func init() { file_ctrlz_policy_v1_policy_proto_init() }
@@ -1843,8 +2166,8 @@ func file_ctrlz_policy_v1_policy_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_ctrlz_policy_v1_policy_proto_rawDesc), len(file_ctrlz_policy_v1_policy_proto_rawDesc)),
-			NumEnums:      4,
-			NumMessages:   17,
+			NumEnums:      5,
+			NumMessages:   19,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

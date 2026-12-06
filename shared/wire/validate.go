@@ -59,7 +59,7 @@ func validAnalytics(a commonv1.AnalyticsLevel) bool {
 }
 
 func validProtocol(p commonv1.Protocol) bool {
-	return p >= commonv1.Protocol_PROTOCOL_UDP && p <= commonv1.Protocol_PROTOCOL_DOQ
+	return p >= commonv1.Protocol_PROTOCOL_UDP && p <= commonv1.Protocol_PROTOCOL_DOH3
 }
 
 // ValidateStack checks a StackRecord. Profile 2 is optional.
@@ -83,6 +83,22 @@ func ValidateStack(s *policyv1.StackRecord) error {
 	}
 	if s.MaxDepth > 127 {
 		return bad(reason.BadEnum, w, "max_depth %d", s.MaxDepth)
+	}
+	// The profile ids of P5 (p5-analytics 3.2 item 1): empty (a record the compiler wrote
+	// before P5, or a slot with no profile) or 16 bytes, and only beside the hash of the
+	// same slot, so an id never names a profile the stack does not hold.
+	if len(s.Profile1Id) != 0 {
+		if err := lenIs(w, "profile1_id", s.Profile1Id, 16); err != nil {
+			return err
+		}
+	}
+	if len(s.Profile2Id) != 0 {
+		if len(s.Profile2Hash) == 0 {
+			return bad(reason.BadSection, w, "profile2_id without profile2_hash")
+		}
+		if err := lenIs(w, "profile2_id", s.Profile2Id, 16); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -150,6 +166,13 @@ func ValidateEndpoint(e *policyv1.EndpointRecord) error {
 	if err := ValidateSchedule(e.Schedule); err != nil {
 		return err
 	}
+	// account_hash is empty from a compiler that predates P4b and 16 bytes after it
+	// (P4b 3.4); a node reads an empty one as the Endpoint's own id.
+	if len(e.AccountHash) != 0 {
+		if err := lenIs(w, "account_hash", e.AccountHash, 16); err != nil {
+			return err
+		}
+	}
 	if len(e.Clients) > MaxClientsPerEP || len(e.Authorized) > MaxAuthorizedIPs {
 		return bad(reason.SizeCap, w, "too many clients or authorized prefixes")
 	}
@@ -198,89 +221,6 @@ func ValidateClaim(c *policyv1.ClaimRecord) error {
 }
 
 func validIP(b []byte) bool { return len(b) == 4 || len(b) == 16 }
-
-// ValidatePairTable checks a PairTable.
-func ValidatePairTable(p *policyv1.PairTable) error {
-	const w = "pair_table"
-	if p == nil {
-		return nil
-	}
-	if len(p.Nodes) > MaxNodes || len(p.Pairs) > MaxNodes*MaxNodes {
-		return bad(reason.SizeCap, w, "too many nodes or pairs")
-	}
-	if err := lenIs(w, "global_pair_id", p.GlobalPairId, 16); err != nil {
-		return err
-	}
-	nodes := map[string]bool{}
-	for _, n := range p.Nodes {
-		if err := lenIs(w, "node_id", n.GetNodeId(), 16); err != nil {
-			return err
-		}
-		if !validIP(n.DnsIp) || !validIP(n.ProxyIp) {
-			return bad(reason.BadSection, w, "node address length")
-		}
-		if err := lenIs(w, "spki_sha256", n.SpkiSha256, 32); err != nil {
-			return err
-		}
-		if nodes[string(n.NodeId)] {
-			return bad(reason.BadSection, w, "duplicate node_id")
-		}
-		nodes[string(n.NodeId)] = true
-	}
-	pairs := map[string]bool{}
-	for _, pr := range p.Pairs {
-		if err := lenIs(w, "pair_id", pr.GetPairId(), 16); err != nil {
-			return err
-		}
-		if pairs[string(pr.PairId)] {
-			return bad(reason.BadSection, w, "duplicate pair_id")
-		}
-		pairs[string(pr.PairId)] = true
-		if !nodes[string(pr.Primary)] || (len(pr.Fallback) != 0 && !nodes[string(pr.Fallback)]) {
-			return bad(reason.IndexRange, w, "pair names a node that is not in the table")
-		}
-		if len(pr.LocationBitmap) > MaxBitmapBytes {
-			return bad(reason.SizeCap, w, "location_bitmap too large")
-		}
-	}
-	return nil
-}
-
-// ValidateCatalog checks a CatalogRef.
-func ValidateCatalog(c *policyv1.CatalogRef) error {
-	const w = "catalog"
-	if c == nil {
-		return nil
-	}
-	if err := lenIs(w, "key", c.Key, 16); err != nil {
-		return err
-	}
-	seen := map[uint32]bool{}
-	for _, t := range c.Tables {
-		if t.Kind < policyv1.TableKind_TABLE_KIND_FILTER || t.Kind > policyv1.TableKind_TABLE_KIND_CATEGORY {
-			return bad(reason.BadEnum, w, "table kind %d", t.Kind)
-		}
-		if err := lenIs(w, "table hash", t.Hash, 32); err != nil {
-			return err
-		}
-		k := t.WireId | uint32(t.Kind)<<30 // wire ids are unique per kind
-		if seen[k] {
-			return bad(reason.BadSection, w, "duplicate table wire_id")
-		}
-		seen[k] = true
-	}
-	locs := map[uint32]bool{}
-	for _, l := range c.Locations {
-		if l.WireId > 0xFFFF || locs[l.WireId] {
-			return bad(reason.BadSection, w, "location wire_id %d", l.WireId)
-		}
-		locs[l.WireId] = true
-		if len(l.Country) != 0 && len(l.Country) != 2 {
-			return bad(reason.BadSection, w, "country must be two letters")
-		}
-	}
-	return nil
-}
 
 // ValidateBlobRef checks a BlobRef against the size cap of its kind.
 func ValidateBlobRef(b *policyv1.BlobRef) error {
@@ -375,6 +315,9 @@ func ValidateEntry(e *policyv1.ConfigEntry) error {
 	if err := ValidatePairTable(e.PairTable); err != nil {
 		return err
 	}
+	if err := ValidateFreeDns(e.FreeDns); err != nil {
+		return err
+	}
 	return ValidateCatalog(e.Catalog)
 }
 
@@ -410,6 +353,9 @@ func ValidateNodeConfig(c *hubv1.NodeConfig) error {
 			return bad(reason.BadSection, w, "address length")
 		}
 	}
+	if err := ValidateFreeAddrs(w, c.FreeBindIp, c.FreeAdvertisedIp, c.DnsBindIp, c.DnsAdvertisedIp, c.ProxyBindIp, c.ProxyAdvertisedIp); err != nil {
+		return err
+	}
 	if len(c.Zones) == 0 || len(c.Zones) > 2 {
 		return bad(reason.BadSection, w, "%d zones, want one or two", len(c.Zones))
 	}
@@ -421,13 +367,20 @@ func ValidateNodeConfig(c *hubv1.NodeConfig) error {
 	if c.Mode < commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE || c.Mode > commonv1.ResolveMode_RESOLVE_MODE_HYBRID {
 		return bad(reason.BadEnum, w, "mode %d", c.Mode)
 	}
-	if len(c.ProofKey) < 16 {
-		return bad(reason.BadSection, w, "proof_key shorter than 16 bytes")
+	if err := validateNodeConfigP4b(c); err != nil {
+		return err
+	}
+	if err := validateNodeConfigP6(c); err != nil {
+		return err
 	}
 	ups := map[string]bool{}
 	for _, u := range c.Upstreams {
 		if err := lenIs(w, "upstream id", u.GetId(), 16); err != nil {
 			return err
+		}
+		// The id of the local Unbound is not an upstream row's (8a.7).
+		if local := LocalUnboundID(); bytes.Equal(u.Id, local[:]) {
+			return bad(reason.BadSection, w, "upstream id is the reserved local Unbound id")
 		}
 		if u.Kind < commonv1.UpstreamKind_UPSTREAM_KIND_UDP || u.Kind > commonv1.UpstreamKind_UPSTREAM_KIND_DOQ {
 			return bad(reason.BadEnum, w, "upstream kind %d", u.Kind)
@@ -465,15 +418,15 @@ func ValidateNodeConfig(c *hubv1.NodeConfig) error {
 	return nil
 }
 
-// Narrowest source prefix a peer may forward, by address family. Section 10.4
-// allows /32, /24 and carrier widths, "chosen after field measurement"; these
-// floors are the widest the contract can mean by carrier, so a peer that is
-// stolen or buggy cannot forward a /0 that lets every source use the proxy for
-// a name. A node with a measured policy passes its own floors to
-// ValidateGrantForwardWidth.
+// Narrowest source prefix a peer may forward, by address family. Since P4b a
+// forwarded source_prefix is always the full address, /32 or /128: the width of a
+// lookup is a rule of the receiver's table and never of the stored key (p4b-proxy
+// 4.1), so a peer that is stolen or buggy cannot forward a wider prefix that lets
+// other sources use the proxy for a name. A caller with another policy passes its
+// own floors to ValidateGrantForwardWidth.
 const (
-	MinGrantBits4 = 16
-	MinGrantBits6 = 32
+	MinGrantBits4 = 32
+	MinGrantBits6 = 128
 )
 
 // ValidateGrantForward checks a peer GrantForward before it is considered,
@@ -558,6 +511,11 @@ func ValidateGrantForwardWidth(g *peerv1.GrantForward, now int64, min4, min6 int
 			return bad(reason.BadName, w, "dial_host_wire is not in folded form")
 		}
 	}
+	if len(g.ClientHash) != 0 {
+		if err := lenIs(w, "client_hash", g.ClientHash, 16); err != nil {
+			return err
+		}
+	}
 	if g.Location > 0xFFFF {
 		return bad(reason.BadEnum, w, "location %d", g.Location)
 	}
@@ -591,6 +549,33 @@ func ValidateQuarantineReport(q *hubv1.QuarantineReport) error {
 	}
 	if len(q.Section) > MaxSectionName {
 		return bad(reason.BadSection, w, "section name too long")
+	}
+	return nil
+}
+
+// ValidateFreeDns checks the free DNS value of an entry or a snapshot (5.2a). A nil
+// value is valid: an entry carries one only when it changes the value in force.
+// qps is at least 1 so that enabled false is the one off state, and version is the
+// settings row's, never 0.
+func ValidateFreeDns(f *policyv1.FreeDns) error {
+	const w = "free_dns"
+	if f == nil {
+		return nil
+	}
+	if f.Qps == 0 || f.Qps > MaxFreeQPS {
+		return bad(reason.BadEnum, w, "qps %d", f.Qps)
+	}
+	if f.Version == 0 {
+		return bad(reason.BadEnum, w, "version 0")
+	}
+	return nil
+}
+
+// ValidateFreeDnsOff checks the hub's message that raises a node's off floor
+// (5.2a, Turning it off fast). The node refuses a version of 0.
+func ValidateFreeDnsOff(m *hubv1.FreeDnsOff) error {
+	if m == nil || m.Version == 0 {
+		return bad(reason.BadEnum, "free_dns_off", "missing or version 0")
 	}
 	return nil
 }

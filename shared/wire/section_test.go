@@ -14,9 +14,12 @@ import (
 // hub, on a message a node sent. A node never reports a failure of these, so
 // they never travel in QuarantineReport.section and may be longer.
 var hubOnlySections = map[string]bool{
-	"proof_observation":     true,
 	"quarantine_report":     true,
 	"block_unblock_request": true,
+	"block_key_request":     true,
+	// The hub validates a node's DomainTestResult; the node never reports its own failure of
+	// it, because the node is the one that builds it.
+	"domain_test_result": true,
 }
 
 // Every section name a decoder or validator on the node side can put in a

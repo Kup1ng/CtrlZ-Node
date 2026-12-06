@@ -81,6 +81,467 @@ func (Scope) EnumDescriptor() ([]byte, []int) {
 	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{0}
 }
 
+// BundleReportState is where one fetch of a signed bundle stands on the node.
+type BundleReportState int32
+
+const (
+	BundleReportState_BUNDLE_REPORT_STATE_UNSPECIFIED BundleReportState = 0
+	BundleReportState_BUNDLE_REPORT_STATE_FETCHING    BundleReportState = 1
+	BundleReportState_BUNDLE_REPORT_STATE_READY       BundleReportState = 2
+	BundleReportState_BUNDLE_REPORT_STATE_FAILED      BundleReportState = 3
+)
+
+// Enum value maps for BundleReportState.
+var (
+	BundleReportState_name = map[int32]string{
+		0: "BUNDLE_REPORT_STATE_UNSPECIFIED",
+		1: "BUNDLE_REPORT_STATE_FETCHING",
+		2: "BUNDLE_REPORT_STATE_READY",
+		3: "BUNDLE_REPORT_STATE_FAILED",
+	}
+	BundleReportState_value = map[string]int32{
+		"BUNDLE_REPORT_STATE_UNSPECIFIED": 0,
+		"BUNDLE_REPORT_STATE_FETCHING":    1,
+		"BUNDLE_REPORT_STATE_READY":       2,
+		"BUNDLE_REPORT_STATE_FAILED":      3,
+	}
+)
+
+func (x BundleReportState) Enum() *BundleReportState {
+	p := new(BundleReportState)
+	*p = x
+	return p
+}
+
+func (x BundleReportState) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (BundleReportState) Descriptor() protoreflect.EnumDescriptor {
+	return file_ctrlz_hub_v1_hub_proto_enumTypes[1].Descriptor()
+}
+
+func (BundleReportState) Type() protoreflect.EnumType {
+	return &file_ctrlz_hub_v1_hub_proto_enumTypes[1]
+}
+
+func (x BundleReportState) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use BundleReportState.Descriptor instead.
+func (BundleReportState) EnumDescriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{1}
+}
+
+// RootZoneState is the state machine of the local root zone (p6-ops 8.3).
+type RootZoneState int32
+
+const (
+	RootZoneState_ROOT_ZONE_STATE_UNSPECIFIED    RootZoneState = 0
+	RootZoneState_ROOT_ZONE_STATE_NONE           RootZoneState = 1
+	RootZoneState_ROOT_ZONE_STATE_FRESH          RootZoneState = 2
+	RootZoneState_ROOT_ZONE_STATE_STALE_ONLINE   RootZoneState = 3
+	RootZoneState_ROOT_ZONE_STATE_STALE_ISOLATED RootZoneState = 4
+)
+
+// Enum value maps for RootZoneState.
+var (
+	RootZoneState_name = map[int32]string{
+		0: "ROOT_ZONE_STATE_UNSPECIFIED",
+		1: "ROOT_ZONE_STATE_NONE",
+		2: "ROOT_ZONE_STATE_FRESH",
+		3: "ROOT_ZONE_STATE_STALE_ONLINE",
+		4: "ROOT_ZONE_STATE_STALE_ISOLATED",
+	}
+	RootZoneState_value = map[string]int32{
+		"ROOT_ZONE_STATE_UNSPECIFIED":    0,
+		"ROOT_ZONE_STATE_NONE":           1,
+		"ROOT_ZONE_STATE_FRESH":          2,
+		"ROOT_ZONE_STATE_STALE_ONLINE":   3,
+		"ROOT_ZONE_STATE_STALE_ISOLATED": 4,
+	}
+)
+
+func (x RootZoneState) Enum() *RootZoneState {
+	p := new(RootZoneState)
+	*p = x
+	return p
+}
+
+func (x RootZoneState) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (RootZoneState) Descriptor() protoreflect.EnumDescriptor {
+	return file_ctrlz_hub_v1_hub_proto_enumTypes[2].Descriptor()
+}
+
+func (RootZoneState) Type() protoreflect.EnumType {
+	return &file_ctrlz_hub_v1_hub_proto_enumTypes[2]
+}
+
+func (x RootZoneState) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use RootZoneState.Descriptor instead.
+func (RootZoneState) EnumDescriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{2}
+}
+
+type XrayConfigStateKind int32
+
+const (
+	XrayConfigStateKind_XRAY_CONFIG_STATE_KIND_UNSPECIFIED XrayConfigStateKind = 0
+	XrayConfigStateKind_XRAY_CONFIG_STATE_KIND_PENDING     XrayConfigStateKind = 1
+	XrayConfigStateKind_XRAY_CONFIG_STATE_KIND_APPLIED     XrayConfigStateKind = 2
+	XrayConfigStateKind_XRAY_CONFIG_STATE_KIND_REFUSED     XrayConfigStateKind = 3
+	XrayConfigStateKind_XRAY_CONFIG_STATE_KIND_LAST_GOOD   XrayConfigStateKind = 4
+)
+
+// Enum value maps for XrayConfigStateKind.
+var (
+	XrayConfigStateKind_name = map[int32]string{
+		0: "XRAY_CONFIG_STATE_KIND_UNSPECIFIED",
+		1: "XRAY_CONFIG_STATE_KIND_PENDING",
+		2: "XRAY_CONFIG_STATE_KIND_APPLIED",
+		3: "XRAY_CONFIG_STATE_KIND_REFUSED",
+		4: "XRAY_CONFIG_STATE_KIND_LAST_GOOD",
+	}
+	XrayConfigStateKind_value = map[string]int32{
+		"XRAY_CONFIG_STATE_KIND_UNSPECIFIED": 0,
+		"XRAY_CONFIG_STATE_KIND_PENDING":     1,
+		"XRAY_CONFIG_STATE_KIND_APPLIED":     2,
+		"XRAY_CONFIG_STATE_KIND_REFUSED":     3,
+		"XRAY_CONFIG_STATE_KIND_LAST_GOOD":   4,
+	}
+)
+
+func (x XrayConfigStateKind) Enum() *XrayConfigStateKind {
+	p := new(XrayConfigStateKind)
+	*p = x
+	return p
+}
+
+func (x XrayConfigStateKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (XrayConfigStateKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_ctrlz_hub_v1_hub_proto_enumTypes[3].Descriptor()
+}
+
+func (XrayConfigStateKind) Type() protoreflect.EnumType {
+	return &file_ctrlz_hub_v1_hub_proto_enumTypes[3]
+}
+
+func (x XrayConfigStateKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use XrayConfigStateKind.Descriptor instead.
+func (XrayConfigStateKind) EnumDescriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{3}
+}
+
+type NodeFault int32
+
+const (
+	NodeFault_NODE_FAULT_UNSPECIFIED       NodeFault = 0
+	NodeFault_NODE_FAULT_NFT_FAILED        NodeFault = 1
+	NodeFault_NODE_FAULT_XRAY_DOWN         NodeFault = 2
+	NodeFault_NODE_FAULT_BLOCK_KEY_MISSING NodeFault = 3
+	NodeFault_NODE_FAULT_GRANTS_FULL       NodeFault = 4
+	// Set while any remote is under the backoff of p4b-proxy 5.5. It takes 5, the next free
+	// number, so the numbers 1 to 4 that nodes already send stay; p6-ops 7.4 starts at 6.
+	NodeFault_NODE_FAULT_XRAY_STUCK NodeFault = 5
+	// P6 (p6-ops 7.4): a root of the chain, or the local root zone, was refused; the zone
+	// is stale with the node cut off (8.3); another table of the host filters traffic (7.5).
+	NodeFault_NODE_FAULT_ROOT_REFUSED        NodeFault = 6
+	NodeFault_NODE_FAULT_ROOT_ZONE_REFUSED   NodeFault = 7
+	NodeFault_NODE_FAULT_ROOT_STALE_ISOLATED NodeFault = 8
+	NodeFault_NODE_FAULT_HOST_FILTER         NodeFault = 9
+	// 6 to 9 are P6's (p6-ops 7.4) and no spec reserves 10, so D83 choice (2) takes it.
+	// Set by the node while dns cannot open its FREE_IP listeners, and cleared when they
+	// open. The hub reads it only for the role-hold rule of contract 5.2b: a hold whose
+	// DNS_IP probe matches and whose FREE_IP probe gives no result ends while this fault
+	// stands.
+	NodeFault_NODE_FAULT_FREE_BIND_FAILED NodeFault = 10
+)
+
+// Enum value maps for NodeFault.
+var (
+	NodeFault_name = map[int32]string{
+		0:  "NODE_FAULT_UNSPECIFIED",
+		1:  "NODE_FAULT_NFT_FAILED",
+		2:  "NODE_FAULT_XRAY_DOWN",
+		3:  "NODE_FAULT_BLOCK_KEY_MISSING",
+		4:  "NODE_FAULT_GRANTS_FULL",
+		5:  "NODE_FAULT_XRAY_STUCK",
+		6:  "NODE_FAULT_ROOT_REFUSED",
+		7:  "NODE_FAULT_ROOT_ZONE_REFUSED",
+		8:  "NODE_FAULT_ROOT_STALE_ISOLATED",
+		9:  "NODE_FAULT_HOST_FILTER",
+		10: "NODE_FAULT_FREE_BIND_FAILED",
+	}
+	NodeFault_value = map[string]int32{
+		"NODE_FAULT_UNSPECIFIED":         0,
+		"NODE_FAULT_NFT_FAILED":          1,
+		"NODE_FAULT_XRAY_DOWN":           2,
+		"NODE_FAULT_BLOCK_KEY_MISSING":   3,
+		"NODE_FAULT_GRANTS_FULL":         4,
+		"NODE_FAULT_XRAY_STUCK":          5,
+		"NODE_FAULT_ROOT_REFUSED":        6,
+		"NODE_FAULT_ROOT_ZONE_REFUSED":   7,
+		"NODE_FAULT_ROOT_STALE_ISOLATED": 8,
+		"NODE_FAULT_HOST_FILTER":         9,
+		"NODE_FAULT_FREE_BIND_FAILED":    10,
+	}
+)
+
+func (x NodeFault) Enum() *NodeFault {
+	p := new(NodeFault)
+	*p = x
+	return p
+}
+
+func (x NodeFault) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (NodeFault) Descriptor() protoreflect.EnumDescriptor {
+	return file_ctrlz_hub_v1_hub_proto_enumTypes[4].Descriptor()
+}
+
+func (NodeFault) Type() protoreflect.EnumType {
+	return &file_ctrlz_hub_v1_hub_proto_enumTypes[4]
+}
+
+func (x NodeFault) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use NodeFault.Descriptor instead.
+func (NodeFault) EnumDescriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{4}
+}
+
+// BIND_ERROR_UNSPECIFIED is "none": the bind addresses are in use as configured.
+type BindError int32
+
+const (
+	BindError_BIND_ERROR_UNSPECIFIED     BindError = 0
+	BindError_BIND_ERROR_DNS_NOT_LOCAL   BindError = 1
+	BindError_BIND_ERROR_DNS_FAILED      BindError = 2
+	BindError_BIND_ERROR_PROXY_NOT_LOCAL BindError = 3
+	BindError_BIND_ERROR_PROXY_FAILED    BindError = 4
+)
+
+// Enum value maps for BindError.
+var (
+	BindError_name = map[int32]string{
+		0: "BIND_ERROR_UNSPECIFIED",
+		1: "BIND_ERROR_DNS_NOT_LOCAL",
+		2: "BIND_ERROR_DNS_FAILED",
+		3: "BIND_ERROR_PROXY_NOT_LOCAL",
+		4: "BIND_ERROR_PROXY_FAILED",
+	}
+	BindError_value = map[string]int32{
+		"BIND_ERROR_UNSPECIFIED":     0,
+		"BIND_ERROR_DNS_NOT_LOCAL":   1,
+		"BIND_ERROR_DNS_FAILED":      2,
+		"BIND_ERROR_PROXY_NOT_LOCAL": 3,
+		"BIND_ERROR_PROXY_FAILED":    4,
+	}
+)
+
+func (x BindError) Enum() *BindError {
+	p := new(BindError)
+	*p = x
+	return p
+}
+
+func (x BindError) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (BindError) Descriptor() protoreflect.EnumDescriptor {
+	return file_ctrlz_hub_v1_hub_proto_enumTypes[5].Descriptor()
+}
+
+func (BindError) Type() protoreflect.EnumType {
+	return &file_ctrlz_hub_v1_hub_proto_enumTypes[5]
+}
+
+func (x BindError) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use BindError.Descriptor instead.
+func (BindError) EnumDescriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{5}
+}
+
+type PushRefusal int32
+
+const (
+	PushRefusal_PUSH_REFUSAL_UNSPECIFIED   PushRefusal = 0 // none since the process started
+	PushRefusal_PUSH_REFUSAL_SIGNATURE     PushRefusal = 1 // empty envelope or payload, or manifest.Verify failed
+	PushRefusal_PUSH_REFUSAL_INVALID       PushRefusal = 2 // wire.ValidatePairTablePush failed
+	PushRefusal_PUSH_REFUSAL_EXPIRED       PushRefusal = 3 // expires_at <= hub_now
+	PushRefusal_PUSH_REFUSAL_LOWER_VERSION PushRefusal = 4 // below the highest version used
+	PushRefusal_PUSH_REFUSAL_FLAG_CONFLICT PushRefusal = 5 // equal version, different flags
+	PushRefusal_PUSH_REFUSAL_BUILD         PushRefusal = 6 // zone.Build failed or panicked
+)
+
+// Enum value maps for PushRefusal.
+var (
+	PushRefusal_name = map[int32]string{
+		0: "PUSH_REFUSAL_UNSPECIFIED",
+		1: "PUSH_REFUSAL_SIGNATURE",
+		2: "PUSH_REFUSAL_INVALID",
+		3: "PUSH_REFUSAL_EXPIRED",
+		4: "PUSH_REFUSAL_LOWER_VERSION",
+		5: "PUSH_REFUSAL_FLAG_CONFLICT",
+		6: "PUSH_REFUSAL_BUILD",
+	}
+	PushRefusal_value = map[string]int32{
+		"PUSH_REFUSAL_UNSPECIFIED":   0,
+		"PUSH_REFUSAL_SIGNATURE":     1,
+		"PUSH_REFUSAL_INVALID":       2,
+		"PUSH_REFUSAL_EXPIRED":       3,
+		"PUSH_REFUSAL_LOWER_VERSION": 4,
+		"PUSH_REFUSAL_FLAG_CONFLICT": 5,
+		"PUSH_REFUSAL_BUILD":         6,
+	}
+)
+
+func (x PushRefusal) Enum() *PushRefusal {
+	p := new(PushRefusal)
+	*p = x
+	return p
+}
+
+func (x PushRefusal) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (PushRefusal) Descriptor() protoreflect.EnumDescriptor {
+	return file_ctrlz_hub_v1_hub_proto_enumTypes[6].Descriptor()
+}
+
+func (PushRefusal) Type() protoreflect.EnumType {
+	return &file_ctrlz_hub_v1_hub_proto_enumTypes[6]
+}
+
+func (x PushRefusal) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use PushRefusal.Descriptor instead.
+func (PushRefusal) EnumDescriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{6}
+}
+
+type CertUse int32
+
+const (
+	CertUse_CERT_USE_UNSPECIFIED        CertUse = 0 // zone
+	CertUse_CERT_USE_BLOCK_INTERMEDIATE CertUse = 1
+)
+
+// Enum value maps for CertUse.
+var (
+	CertUse_name = map[int32]string{
+		0: "CERT_USE_UNSPECIFIED",
+		1: "CERT_USE_BLOCK_INTERMEDIATE",
+	}
+	CertUse_value = map[string]int32{
+		"CERT_USE_UNSPECIFIED":        0,
+		"CERT_USE_BLOCK_INTERMEDIATE": 1,
+	}
+)
+
+func (x CertUse) Enum() *CertUse {
+	p := new(CertUse)
+	*p = x
+	return p
+}
+
+func (x CertUse) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (CertUse) Descriptor() protoreflect.EnumDescriptor {
+	return file_ctrlz_hub_v1_hub_proto_enumTypes[7].Descriptor()
+}
+
+func (CertUse) Type() protoreflect.EnumType {
+	return &file_ctrlz_hub_v1_hub_proto_enumTypes[7]
+}
+
+func (x CertUse) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use CertUse.Descriptor instead.
+func (CertUse) EnumDescriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{7}
+}
+
+type GrantWidth int32
+
+const (
+	GrantWidth_GRANT_WIDTH_UNSPECIFIED GrantWidth = 0 // exact
+	GrantWidth_GRANT_WIDTH_EXACT       GrantWidth = 1
+	GrantWidth_GRANT_WIDTH_PREFIX24    GrantWidth = 2
+	GrantWidth_GRANT_WIDTH_CARRIER     GrantWidth = 3
+)
+
+// Enum value maps for GrantWidth.
+var (
+	GrantWidth_name = map[int32]string{
+		0: "GRANT_WIDTH_UNSPECIFIED",
+		1: "GRANT_WIDTH_EXACT",
+		2: "GRANT_WIDTH_PREFIX24",
+		3: "GRANT_WIDTH_CARRIER",
+	}
+	GrantWidth_value = map[string]int32{
+		"GRANT_WIDTH_UNSPECIFIED": 0,
+		"GRANT_WIDTH_EXACT":       1,
+		"GRANT_WIDTH_PREFIX24":    2,
+		"GRANT_WIDTH_CARRIER":     3,
+	}
+)
+
+func (x GrantWidth) Enum() *GrantWidth {
+	p := new(GrantWidth)
+	*p = x
+	return p
+}
+
+func (x GrantWidth) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (GrantWidth) Descriptor() protoreflect.EnumDescriptor {
+	return file_ctrlz_hub_v1_hub_proto_enumTypes[8].Descriptor()
+}
+
+func (GrantWidth) Type() protoreflect.EnumType {
+	return &file_ctrlz_hub_v1_hub_proto_enumTypes[8]
+}
+
+func (x GrantWidth) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use GrantWidth.Descriptor instead.
+func (GrantWidth) EnumDescriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{8}
+}
+
 type FetchEntriesRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	AfterSeq      uint64                 `protobuf:"varint,1,opt,name=after_seq,json=afterSeq,proto3" json:"after_seq,omitempty"`
@@ -561,8 +1022,9 @@ type NodeMessage struct {
 	//	*NodeMessage_RevocationAck
 	//	*NodeMessage_AcmeAck
 	//	*NodeMessage_LearnedIp
-	//	*NodeMessage_ProofObservation
 	//	*NodeMessage_BlockUnblockRequest
+	//	*NodeMessage_BlockKeyRequest
+	//	*NodeMessage_DomainTestResult
 	Body          isNodeMessage_Body `protobuf_oneof:"body"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -659,19 +1121,28 @@ func (x *NodeMessage) GetLearnedIp() *LearnedIP {
 	return nil
 }
 
-func (x *NodeMessage) GetProofObservation() *ProofObservation {
+func (x *NodeMessage) GetBlockUnblockRequest() *BlockUnblockRequest {
 	if x != nil {
-		if x, ok := x.Body.(*NodeMessage_ProofObservation); ok {
-			return x.ProofObservation
+		if x, ok := x.Body.(*NodeMessage_BlockUnblockRequest); ok {
+			return x.BlockUnblockRequest
 		}
 	}
 	return nil
 }
 
-func (x *NodeMessage) GetBlockUnblockRequest() *BlockUnblockRequest {
+func (x *NodeMessage) GetBlockKeyRequest() *BlockKeyRequest {
 	if x != nil {
-		if x, ok := x.Body.(*NodeMessage_BlockUnblockRequest); ok {
-			return x.BlockUnblockRequest
+		if x, ok := x.Body.(*NodeMessage_BlockKeyRequest); ok {
+			return x.BlockKeyRequest
+		}
+	}
+	return nil
+}
+
+func (x *NodeMessage) GetDomainTestResult() *DomainTestResult {
+	if x != nil {
+		if x, ok := x.Body.(*NodeMessage_DomainTestResult); ok {
+			return x.DomainTestResult
 		}
 	}
 	return nil
@@ -705,12 +1176,17 @@ type NodeMessage_LearnedIp struct {
 	LearnedIp *LearnedIP `protobuf:"bytes,6,opt,name=learned_ip,json=learnedIp,proto3,oneof"`
 }
 
-type NodeMessage_ProofObservation struct {
-	ProofObservation *ProofObservation `protobuf:"bytes,7,opt,name=proof_observation,json=proofObservation,proto3,oneof"`
-}
-
 type NodeMessage_BlockUnblockRequest struct {
 	BlockUnblockRequest *BlockUnblockRequest `protobuf:"bytes,8,opt,name=block_unblock_request,json=blockUnblockRequest,proto3,oneof"`
+}
+
+type NodeMessage_BlockKeyRequest struct {
+	BlockKeyRequest *BlockKeyRequest `protobuf:"bytes,9,opt,name=block_key_request,json=blockKeyRequest,proto3,oneof"`
+}
+
+type NodeMessage_DomainTestResult struct {
+	// P5 (p5-analytics 10.2): the node's answer to a DomainTest it was sent.
+	DomainTestResult *DomainTestResult `protobuf:"bytes,10,opt,name=domain_test_result,json=domainTestResult,proto3,oneof"`
 }
 
 func (*NodeMessage_Heartbeat) isNodeMessage_Body() {}
@@ -725,9 +1201,11 @@ func (*NodeMessage_AcmeAck) isNodeMessage_Body() {}
 
 func (*NodeMessage_LearnedIp) isNodeMessage_Body() {}
 
-func (*NodeMessage_ProofObservation) isNodeMessage_Body() {}
-
 func (*NodeMessage_BlockUnblockRequest) isNodeMessage_Body() {}
+
+func (*NodeMessage_BlockKeyRequest) isNodeMessage_Body() {}
+
+func (*NodeMessage_DomainTestResult) isNodeMessage_Body() {}
 
 type Heartbeat struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
@@ -743,6 +1221,33 @@ type Heartbeat struct {
 	Upstreams      []*UpstreamHealth      `protobuf:"bytes,10,rep,name=upstreams,proto3" json:"upstreams,omitempty"`
 	Locations      []*LocationHealth      `protobuf:"bytes,11,rep,name=locations,proto3" json:"locations,omitempty"`
 	PeerView       []byte                 `protobuf:"bytes,12,opt,name=peer_view,json=peerView,proto3" json:"peer_view,omitempty"`
+	// The three fields below are P4 additions (p4-nodes 3.2 item 8 and 4.4 L1). A P0 node
+	// sends none of them, and a zero reads as "not reported".
+	// node_config_version is the NodeConfig.version dns on the node runs. It equals the highest
+	// version applied, except while a dns restart is owed, under way or failing, when it is the
+	// version dns still serves; a node that starts with an owed restart reports 0 until dns has
+	// restarted. The hub floors a new version on its own record (p4-nodes 4.4 L1, D84). This report
+	// is the node's untrusted word: it may lift the next version only within the hub's bound
+	// (maxReportedAhead), so a reader must never stop bounding it.
+	NodeConfigVersion uint64 `protobuf:"varint,13,opt,name=node_config_version,json=nodeConfigVersion,proto3" json:"node_config_version,omitempty"` // the NodeConfig.version dns on the node runs
+	Qps               uint32 `protobuf:"varint,14,opt,name=qps,proto3" json:"qps,omitempty"`                                                        // queries a second, node-wide, over the last 60 s
+	CacheHitPermille  uint32 `protobuf:"varint,15,opt,name=cache_hit_permille,json=cacheHitPermille,proto3" json:"cache_hit_permille,omitempty"`    // cache hits per 1000 queries over the same 60 s, 0 to 1000
+	// P4b additions (p4b-proxy 3.4). A node of an earlier build sends none of them.
+	XrayConfigs []*XrayConfigState `protobuf:"bytes,16,rep,name=xray_configs,json=xrayConfigs,proto3" json:"xray_configs,omitempty"`        // at most 64
+	Proxy       *ProxyState        `protobuf:"bytes,17,opt,name=proxy,proto3" json:"proxy,omitempty"`                                       // from the proxy_state message; not listening when 30 s old
+	Faults      []NodeFault        `protobuf:"varint,18,rep,packed,name=faults,proto3,enum=ctrlz.hub.v1.NodeFault" json:"faults,omitempty"` // no value twice; a value stays while its condition holds
+	XrayUpgrade *XrayUpgradeState  `protobuf:"bytes,19,opt,name=xray_upgrade,json=xrayUpgrade,proto3" json:"xray_upgrade,omitempty"`
+	BindError   BindError          `protobuf:"varint,20,opt,name=bind_error,json=bindError,proto3,enum=ctrlz.hub.v1.BindError" json:"bind_error,omitempty"`
+	// P5 additions (p5-analytics 3.2 item 7). 23 to 27 are P6's and 28 is P7's. Both are
+	// counted since the agent's start, and a node of an earlier build sends neither.
+	SpoolBytes       uint64 `protobuf:"varint,21,opt,name=spool_bytes,json=spoolBytes,proto3" json:"spool_bytes,omitempty"`                     // bytes of sealed files waiting in the node's spool
+	SpoolDroppedRows uint64 `protobuf:"varint,22,opt,name=spool_dropped_rows,json=spoolDroppedRows,proto3" json:"spool_dropped_rows,omitempty"` // log rows the agent deleted over its spool cap
+	// P6 additions (p6-ops 7.4). A node of an earlier build sends none of them. 28 is P7's.
+	Bundles        []*BundleReport `protobuf:"bytes,23,rep,name=bundles,proto3" json:"bundles,omitempty"`
+	RootVersion    uint64          `protobuf:"varint,24,opt,name=root_version,json=rootVersion,proto3" json:"root_version,omitempty"`
+	RootZone       *RootZoneReport `protobuf:"bytes,25,opt,name=root_zone,json=rootZone,proto3" json:"root_zone,omitempty"`
+	RebootRequired bool            `protobuf:"varint,26,opt,name=reboot_required,json=rebootRequired,proto3" json:"reboot_required,omitempty"`
+	OsVersion      string          `protobuf:"bytes,27,opt,name=os_version,json=osVersion,proto3" json:"os_version,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -861,6 +1366,673 @@ func (x *Heartbeat) GetPeerView() []byte {
 	return nil
 }
 
+func (x *Heartbeat) GetNodeConfigVersion() uint64 {
+	if x != nil {
+		return x.NodeConfigVersion
+	}
+	return 0
+}
+
+func (x *Heartbeat) GetQps() uint32 {
+	if x != nil {
+		return x.Qps
+	}
+	return 0
+}
+
+func (x *Heartbeat) GetCacheHitPermille() uint32 {
+	if x != nil {
+		return x.CacheHitPermille
+	}
+	return 0
+}
+
+func (x *Heartbeat) GetXrayConfigs() []*XrayConfigState {
+	if x != nil {
+		return x.XrayConfigs
+	}
+	return nil
+}
+
+func (x *Heartbeat) GetProxy() *ProxyState {
+	if x != nil {
+		return x.Proxy
+	}
+	return nil
+}
+
+func (x *Heartbeat) GetFaults() []NodeFault {
+	if x != nil {
+		return x.Faults
+	}
+	return nil
+}
+
+func (x *Heartbeat) GetXrayUpgrade() *XrayUpgradeState {
+	if x != nil {
+		return x.XrayUpgrade
+	}
+	return nil
+}
+
+func (x *Heartbeat) GetBindError() BindError {
+	if x != nil {
+		return x.BindError
+	}
+	return BindError_BIND_ERROR_UNSPECIFIED
+}
+
+func (x *Heartbeat) GetSpoolBytes() uint64 {
+	if x != nil {
+		return x.SpoolBytes
+	}
+	return 0
+}
+
+func (x *Heartbeat) GetSpoolDroppedRows() uint64 {
+	if x != nil {
+		return x.SpoolDroppedRows
+	}
+	return 0
+}
+
+func (x *Heartbeat) GetBundles() []*BundleReport {
+	if x != nil {
+		return x.Bundles
+	}
+	return nil
+}
+
+func (x *Heartbeat) GetRootVersion() uint64 {
+	if x != nil {
+		return x.RootVersion
+	}
+	return 0
+}
+
+func (x *Heartbeat) GetRootZone() *RootZoneReport {
+	if x != nil {
+		return x.RootZone
+	}
+	return nil
+}
+
+func (x *Heartbeat) GetRebootRequired() bool {
+	if x != nil {
+		return x.RebootRequired
+	}
+	return false
+}
+
+func (x *Heartbeat) GetOsVersion() string {
+	if x != nil {
+		return x.OsVersion
+	}
+	return ""
+}
+
+// One kind the node was told to fetch (NodeConfig.wanted_bundles): what it holds of it
+// and where the fetch of `version` stands. code is a short code of p6-ops 6.6, set with
+// FAILED. installed_version is read from /etc/ctrlz/versions, 0 when the node holds none.
+type BundleReport struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	Kind             v1.Kind                `protobuf:"varint,1,opt,name=kind,proto3,enum=ctrlz.sign.v1.Kind" json:"kind,omitempty"`
+	Version          uint64                 `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
+	State            BundleReportState      `protobuf:"varint,3,opt,name=state,proto3,enum=ctrlz.hub.v1.BundleReportState" json:"state,omitempty"`
+	Code             string                 `protobuf:"bytes,4,opt,name=code,proto3" json:"code,omitempty"`
+	InstalledVersion uint64                 `protobuf:"varint,5,opt,name=installed_version,json=installedVersion,proto3" json:"installed_version,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *BundleReport) Reset() {
+	*x = BundleReport{}
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BundleReport) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BundleReport) ProtoMessage() {}
+
+func (x *BundleReport) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BundleReport.ProtoReflect.Descriptor instead.
+func (*BundleReport) Descriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *BundleReport) GetKind() v1.Kind {
+	if x != nil {
+		return x.Kind
+	}
+	return v1.Kind(0)
+}
+
+func (x *BundleReport) GetVersion() uint64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
+
+func (x *BundleReport) GetState() BundleReportState {
+	if x != nil {
+		return x.State
+	}
+	return BundleReportState_BUNDLE_REPORT_STATE_UNSPECIFIED
+}
+
+func (x *BundleReport) GetCode() string {
+	if x != nil {
+		return x.Code
+	}
+	return ""
+}
+
+func (x *BundleReport) GetInstalledVersion() uint64 {
+	if x != nil {
+		return x.InstalledVersion
+	}
+	return 0
+}
+
+// What the node's local root zone is: its state, the SOA serial of the zone in use and
+// the Unix second its signatures end (0 with NONE).
+type RootZoneReport struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	State         RootZoneState          `protobuf:"varint,1,opt,name=state,proto3,enum=ctrlz.hub.v1.RootZoneState" json:"state,omitempty"`
+	Serial        uint32                 `protobuf:"varint,2,opt,name=serial,proto3" json:"serial,omitempty"`
+	ExpiresAt     int64                  `protobuf:"varint,3,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RootZoneReport) Reset() {
+	*x = RootZoneReport{}
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RootZoneReport) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RootZoneReport) ProtoMessage() {}
+
+func (x *RootZoneReport) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RootZoneReport.ProtoReflect.Descriptor instead.
+func (*RootZoneReport) Descriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *RootZoneReport) GetState() RootZoneState {
+	if x != nil {
+		return x.State
+	}
+	return RootZoneState_ROOT_ZONE_STATE_UNSPECIFIED
+}
+
+func (x *RootZoneReport) GetSerial() uint32 {
+	if x != nil {
+		return x.Serial
+	}
+	return 0
+}
+
+func (x *RootZoneReport) GetExpiresAt() int64 {
+	if x != nil {
+		return x.ExpiresAt
+	}
+	return 0
+}
+
+// One bundle the hub wants a node to hold (p6-ops 7.1). FetchBundle answers a kind and
+// version only while it is in the calling node's list.
+type WantedBundle struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Kind          v1.Kind                `protobuf:"varint,1,opt,name=kind,proto3,enum=ctrlz.sign.v1.Kind" json:"kind,omitempty"`
+	Version       uint64                 `protobuf:"varint,2,opt,name=version,proto3" json:"version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WantedBundle) Reset() {
+	*x = WantedBundle{}
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WantedBundle) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WantedBundle) ProtoMessage() {}
+
+func (x *WantedBundle) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WantedBundle.ProtoReflect.Descriptor instead.
+func (*WantedBundle) Descriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *WantedBundle) GetKind() v1.Kind {
+	if x != nil {
+		return x.Kind
+	}
+	return v1.Kind(0)
+}
+
+func (x *WantedBundle) GetVersion() uint64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
+
+// What the node did with one stored config. error holds no value of the fragment
+// (p4b-proxy 7.5 step 1) and is at most 500 characters.
+type XrayConfigState struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Id             []byte                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	FragmentSha256 []byte                 `protobuf:"bytes,2,opt,name=fragment_sha256,json=fragmentSha256,proto3" json:"fragment_sha256,omitempty"`
+	State          XrayConfigStateKind    `protobuf:"varint,3,opt,name=state,proto3,enum=ctrlz.hub.v1.XrayConfigStateKind" json:"state,omitempty"`
+	Error          string                 `protobuf:"bytes,4,opt,name=error,proto3" json:"error,omitempty"`
+	Healthy        bool                   `protobuf:"varint,5,opt,name=healthy,proto3" json:"healthy,omitempty"`
+	LatencyMs      uint32                 `protobuf:"varint,6,opt,name=latency_ms,json=latencyMs,proto3" json:"latency_ms,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *XrayConfigState) Reset() {
+	*x = XrayConfigState{}
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *XrayConfigState) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*XrayConfigState) ProtoMessage() {}
+
+func (x *XrayConfigState) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use XrayConfigState.ProtoReflect.Descriptor instead.
+func (*XrayConfigState) Descriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *XrayConfigState) GetId() []byte {
+	if x != nil {
+		return x.Id
+	}
+	return nil
+}
+
+func (x *XrayConfigState) GetFragmentSha256() []byte {
+	if x != nil {
+		return x.FragmentSha256
+	}
+	return nil
+}
+
+func (x *XrayConfigState) GetState() XrayConfigStateKind {
+	if x != nil {
+		return x.State
+	}
+	return XrayConfigStateKind_XRAY_CONFIG_STATE_KIND_UNSPECIFIED
+}
+
+func (x *XrayConfigState) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
+func (x *XrayConfigState) GetHealthy() bool {
+	if x != nil {
+		return x.Healthy
+	}
+	return false
+}
+
+func (x *XrayConfigState) GetLatencyMs() uint32 {
+	if x != nil {
+		return x.LatencyMs
+	}
+	return 0
+}
+
+type ProxyState struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Listening       bool                   `protobuf:"varint,1,opt,name=listening,proto3" json:"listening,omitempty"`
+	OpenConnections uint32                 `protobuf:"varint,2,opt,name=open_connections,json=openConnections,proto3" json:"open_connections,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *ProxyState) Reset() {
+	*x = ProxyState{}
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ProxyState) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ProxyState) ProtoMessage() {}
+
+func (x *ProxyState) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ProxyState.ProtoReflect.Descriptor instead.
+func (*ProxyState) Descriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *ProxyState) GetListening() bool {
+	if x != nil {
+		return x.Listening
+	}
+	return false
+}
+
+func (x *ProxyState) GetOpenConnections() uint32 {
+	if x != nil {
+		return x.OpenConnections
+	}
+	return 0
+}
+
+// fetched is the newest verified Xray bundle on the node, version the last upgrade
+// tried, ok its result and failed_ids the configs the new release refused (at most 64).
+type XrayUpgradeState struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Fetched   string                 `protobuf:"bytes,1,opt,name=fetched,proto3" json:"fetched,omitempty"`
+	Version   string                 `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"`
+	Ok        bool                   `protobuf:"varint,3,opt,name=ok,proto3" json:"ok,omitempty"`
+	FailedIds [][]byte               `protobuf:"bytes,4,rep,name=failed_ids,json=failedIds,proto3" json:"failed_ids,omitempty"`
+	// blocked is the node's own verdict that the upgrade is stuck (p4b-proxy 7.7, G-PG1-19):
+	// the node gave up after its waits, or the new release refused configs it could not
+	// run. It is set only with a version and never with ok. A node on a shared before 1.14.0
+	// never sets it, and the hub then infers the state after UpgradeBlockedAfter as before.
+	Blocked       bool `protobuf:"varint,5,opt,name=blocked,proto3" json:"blocked,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *XrayUpgradeState) Reset() {
+	*x = XrayUpgradeState{}
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *XrayUpgradeState) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*XrayUpgradeState) ProtoMessage() {}
+
+func (x *XrayUpgradeState) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use XrayUpgradeState.ProtoReflect.Descriptor instead.
+func (*XrayUpgradeState) Descriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *XrayUpgradeState) GetFetched() string {
+	if x != nil {
+		return x.Fetched
+	}
+	return ""
+}
+
+func (x *XrayUpgradeState) GetVersion() string {
+	if x != nil {
+		return x.Version
+	}
+	return ""
+}
+
+func (x *XrayUpgradeState) GetOk() bool {
+	if x != nil {
+		return x.Ok
+	}
+	return false
+}
+
+func (x *XrayUpgradeState) GetFailedIds() [][]byte {
+	if x != nil {
+		return x.FailedIds
+	}
+	return nil
+}
+
+func (x *XrayUpgradeState) GetBlocked() bool {
+	if x != nil {
+		return x.Blocked
+	}
+	return false
+}
+
+// Heartbeat.peer_view holds a serialized PeerView (contract 8a.7). The field stays
+// bytes: turning it into a message type would break WIRE_JSON.
+type PeerView struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	PairTableVersion uint64                 `protobuf:"varint,1,opt,name=pair_table_version,json=pairTableVersion,proto3" json:"pair_table_version,omitempty"`              // version of the flags in use, 0 before any push
+	Peers            []*PeerProbe           `protobuf:"bytes,2,rep,name=peers,proto3" json:"peers,omitempty"`                                                               // one entry for each node this node probes, 8a.4
+	LastRefusal      PushRefusal            `protobuf:"varint,3,opt,name=last_refusal,json=lastRefusal,proto3,enum=ctrlz.hub.v1.PushRefusal" json:"last_refusal,omitempty"` // the last refused push, 8a.4
+	Refusals         uint64                 `protobuf:"varint,4,opt,name=refusals,proto3" json:"refusals,omitempty"`                                                        // refused pushes since the node process started
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *PeerView) Reset() {
+	*x = PeerView{}
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PeerView) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PeerView) ProtoMessage() {}
+
+func (x *PeerView) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PeerView.ProtoReflect.Descriptor instead.
+func (*PeerView) Descriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *PeerView) GetPairTableVersion() uint64 {
+	if x != nil {
+		return x.PairTableVersion
+	}
+	return 0
+}
+
+func (x *PeerView) GetPeers() []*PeerProbe {
+	if x != nil {
+		return x.Peers
+	}
+	return nil
+}
+
+func (x *PeerView) GetLastRefusal() PushRefusal {
+	if x != nil {
+		return x.LastRefusal
+	}
+	return PushRefusal_PUSH_REFUSAL_UNSPECIFIED
+}
+
+func (x *PeerView) GetRefusals() uint64 {
+	if x != nil {
+		return x.Refusals
+	}
+	return 0
+}
+
+type PeerProbe struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	NodeId []byte                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	Known  bool                   `protobuf:"varint,2,opt,name=known,proto3" json:"known,omitempty"` // false while this node's probe state of node_id is unknown
+	Down   bool                   `protobuf:"varint,3,opt,name=down,proto3" json:"down,omitempty"`   // probe-down by the 3-round rule; false when known is false
+	// P4b: the same two for the peer's PROXY_IP, from the pair probe of p4b-proxy 9.2.
+	ProxyKnown    bool `protobuf:"varint,4,opt,name=proxy_known,json=proxyKnown,proto3" json:"proxy_known,omitempty"`
+	ProxyDown     bool `protobuf:"varint,5,opt,name=proxy_down,json=proxyDown,proto3" json:"proxy_down,omitempty"` // false when proxy_known is false
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PeerProbe) Reset() {
+	*x = PeerProbe{}
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PeerProbe) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PeerProbe) ProtoMessage() {}
+
+func (x *PeerProbe) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PeerProbe.ProtoReflect.Descriptor instead.
+func (*PeerProbe) Descriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *PeerProbe) GetNodeId() []byte {
+	if x != nil {
+		return x.NodeId
+	}
+	return nil
+}
+
+func (x *PeerProbe) GetKnown() bool {
+	if x != nil {
+		return x.Known
+	}
+	return false
+}
+
+func (x *PeerProbe) GetDown() bool {
+	if x != nil {
+		return x.Down
+	}
+	return false
+}
+
+func (x *PeerProbe) GetProxyKnown() bool {
+	if x != nil {
+		return x.ProxyKnown
+	}
+	return false
+}
+
+func (x *PeerProbe) GetProxyDown() bool {
+	if x != nil {
+		return x.ProxyDown
+	}
+	return false
+}
+
 type UpstreamHealth struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            []byte                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -872,7 +2044,7 @@ type UpstreamHealth struct {
 
 func (x *UpstreamHealth) Reset() {
 	*x = UpstreamHealth{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[11]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -884,7 +2056,7 @@ func (x *UpstreamHealth) String() string {
 func (*UpstreamHealth) ProtoMessage() {}
 
 func (x *UpstreamHealth) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[11]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -897,7 +2069,7 @@ func (x *UpstreamHealth) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpstreamHealth.ProtoReflect.Descriptor instead.
 func (*UpstreamHealth) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{11}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *UpstreamHealth) GetId() []byte {
@@ -932,7 +2104,7 @@ type LocationHealth struct {
 
 func (x *LocationHealth) Reset() {
 	*x = LocationHealth{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[12]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -944,7 +2116,7 @@ func (x *LocationHealth) String() string {
 func (*LocationHealth) ProtoMessage() {}
 
 func (x *LocationHealth) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[12]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -957,7 +2129,7 @@ func (x *LocationHealth) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LocationHealth.ProtoReflect.Descriptor instead.
 func (*LocationHealth) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{12}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *LocationHealth) GetLocation() uint32 {
@@ -993,7 +2165,7 @@ type ApplyResult struct {
 
 func (x *ApplyResult) Reset() {
 	*x = ApplyResult{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[13]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1005,7 +2177,7 @@ func (x *ApplyResult) String() string {
 func (*ApplyResult) ProtoMessage() {}
 
 func (x *ApplyResult) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[13]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1018,7 +2190,7 @@ func (x *ApplyResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyResult.ProtoReflect.Descriptor instead.
 func (*ApplyResult) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{13}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *ApplyResult) GetSeq() uint64 {
@@ -1063,7 +2235,7 @@ type QuarantineReport struct {
 
 func (x *QuarantineReport) Reset() {
 	*x = QuarantineReport{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[14]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1075,7 +2247,7 @@ func (x *QuarantineReport) String() string {
 func (*QuarantineReport) ProtoMessage() {}
 
 func (x *QuarantineReport) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[14]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1088,7 +2260,7 @@ func (x *QuarantineReport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QuarantineReport.ProtoReflect.Descriptor instead.
 func (*QuarantineReport) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{14}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *QuarantineReport) GetSeq() uint64 {
@@ -1142,7 +2314,7 @@ type RevocationAck struct {
 
 func (x *RevocationAck) Reset() {
 	*x = RevocationAck{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[15]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1154,7 +2326,7 @@ func (x *RevocationAck) String() string {
 func (*RevocationAck) ProtoMessage() {}
 
 func (x *RevocationAck) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[15]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1167,7 +2339,7 @@ func (x *RevocationAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevocationAck.ProtoReflect.Descriptor instead.
 func (*RevocationAck) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{15}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *RevocationAck) GetRevSeq() uint64 {
@@ -1186,7 +2358,7 @@ type AcmeAck struct {
 
 func (x *AcmeAck) Reset() {
 	*x = AcmeAck{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[16]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1198,7 +2370,7 @@ func (x *AcmeAck) String() string {
 func (*AcmeAck) ProtoMessage() {}
 
 func (x *AcmeAck) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[16]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1211,7 +2383,7 @@ func (x *AcmeAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AcmeAck.ProtoReflect.Descriptor instead.
 func (*AcmeAck) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{16}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *AcmeAck) GetTokenId() []byte {
@@ -1233,7 +2405,7 @@ type LearnedIP struct {
 
 func (x *LearnedIP) Reset() {
 	*x = LearnedIP{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[17]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1245,7 +2417,7 @@ func (x *LearnedIP) String() string {
 func (*LearnedIP) ProtoMessage() {}
 
 func (x *LearnedIP) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[17]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1258,7 +2430,7 @@ func (x *LearnedIP) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LearnedIP.ProtoReflect.Descriptor instead.
 func (*LearnedIP) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{17}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *LearnedIP) GetEndpointId() []byte {
@@ -1289,87 +2461,21 @@ func (x *LearnedIP) GetObservedAt() int64 {
 	return 0
 }
 
-type ProofObservation struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Label         string                 `protobuf:"bytes,1,opt,name=label,proto3" json:"label,omitempty"`
-	SourceIp      []byte                 `protobuf:"bytes,2,opt,name=source_ip,json=sourceIp,proto3" json:"source_ip,omitempty"`
-	Protocol      v11.Protocol           `protobuf:"varint,3,opt,name=protocol,proto3,enum=ctrlz.common.v1.Protocol" json:"protocol,omitempty"`
-	ObservedAt    int64                  `protobuf:"varint,4,opt,name=observed_at,json=observedAt,proto3" json:"observed_at,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ProofObservation) Reset() {
-	*x = ProofObservation{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[18]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ProofObservation) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ProofObservation) ProtoMessage() {}
-
-func (x *ProofObservation) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[18]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ProofObservation.ProtoReflect.Descriptor instead.
-func (*ProofObservation) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{18}
-}
-
-func (x *ProofObservation) GetLabel() string {
-	if x != nil {
-		return x.Label
-	}
-	return ""
-}
-
-func (x *ProofObservation) GetSourceIp() []byte {
-	if x != nil {
-		return x.SourceIp
-	}
-	return nil
-}
-
-func (x *ProofObservation) GetProtocol() v11.Protocol {
-	if x != nil {
-		return x.Protocol
-	}
-	return v11.Protocol(0)
-}
-
-func (x *ProofObservation) GetObservedAt() int64 {
-	if x != nil {
-		return x.ObservedAt
-	}
-	return 0
-}
-
 type BlockUnblockRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	EndpointId    []byte                 `protobuf:"bytes,1,opt,name=endpoint_id,json=endpointId,proto3" json:"endpoint_id,omitempty"`
-	QnameWire     []byte                 `protobuf:"bytes,2,opt,name=qname_wire,json=qnameWire,proto3" json:"qname_wire,omitempty"`
-	Message       string                 `protobuf:"bytes,3,opt,name=message,proto3" json:"message,omitempty"`
-	At            int64                  `protobuf:"varint,4,opt,name=at,proto3" json:"at,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	EndpointId []byte                 `protobuf:"bytes,1,opt,name=endpoint_id,json=endpointId,proto3" json:"endpoint_id,omitempty"`
+	QnameWire  []byte                 `protobuf:"bytes,2,opt,name=qname_wire,json=qnameWire,proto3" json:"qname_wire,omitempty"`
+	Message    string                 `protobuf:"bytes,3,opt,name=message,proto3" json:"message,omitempty"`
+	At         int64                  `protobuf:"varint,4,opt,name=at,proto3" json:"at,omitempty"`
+	// The profile of the block page that showed the form, from BlockPage.profile_id (16 bytes).
+	ProfileId     []byte `protobuf:"bytes,5,opt,name=profile_id,json=profileId,proto3" json:"profile_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *BlockUnblockRequest) Reset() {
 	*x = BlockUnblockRequest{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[19]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1381,7 +2487,7 @@ func (x *BlockUnblockRequest) String() string {
 func (*BlockUnblockRequest) ProtoMessage() {}
 
 func (x *BlockUnblockRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[19]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1394,7 +2500,7 @@ func (x *BlockUnblockRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BlockUnblockRequest.ProtoReflect.Descriptor instead.
 func (*BlockUnblockRequest) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{19}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *BlockUnblockRequest) GetEndpointId() []byte {
@@ -1425,6 +2531,59 @@ func (x *BlockUnblockRequest) GetAt() int64 {
 	return 0
 }
 
+func (x *BlockUnblockRequest) GetProfileId() []byte {
+	if x != nil {
+		return x.ProfileId
+	}
+	return nil
+}
+
+// Asks the hub for the short-lived block page intermediate of the Endpoint's account
+// (p4b-proxy 10.3). The account is the Endpoint's: the node never names one.
+type BlockKeyRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	EndpointId    []byte                 `protobuf:"bytes,1,opt,name=endpoint_id,json=endpointId,proto3" json:"endpoint_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BlockKeyRequest) Reset() {
+	*x = BlockKeyRequest{}
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BlockKeyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BlockKeyRequest) ProtoMessage() {}
+
+func (x *BlockKeyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BlockKeyRequest.ProtoReflect.Descriptor instead.
+func (*BlockKeyRequest) Descriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *BlockKeyRequest) GetEndpointId() []byte {
+	if x != nil {
+		return x.EndpointId
+	}
+	return nil
+}
+
 type HubMessage struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Types that are valid to be assigned to Body:
@@ -1435,6 +2594,10 @@ type HubMessage struct {
 	//	*HubMessage_CertBundle
 	//	*HubMessage_AcmeChallenge
 	//	*HubMessage_ServerTime
+	//	*HubMessage_PairTable
+	//	*HubMessage_FreeDnsOff
+	//	*HubMessage_RoleHold
+	//	*HubMessage_DomainTest
 	Body          isHubMessage_Body `protobuf_oneof:"body"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1442,7 +2605,7 @@ type HubMessage struct {
 
 func (x *HubMessage) Reset() {
 	*x = HubMessage{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[20]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1454,7 +2617,7 @@ func (x *HubMessage) String() string {
 func (*HubMessage) ProtoMessage() {}
 
 func (x *HubMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[20]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1467,7 +2630,7 @@ func (x *HubMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HubMessage.ProtoReflect.Descriptor instead.
 func (*HubMessage) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{20}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *HubMessage) GetBody() isHubMessage_Body {
@@ -1531,6 +2694,42 @@ func (x *HubMessage) GetServerTime() *ServerTime {
 	return nil
 }
 
+func (x *HubMessage) GetPairTable() *v1.Envelope {
+	if x != nil {
+		if x, ok := x.Body.(*HubMessage_PairTable); ok {
+			return x.PairTable
+		}
+	}
+	return nil
+}
+
+func (x *HubMessage) GetFreeDnsOff() *FreeDnsOff {
+	if x != nil {
+		if x, ok := x.Body.(*HubMessage_FreeDnsOff); ok {
+			return x.FreeDnsOff
+		}
+	}
+	return nil
+}
+
+func (x *HubMessage) GetRoleHold() *RoleHold {
+	if x != nil {
+		if x, ok := x.Body.(*HubMessage_RoleHold); ok {
+			return x.RoleHold
+		}
+	}
+	return nil
+}
+
+func (x *HubMessage) GetDomainTest() *DomainTest {
+	if x != nil {
+		if x, ok := x.Body.(*HubMessage_DomainTest); ok {
+			return x.DomainTest
+		}
+	}
+	return nil
+}
+
 type isHubMessage_Body interface {
 	isHubMessage_Body()
 }
@@ -1559,6 +2758,32 @@ type HubMessage_ServerTime struct {
 	ServerTime *ServerTime `protobuf:"bytes,6,opt,name=server_time,json=serverTime,proto3,oneof"`
 }
 
+type HubMessage_PairTable struct {
+	// The priority push of a signed PairTable, payload type ctrlz/pair-table
+	// (contract 8a.4 Publication, 8a.7). A node takes only the withdrawal flags
+	// and the version from it; membership comes from the log.
+	PairTable *v1.Envelope `protobuf:"bytes,7,opt,name=pair_table,json=pairTable,proto3,oneof"`
+}
+
+type HubMessage_FreeDnsOff struct {
+	// Raises the node's free DNS off floor (contract 5.2a, Turning it off fast).
+	// The one HubMessage that may come before a stream's first ServerTime.
+	FreeDnsOff *FreeDnsOff `protobuf:"bytes,8,opt,name=free_dns_off,json=freeDnsOff,proto3,oneof"`
+}
+
+type HubMessage_RoleHold struct {
+	// D82 (contract 5.2b, Role check): holds or releases the node's Plain
+	// listeners after the hub's role probe. Like FreeDnsOff it may come before a
+	// stream's first ServerTime.
+	RoleHold *RoleHold `protobuf:"bytes,9,opt,name=role_hold,json=roleHold,proto3,oneof"`
+}
+
+type HubMessage_DomainTest struct {
+	// P5 (p5-analytics 10.2): a tenant's Domain Test, to be run by the node that
+	// would serve the Endpoint.
+	DomainTest *DomainTest `protobuf:"bytes,10,opt,name=domain_test,json=domainTest,proto3,oneof"`
+}
+
 func (*HubMessage_HeadNotice) isHubMessage_Body() {}
 
 func (*HubMessage_Revocation) isHubMessage_Body() {}
@@ -1571,6 +2796,133 @@ func (*HubMessage_AcmeChallenge) isHubMessage_Body() {}
 
 func (*HubMessage_ServerTime) isHubMessage_Body() {}
 
+func (*HubMessage_PairTable) isHubMessage_Body() {}
+
+func (*HubMessage_FreeDnsOff) isHubMessage_Body() {}
+
+func (*HubMessage_RoleHold) isHubMessage_Body() {}
+
+func (*HubMessage_DomainTest) isHubMessage_Body() {}
+
+// version is the version of free_dns_settings. The free path stays off until the
+// node applies a free_dns value of that version or a later one. The node refuses
+// a version of 0.
+type FreeDnsOff struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Version       uint64                 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FreeDnsOff) Reset() {
+	*x = FreeDnsOff{}
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[29]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FreeDnsOff) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FreeDnsOff) ProtoMessage() {}
+
+func (x *FreeDnsOff) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[29]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FreeDnsOff.ProtoReflect.Descriptor instead.
+func (*FreeDnsOff) Descriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{29}
+}
+
+func (x *FreeDnsOff) GetVersion() uint64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
+
+// held true: the Plain listeners answer only the role TXT of step 4a and
+// REFUSED to everything else. The node keeps the last value on disk. With none
+// stored it starts held only when its applied NodeConfig carries a
+// free_bind_ip: a node with no third address has no second role to cross, and
+// a hub from before D82 never sends RoleHold, so holding such a node would
+// refuse all Plain DNS until the hub is upgraded (contract 5.2b, Role check).
+//
+// A stored held=false was decided for the four addresses of the NodeConfig
+// that was applied when it arrived. When the node applies a NodeConfig that
+// changes any of dns_bind_ip, dns_advertised_ip, free_bind_ip or
+// free_advertised_ip (wire.RoleAddrsChanged), it sets held=true on its own, at
+// once and on disk, and clears it only by a RoleHold{held:false} that arrives on
+// a stream after that config was applied. It never waits for the hub's
+// RoleHold{true}, which may be lost with the stream (S-r2-4).
+//
+// role_addrs_sha256 ties a decision to the addresses it was made for
+// (wire.RoleAddrsDigest of the NodeConfig the hub decided on). A held=false
+// carries it and the node clears its hold only when it equals the digest of the
+// NodeConfig it has applied, so a clear that was decided before an address edit
+// and arrives after it lifts nothing (S-r1-4). A held=true may leave it empty.
+type RoleHold struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Held            bool                   `protobuf:"varint,1,opt,name=held,proto3" json:"held,omitempty"`
+	RoleAddrsSha256 []byte                 `protobuf:"bytes,2,opt,name=role_addrs_sha256,json=roleAddrsSha256,proto3" json:"role_addrs_sha256,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *RoleHold) Reset() {
+	*x = RoleHold{}
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RoleHold) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RoleHold) ProtoMessage() {}
+
+func (x *RoleHold) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RoleHold.ProtoReflect.Descriptor instead.
+func (*RoleHold) Descriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *RoleHold) GetHeld() bool {
+	if x != nil {
+		return x.Held
+	}
+	return false
+}
+
+func (x *RoleHold) GetRoleAddrsSha256() []byte {
+	if x != nil {
+		return x.RoleAddrsSha256
+	}
+	return nil
+}
+
 type HeadNotice struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Seq           uint64                 `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`
@@ -1582,7 +2934,7 @@ type HeadNotice struct {
 
 func (x *HeadNotice) Reset() {
 	*x = HeadNotice{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[21]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1594,7 +2946,7 @@ func (x *HeadNotice) String() string {
 func (*HeadNotice) ProtoMessage() {}
 
 func (x *HeadNotice) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[21]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1607,7 +2959,7 @@ func (x *HeadNotice) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeadNotice.ProtoReflect.Descriptor instead.
 func (*HeadNotice) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{21}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *HeadNotice) GetSeq() uint64 {
@@ -1632,18 +2984,24 @@ func (x *HeadNotice) GetRelease() bool {
 }
 
 type CertBundle struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Kind          v1.Kind                `protobuf:"varint,1,opt,name=kind,proto3,enum=ctrlz.sign.v1.Kind" json:"kind,omitempty"`
-	WrappedKey    []byte                 `protobuf:"bytes,2,opt,name=wrapped_key,json=wrappedKey,proto3" json:"wrapped_key,omitempty"`
-	ChainPem      []byte                 `protobuf:"bytes,3,opt,name=chain_pem,json=chainPem,proto3" json:"chain_pem,omitempty"`
-	NotAfter      int64                  `protobuf:"varint,4,opt,name=not_after,json=notAfter,proto3" json:"not_after,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Kind       v1.Kind                `protobuf:"varint,1,opt,name=kind,proto3,enum=ctrlz.sign.v1.Kind" json:"kind,omitempty"`
+	WrappedKey []byte                 `protobuf:"bytes,2,opt,name=wrapped_key,json=wrappedKey,proto3" json:"wrapped_key,omitempty"`
+	ChainPem   []byte                 `protobuf:"bytes,3,opt,name=chain_pem,json=chainPem,proto3" json:"chain_pem,omitempty"`
+	NotAfter   int64                  `protobuf:"varint,4,opt,name=not_after,json=notAfter,proto3" json:"not_after,omitempty"`
+	// CERT_USE_UNSPECIFIED is the zone certificate every earlier bundle was.
+	Use CertUse `protobuf:"varint,5,opt,name=use,proto3,enum=ctrlz.hub.v1.CertUse" json:"use,omitempty"`
+	// Set exactly with use block_intermediate: the account's 16-byte hash and the 8-byte
+	// epoch of its root, so a node drops a bundle of an old block_root_key.
+	AccountHash    []byte `protobuf:"bytes,6,opt,name=account_hash,json=accountHash,proto3" json:"account_hash,omitempty"`
+	BlockRootEpoch []byte `protobuf:"bytes,7,opt,name=block_root_epoch,json=blockRootEpoch,proto3" json:"block_root_epoch,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *CertBundle) Reset() {
 	*x = CertBundle{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[22]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1655,7 +3013,7 @@ func (x *CertBundle) String() string {
 func (*CertBundle) ProtoMessage() {}
 
 func (x *CertBundle) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[22]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1668,7 +3026,7 @@ func (x *CertBundle) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CertBundle.ProtoReflect.Descriptor instead.
 func (*CertBundle) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{22}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *CertBundle) GetKind() v1.Kind {
@@ -1699,6 +3057,27 @@ func (x *CertBundle) GetNotAfter() int64 {
 	return 0
 }
 
+func (x *CertBundle) GetUse() CertUse {
+	if x != nil {
+		return x.Use
+	}
+	return CertUse_CERT_USE_UNSPECIFIED
+}
+
+func (x *CertBundle) GetAccountHash() []byte {
+	if x != nil {
+		return x.AccountHash
+	}
+	return nil
+}
+
+func (x *CertBundle) GetBlockRootEpoch() []byte {
+	if x != nil {
+		return x.BlockRootEpoch
+	}
+	return nil
+}
+
 type AcmeChallenge struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	TokenId       []byte                 `protobuf:"bytes,1,opt,name=token_id,json=tokenId,proto3" json:"token_id,omitempty"`
@@ -1711,7 +3090,7 @@ type AcmeChallenge struct {
 
 func (x *AcmeChallenge) Reset() {
 	*x = AcmeChallenge{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[23]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1723,7 +3102,7 @@ func (x *AcmeChallenge) String() string {
 func (*AcmeChallenge) ProtoMessage() {}
 
 func (x *AcmeChallenge) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[23]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1736,7 +3115,7 @@ func (x *AcmeChallenge) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AcmeChallenge.ProtoReflect.Descriptor instead.
 func (*AcmeChallenge) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{23}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *AcmeChallenge) GetTokenId() []byte {
@@ -1776,7 +3155,7 @@ type ServerTime struct {
 
 func (x *ServerTime) Reset() {
 	*x = ServerTime{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[24]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1788,7 +3167,7 @@ func (x *ServerTime) String() string {
 func (*ServerTime) ProtoMessage() {}
 
 func (x *ServerTime) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[24]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1801,7 +3180,7 @@ func (x *ServerTime) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServerTime.ProtoReflect.Descriptor instead.
 func (*ServerTime) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{24}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *ServerTime) GetNow() int64 {
@@ -1824,17 +3203,31 @@ type NodeConfig struct {
 	Upstreams         []*Upstream            `protobuf:"bytes,9,rep,name=upstreams,proto3" json:"upstreams,omitempty"`
 	Groups            []*UpstreamGroup       `protobuf:"bytes,10,rep,name=groups,proto3" json:"groups,omitempty"`
 	Rules             []*ResolverRule        `protobuf:"bytes,11,rep,name=rules,proto3" json:"rules,omitempty"`
-	ProofKey          []byte                 `protobuf:"bytes,12,opt,name=proof_key,json=proofKey,proto3" json:"proof_key,omitempty"`
 	SpoolPublicKey    []byte                 `protobuf:"bytes,13,opt,name=spool_public_key,json=spoolPublicKey,proto3" json:"spool_public_key,omitempty"`
 	XraySchemaVersion string                 `protobuf:"bytes,14,opt,name=xray_schema_version,json=xraySchemaVersion,proto3" json:"xray_schema_version,omitempty"`
 	XrayConfigs       []*XrayConfig          `protobuf:"bytes,15,rep,name=xray_configs,json=xrayConfigs,proto3" json:"xray_configs,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// P4b additions (p4b-proxy 3.4). Unspecified grant_width reads as exact.
+	GrantWidth       GrantWidth `protobuf:"varint,16,opt,name=grant_width,json=grantWidth,proto3,enum=ctrlz.hub.v1.GrantWidth" json:"grant_width,omitempty"`
+	ProbeUrls        []string   `protobuf:"bytes,17,rep,name=probe_urls,json=probeUrls,proto3" json:"probe_urls,omitempty"` // 0 to 2
+	XrayFetchVersion string     `protobuf:"bytes,18,opt,name=xray_fetch_version,json=xrayFetchVersion,proto3" json:"xray_fetch_version,omitempty"`
+	BlockRootEpoch   []byte     `protobuf:"bytes,19,opt,name=block_root_epoch,json=blockRootEpoch,proto3" json:"block_root_epoch,omitempty"` // empty or 8 bytes
+	// D82 (contract 5.2b): the node's third address, free Plain DNS only. Both
+	// empty when the node has none, both set otherwise.
+	FreeBindIp       []byte `protobuf:"bytes,20,opt,name=free_bind_ip,json=freeBindIp,proto3" json:"free_bind_ip,omitempty"`
+	FreeAdvertisedIp []byte `protobuf:"bytes,21,opt,name=free_advertised_ip,json=freeAdvertisedIp,proto3" json:"free_advertised_ip,omitempty"`
+	// 22 is P7's (node_target_version, p7-admin-ops 10.3). p6-ops 7.4 counted on 20 and 21
+	// for these two, which D82 took first, so they follow P7's number.
+	// root_chain is the marshalled Envelopes of the newest 16 root versions from 2 up (p6-ops 4.2).
+	RootChain [][]byte `protobuf:"bytes,23,rep,name=root_chain,json=rootChain,proto3" json:"root_chain,omitempty"`
+	// wanted_bundles replaces xray_fetch_version (p6-ops 7.1); O13b reserves 18 afterwards.
+	WantedBundles []*WantedBundle `protobuf:"bytes,24,rep,name=wanted_bundles,json=wantedBundles,proto3" json:"wanted_bundles,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *NodeConfig) Reset() {
 	*x = NodeConfig{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[25]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1846,7 +3239,7 @@ func (x *NodeConfig) String() string {
 func (*NodeConfig) ProtoMessage() {}
 
 func (x *NodeConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[25]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1859,7 +3252,7 @@ func (x *NodeConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeConfig.ProtoReflect.Descriptor instead.
 func (*NodeConfig) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{25}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *NodeConfig) GetVersion() uint64 {
@@ -1939,13 +3332,6 @@ func (x *NodeConfig) GetRules() []*ResolverRule {
 	return nil
 }
 
-func (x *NodeConfig) GetProofKey() []byte {
-	if x != nil {
-		return x.ProofKey
-	}
-	return nil
-}
-
 func (x *NodeConfig) GetSpoolPublicKey() []byte {
 	if x != nil {
 		return x.SpoolPublicKey
@@ -1967,6 +3353,62 @@ func (x *NodeConfig) GetXrayConfigs() []*XrayConfig {
 	return nil
 }
 
+func (x *NodeConfig) GetGrantWidth() GrantWidth {
+	if x != nil {
+		return x.GrantWidth
+	}
+	return GrantWidth_GRANT_WIDTH_UNSPECIFIED
+}
+
+func (x *NodeConfig) GetProbeUrls() []string {
+	if x != nil {
+		return x.ProbeUrls
+	}
+	return nil
+}
+
+func (x *NodeConfig) GetXrayFetchVersion() string {
+	if x != nil {
+		return x.XrayFetchVersion
+	}
+	return ""
+}
+
+func (x *NodeConfig) GetBlockRootEpoch() []byte {
+	if x != nil {
+		return x.BlockRootEpoch
+	}
+	return nil
+}
+
+func (x *NodeConfig) GetFreeBindIp() []byte {
+	if x != nil {
+		return x.FreeBindIp
+	}
+	return nil
+}
+
+func (x *NodeConfig) GetFreeAdvertisedIp() []byte {
+	if x != nil {
+		return x.FreeAdvertisedIp
+	}
+	return nil
+}
+
+func (x *NodeConfig) GetRootChain() [][]byte {
+	if x != nil {
+		return x.RootChain
+	}
+	return nil
+}
+
+func (x *NodeConfig) GetWantedBundles() []*WantedBundle {
+	if x != nil {
+		return x.WantedBundles
+	}
+	return nil
+}
+
 type Upstream struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	Id              []byte                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -1984,7 +3426,7 @@ type Upstream struct {
 
 func (x *Upstream) Reset() {
 	*x = Upstream{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[26]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1996,7 +3438,7 @@ func (x *Upstream) String() string {
 func (*Upstream) ProtoMessage() {}
 
 func (x *Upstream) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[26]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2009,7 +3451,7 @@ func (x *Upstream) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Upstream.ProtoReflect.Descriptor instead.
 func (*Upstream) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{26}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *Upstream) GetId() []byte {
@@ -2085,7 +3527,7 @@ type UpstreamGroup struct {
 
 func (x *UpstreamGroup) Reset() {
 	*x = UpstreamGroup{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[27]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2097,7 +3539,7 @@ func (x *UpstreamGroup) String() string {
 func (*UpstreamGroup) ProtoMessage() {}
 
 func (x *UpstreamGroup) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[27]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2110,7 +3552,7 @@ func (x *UpstreamGroup) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpstreamGroup.ProtoReflect.Descriptor instead.
 func (*UpstreamGroup) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{27}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *UpstreamGroup) GetName() string {
@@ -2140,7 +3582,7 @@ type ResolverRule struct {
 
 func (x *ResolverRule) Reset() {
 	*x = ResolverRule{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[28]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2152,7 +3594,7 @@ func (x *ResolverRule) String() string {
 func (*ResolverRule) ProtoMessage() {}
 
 func (x *ResolverRule) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[28]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2165,7 +3607,7 @@ func (x *ResolverRule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolverRule.ProtoReflect.Descriptor instead.
 func (*ResolverRule) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{28}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *ResolverRule) GetOrder() uint32 {
@@ -2204,20 +3646,23 @@ func (x *ResolverRule) GetFinalDefault() bool {
 }
 
 type XrayConfig struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            []byte                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	Location      uint32                 `protobuf:"varint,2,opt,name=location,proto3" json:"location,omitempty"`
-	Tag           string                 `protobuf:"bytes,3,opt,name=tag,proto3" json:"tag,omitempty"`
-	Priority      uint32                 `protobuf:"varint,4,opt,name=priority,proto3" json:"priority,omitempty"`
-	Enabled       bool                   `protobuf:"varint,5,opt,name=enabled,proto3" json:"enabled,omitempty"`
-	FragmentJson  []byte                 `protobuf:"bytes,6,opt,name=fragment_json,json=fragmentJson,proto3" json:"fragment_json,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Id           []byte                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Location     uint32                 `protobuf:"varint,2,opt,name=location,proto3" json:"location,omitempty"`
+	Tag          string                 `protobuf:"bytes,3,opt,name=tag,proto3" json:"tag,omitempty"`
+	Priority     uint32                 `protobuf:"varint,4,opt,name=priority,proto3" json:"priority,omitempty"`
+	Enabled      bool                   `protobuf:"varint,5,opt,name=enabled,proto3" json:"enabled,omitempty"`
+	FragmentJson []byte                 `protobuf:"bytes,6,opt,name=fragment_json,json=fragmentJson,proto3" json:"fragment_json,omitempty"`
+	// Paths the admin accepted as unknown to the allow-list (p4b-proxy 7.3), each inside
+	// one outbound. enabled is always true on the wire: disabled rows are not sent.
+	AcceptedUnknown []string `protobuf:"bytes,7,rep,name=accepted_unknown,json=acceptedUnknown,proto3" json:"accepted_unknown,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *XrayConfig) Reset() {
 	*x = XrayConfig{}
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[29]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2229,7 +3674,7 @@ func (x *XrayConfig) String() string {
 func (*XrayConfig) ProtoMessage() {}
 
 func (x *XrayConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[29]
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2242,7 +3687,7 @@ func (x *XrayConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use XrayConfig.ProtoReflect.Descriptor instead.
 func (*XrayConfig) Descriptor() ([]byte, []int) {
-	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{29}
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *XrayConfig) GetId() []byte {
@@ -2287,6 +3732,428 @@ func (x *XrayConfig) GetFragmentJson() []byte {
 	return nil
 }
 
+func (x *XrayConfig) GetAcceptedUnknown() []string {
+	if x != nil {
+		return x.AcceptedUnknown
+	}
+	return nil
+}
+
+// P5 (p5-analytics 10.2): one Domain Test. The node that `zone.Target` names for the
+// Endpoint runs its own DecideWithPre with Trace on the name and reports what it
+// would do. test_id is 16 bytes, qname_wire a canonical wire name, qtype 1 (A) or 28
+// (AAAA), source_ip the browser's address (4 or 16 bytes, or empty) for the source
+// geography, and client_label empty or a client label of the Endpoint.
+type DomainTest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TestId        []byte                 `protobuf:"bytes,1,opt,name=test_id,json=testId,proto3" json:"test_id,omitempty"`
+	EndpointId    []byte                 `protobuf:"bytes,2,opt,name=endpoint_id,json=endpointId,proto3" json:"endpoint_id,omitempty"`
+	ClientLabel   string                 `protobuf:"bytes,3,opt,name=client_label,json=clientLabel,proto3" json:"client_label,omitempty"`
+	QnameWire     []byte                 `protobuf:"bytes,4,opt,name=qname_wire,json=qnameWire,proto3" json:"qname_wire,omitempty"`
+	Qtype         uint32                 `protobuf:"varint,5,opt,name=qtype,proto3" json:"qtype,omitempty"`
+	SourceIp      []byte                 `protobuf:"bytes,6,opt,name=source_ip,json=sourceIp,proto3" json:"source_ip,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DomainTest) Reset() {
+	*x = DomainTest{}
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[40]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DomainTest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DomainTest) ProtoMessage() {}
+
+func (x *DomainTest) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[40]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DomainTest.ProtoReflect.Descriptor instead.
+func (*DomainTest) Descriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{40}
+}
+
+func (x *DomainTest) GetTestId() []byte {
+	if x != nil {
+		return x.TestId
+	}
+	return nil
+}
+
+func (x *DomainTest) GetEndpointId() []byte {
+	if x != nil {
+		return x.EndpointId
+	}
+	return nil
+}
+
+func (x *DomainTest) GetClientLabel() string {
+	if x != nil {
+		return x.ClientLabel
+	}
+	return ""
+}
+
+func (x *DomainTest) GetQnameWire() []byte {
+	if x != nil {
+		return x.QnameWire
+	}
+	return nil
+}
+
+func (x *DomainTest) GetQtype() uint32 {
+	if x != nil {
+		return x.Qtype
+	}
+	return 0
+}
+
+func (x *DomainTest) GetSourceIp() []byte {
+	if x != nil {
+		return x.SourceIp
+	}
+	return nil
+}
+
+// The answer to a DomainTest. A non-empty error (endpoint_unknown, hard_disabled, busy)
+// means the other fields are empty. Every string is printable ASCII.
+type DomainTestResult struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	TestId         []byte                 `protobuf:"bytes,1,opt,name=test_id,json=testId,proto3" json:"test_id,omitempty"`
+	Error          string                 `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
+	Rcode          uint32                 `protobuf:"varint,3,opt,name=rcode,proto3" json:"rcode,omitempty"`
+	Rd             bool                   `protobuf:"varint,4,opt,name=rd,proto3" json:"rd,omitempty"`
+	Ra             bool                   `protobuf:"varint,5,opt,name=ra,proto3" json:"ra,omitempty"`
+	Ad             bool                   `protobuf:"varint,6,opt,name=ad,proto3" json:"ad,omitempty"`
+	Cd             bool                   `protobuf:"varint,7,opt,name=cd,proto3" json:"cd,omitempty"`
+	Answers        []*DomainTestAnswer    `protobuf:"bytes,8,rep,name=answers,proto3" json:"answers,omitempty"`
+	Action         v11.Action             `protobuf:"varint,9,opt,name=action,proto3,enum=ctrlz.common.v1.Action" json:"action,omitempty"`
+	Stage          v11.Stage              `protobuf:"varint,10,opt,name=stage,proto3,enum=ctrlz.common.v1.Stage" json:"stage,omitempty"`
+	DecisionRef    string                 `protobuf:"bytes,11,opt,name=decision_ref,json=decisionRef,proto3" json:"decision_ref,omitempty"`
+	Slot           uint32                 `protobuf:"varint,12,opt,name=slot,proto3" json:"slot,omitempty"`
+	Location       uint32                 `protobuf:"varint,13,opt,name=location,proto3" json:"location,omitempty"`
+	Flags          []string               `protobuf:"bytes,14,rep,name=flags,proto3" json:"flags,omitempty"`
+	TrafficCat     uint32                 `protobuf:"varint,15,opt,name=traffic_cat,json=trafficCat,proto3" json:"traffic_cat,omitempty"`
+	Trace          []*DomainTestTrace     `protobuf:"bytes,16,rep,name=trace,proto3" json:"trace,omitempty"`
+	ConfigSeq      uint64                 `protobuf:"varint,17,opt,name=config_seq,json=configSeq,proto3" json:"config_seq,omitempty"`
+	CatalogVersion uint64                 `protobuf:"varint,18,opt,name=catalog_version,json=catalogVersion,proto3" json:"catalog_version,omitempty"`
+	LatencyUs      uint32                 `protobuf:"varint,19,opt,name=latency_us,json=latencyUs,proto3" json:"latency_us,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *DomainTestResult) Reset() {
+	*x = DomainTestResult{}
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[41]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DomainTestResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DomainTestResult) ProtoMessage() {}
+
+func (x *DomainTestResult) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[41]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DomainTestResult.ProtoReflect.Descriptor instead.
+func (*DomainTestResult) Descriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{41}
+}
+
+func (x *DomainTestResult) GetTestId() []byte {
+	if x != nil {
+		return x.TestId
+	}
+	return nil
+}
+
+func (x *DomainTestResult) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
+func (x *DomainTestResult) GetRcode() uint32 {
+	if x != nil {
+		return x.Rcode
+	}
+	return 0
+}
+
+func (x *DomainTestResult) GetRd() bool {
+	if x != nil {
+		return x.Rd
+	}
+	return false
+}
+
+func (x *DomainTestResult) GetRa() bool {
+	if x != nil {
+		return x.Ra
+	}
+	return false
+}
+
+func (x *DomainTestResult) GetAd() bool {
+	if x != nil {
+		return x.Ad
+	}
+	return false
+}
+
+func (x *DomainTestResult) GetCd() bool {
+	if x != nil {
+		return x.Cd
+	}
+	return false
+}
+
+func (x *DomainTestResult) GetAnswers() []*DomainTestAnswer {
+	if x != nil {
+		return x.Answers
+	}
+	return nil
+}
+
+func (x *DomainTestResult) GetAction() v11.Action {
+	if x != nil {
+		return x.Action
+	}
+	return v11.Action(0)
+}
+
+func (x *DomainTestResult) GetStage() v11.Stage {
+	if x != nil {
+		return x.Stage
+	}
+	return v11.Stage(0)
+}
+
+func (x *DomainTestResult) GetDecisionRef() string {
+	if x != nil {
+		return x.DecisionRef
+	}
+	return ""
+}
+
+func (x *DomainTestResult) GetSlot() uint32 {
+	if x != nil {
+		return x.Slot
+	}
+	return 0
+}
+
+func (x *DomainTestResult) GetLocation() uint32 {
+	if x != nil {
+		return x.Location
+	}
+	return 0
+}
+
+func (x *DomainTestResult) GetFlags() []string {
+	if x != nil {
+		return x.Flags
+	}
+	return nil
+}
+
+func (x *DomainTestResult) GetTrafficCat() uint32 {
+	if x != nil {
+		return x.TrafficCat
+	}
+	return 0
+}
+
+func (x *DomainTestResult) GetTrace() []*DomainTestTrace {
+	if x != nil {
+		return x.Trace
+	}
+	return nil
+}
+
+func (x *DomainTestResult) GetConfigSeq() uint64 {
+	if x != nil {
+		return x.ConfigSeq
+	}
+	return 0
+}
+
+func (x *DomainTestResult) GetCatalogVersion() uint64 {
+	if x != nil {
+		return x.CatalogVersion
+	}
+	return 0
+}
+
+func (x *DomainTestResult) GetLatencyUs() uint32 {
+	if x != nil {
+		return x.LatencyUs
+	}
+	return 0
+}
+
+type DomainTestAnswer struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Type          string                 `protobuf:"bytes,1,opt,name=type,proto3" json:"type,omitempty"`
+	Ttl           uint32                 `protobuf:"varint,2,opt,name=ttl,proto3" json:"ttl,omitempty"`
+	Data          string                 `protobuf:"bytes,3,opt,name=data,proto3" json:"data,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DomainTestAnswer) Reset() {
+	*x = DomainTestAnswer{}
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[42]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DomainTestAnswer) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DomainTestAnswer) ProtoMessage() {}
+
+func (x *DomainTestAnswer) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[42]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DomainTestAnswer.ProtoReflect.Descriptor instead.
+func (*DomainTestAnswer) Descriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{42}
+}
+
+func (x *DomainTestAnswer) GetType() string {
+	if x != nil {
+		return x.Type
+	}
+	return ""
+}
+
+func (x *DomainTestAnswer) GetTtl() uint32 {
+	if x != nil {
+		return x.Ttl
+	}
+	return 0
+}
+
+func (x *DomainTestAnswer) GetData() string {
+	if x != nil {
+		return x.Data
+	}
+	return ""
+}
+
+type DomainTestTrace struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Level         uint32                 `protobuf:"varint,1,opt,name=level,proto3" json:"level,omitempty"`
+	Stage         v11.Stage              `protobuf:"varint,2,opt,name=stage,proto3,enum=ctrlz.common.v1.Stage" json:"stage,omitempty"`
+	Slot          uint32                 `protobuf:"varint,3,opt,name=slot,proto3" json:"slot,omitempty"`
+	Hit           bool                   `protobuf:"varint,4,opt,name=hit,proto3" json:"hit,omitempty"`
+	Detail        string                 `protobuf:"bytes,5,opt,name=detail,proto3" json:"detail,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DomainTestTrace) Reset() {
+	*x = DomainTestTrace{}
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[43]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DomainTestTrace) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DomainTestTrace) ProtoMessage() {}
+
+func (x *DomainTestTrace) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_hub_v1_hub_proto_msgTypes[43]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DomainTestTrace.ProtoReflect.Descriptor instead.
+func (*DomainTestTrace) Descriptor() ([]byte, []int) {
+	return file_ctrlz_hub_v1_hub_proto_rawDescGZIP(), []int{43}
+}
+
+func (x *DomainTestTrace) GetLevel() uint32 {
+	if x != nil {
+		return x.Level
+	}
+	return 0
+}
+
+func (x *DomainTestTrace) GetStage() v11.Stage {
+	if x != nil {
+		return x.Stage
+	}
+	return v11.Stage(0)
+}
+
+func (x *DomainTestTrace) GetSlot() uint32 {
+	if x != nil {
+		return x.Slot
+	}
+	return 0
+}
+
+func (x *DomainTestTrace) GetHit() bool {
+	if x != nil {
+		return x.Hit
+	}
+	return false
+}
+
+func (x *DomainTestTrace) GetDetail() string {
+	if x != nil {
+		return x.Detail
+	}
+	return ""
+}
+
 var File_ctrlz_hub_v1_hub_proto protoreflect.FileDescriptor
 
 const file_ctrlz_hub_v1_hub_proto_rawDesc = "" +
@@ -2322,7 +4189,7 @@ const file_ctrlz_hub_v1_hub_proto_rawDesc = "" +
 	"\x11RenewCertResponse\x12\x19\n" +
 	"\bcert_der\x18\x01 \x01(\fR\acertDer\x12 \n" +
 	"\fca_chain_der\x18\x02 \x03(\fR\n" +
-	"caChainDer\"\xb9\x04\n" +
+	"caChainDer\"\xa0\x05\n" +
 	"\vNodeMessage\x127\n" +
 	"\theartbeat\x18\x01 \x01(\v2\x17.ctrlz.hub.v1.HeartbeatH\x00R\theartbeat\x12>\n" +
 	"\fapply_result\x18\x02 \x01(\v2\x19.ctrlz.hub.v1.ApplyResultH\x00R\vapplyResult\x12M\n" +
@@ -2330,10 +4197,12 @@ const file_ctrlz_hub_v1_hub_proto_rawDesc = "" +
 	"\x0erevocation_ack\x18\x04 \x01(\v2\x1b.ctrlz.hub.v1.RevocationAckH\x00R\rrevocationAck\x122\n" +
 	"\bacme_ack\x18\x05 \x01(\v2\x15.ctrlz.hub.v1.AcmeAckH\x00R\aacmeAck\x128\n" +
 	"\n" +
-	"learned_ip\x18\x06 \x01(\v2\x17.ctrlz.hub.v1.LearnedIPH\x00R\tlearnedIp\x12M\n" +
-	"\x11proof_observation\x18\a \x01(\v2\x1e.ctrlz.hub.v1.ProofObservationH\x00R\x10proofObservation\x12W\n" +
-	"\x15block_unblock_request\x18\b \x01(\v2!.ctrlz.hub.v1.BlockUnblockRequestH\x00R\x13blockUnblockRequestB\x06\n" +
-	"\x04body\"\xda\x03\n" +
+	"learned_ip\x18\x06 \x01(\v2\x17.ctrlz.hub.v1.LearnedIPH\x00R\tlearnedIp\x12W\n" +
+	"\x15block_unblock_request\x18\b \x01(\v2!.ctrlz.hub.v1.BlockUnblockRequestH\x00R\x13blockUnblockRequest\x12K\n" +
+	"\x11block_key_request\x18\t \x01(\v2\x1d.ctrlz.hub.v1.BlockKeyRequestH\x00R\x0fblockKeyRequest\x12N\n" +
+	"\x12domain_test_result\x18\n" +
+	" \x01(\v2\x1e.ctrlz.hub.v1.DomainTestResultH\x00R\x10domainTestResultB\x06\n" +
+	"\x04bodyJ\x04\b\a\x10\bR\x11proof_observation\"\x93\t\n" +
 	"\tHeartbeat\x12\x1b\n" +
 	"\tnode_time\x18\x01 \x01(\x03R\bnodeTime\x12\x1f\n" +
 	"\vapplied_seq\x18\x02 \x01(\x04R\n" +
@@ -2348,7 +4217,71 @@ const file_ctrlz_hub_v1_hub_proto_rawDesc = "" +
 	"\tupstreams\x18\n" +
 	" \x03(\v2\x1c.ctrlz.hub.v1.UpstreamHealthR\tupstreams\x12:\n" +
 	"\tlocations\x18\v \x03(\v2\x1c.ctrlz.hub.v1.LocationHealthR\tlocations\x12\x1b\n" +
-	"\tpeer_view\x18\f \x01(\fR\bpeerView\"Y\n" +
+	"\tpeer_view\x18\f \x01(\fR\bpeerView\x12.\n" +
+	"\x13node_config_version\x18\r \x01(\x04R\x11nodeConfigVersion\x12\x10\n" +
+	"\x03qps\x18\x0e \x01(\rR\x03qps\x12,\n" +
+	"\x12cache_hit_permille\x18\x0f \x01(\rR\x10cacheHitPermille\x12@\n" +
+	"\fxray_configs\x18\x10 \x03(\v2\x1d.ctrlz.hub.v1.XrayConfigStateR\vxrayConfigs\x12.\n" +
+	"\x05proxy\x18\x11 \x01(\v2\x18.ctrlz.hub.v1.ProxyStateR\x05proxy\x12/\n" +
+	"\x06faults\x18\x12 \x03(\x0e2\x17.ctrlz.hub.v1.NodeFaultR\x06faults\x12A\n" +
+	"\fxray_upgrade\x18\x13 \x01(\v2\x1e.ctrlz.hub.v1.XrayUpgradeStateR\vxrayUpgrade\x126\n" +
+	"\n" +
+	"bind_error\x18\x14 \x01(\x0e2\x17.ctrlz.hub.v1.BindErrorR\tbindError\x12\x1f\n" +
+	"\vspool_bytes\x18\x15 \x01(\x04R\n" +
+	"spoolBytes\x12,\n" +
+	"\x12spool_dropped_rows\x18\x16 \x01(\x04R\x10spoolDroppedRows\x124\n" +
+	"\abundles\x18\x17 \x03(\v2\x1a.ctrlz.hub.v1.BundleReportR\abundles\x12!\n" +
+	"\froot_version\x18\x18 \x01(\x04R\vrootVersion\x129\n" +
+	"\troot_zone\x18\x19 \x01(\v2\x1c.ctrlz.hub.v1.RootZoneReportR\brootZone\x12'\n" +
+	"\x0freboot_required\x18\x1a \x01(\bR\x0erebootRequired\x12\x1d\n" +
+	"\n" +
+	"os_version\x18\x1b \x01(\tR\tosVersion\"\xc9\x01\n" +
+	"\fBundleReport\x12'\n" +
+	"\x04kind\x18\x01 \x01(\x0e2\x13.ctrlz.sign.v1.KindR\x04kind\x12\x18\n" +
+	"\aversion\x18\x02 \x01(\x04R\aversion\x125\n" +
+	"\x05state\x18\x03 \x01(\x0e2\x1f.ctrlz.hub.v1.BundleReportStateR\x05state\x12\x12\n" +
+	"\x04code\x18\x04 \x01(\tR\x04code\x12+\n" +
+	"\x11installed_version\x18\x05 \x01(\x04R\x10installedVersion\"z\n" +
+	"\x0eRootZoneReport\x121\n" +
+	"\x05state\x18\x01 \x01(\x0e2\x1b.ctrlz.hub.v1.RootZoneStateR\x05state\x12\x16\n" +
+	"\x06serial\x18\x02 \x01(\rR\x06serial\x12\x1d\n" +
+	"\n" +
+	"expires_at\x18\x03 \x01(\x03R\texpiresAt\"Q\n" +
+	"\fWantedBundle\x12'\n" +
+	"\x04kind\x18\x01 \x01(\x0e2\x13.ctrlz.sign.v1.KindR\x04kind\x12\x18\n" +
+	"\aversion\x18\x02 \x01(\x04R\aversion\"\xd2\x01\n" +
+	"\x0fXrayConfigState\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\fR\x02id\x12'\n" +
+	"\x0ffragment_sha256\x18\x02 \x01(\fR\x0efragmentSha256\x127\n" +
+	"\x05state\x18\x03 \x01(\x0e2!.ctrlz.hub.v1.XrayConfigStateKindR\x05state\x12\x14\n" +
+	"\x05error\x18\x04 \x01(\tR\x05error\x12\x18\n" +
+	"\ahealthy\x18\x05 \x01(\bR\ahealthy\x12\x1d\n" +
+	"\n" +
+	"latency_ms\x18\x06 \x01(\rR\tlatencyMs\"U\n" +
+	"\n" +
+	"ProxyState\x12\x1c\n" +
+	"\tlistening\x18\x01 \x01(\bR\tlistening\x12)\n" +
+	"\x10open_connections\x18\x02 \x01(\rR\x0fopenConnections\"\x8f\x01\n" +
+	"\x10XrayUpgradeState\x12\x18\n" +
+	"\afetched\x18\x01 \x01(\tR\afetched\x12\x18\n" +
+	"\aversion\x18\x02 \x01(\tR\aversion\x12\x0e\n" +
+	"\x02ok\x18\x03 \x01(\bR\x02ok\x12\x1d\n" +
+	"\n" +
+	"failed_ids\x18\x04 \x03(\fR\tfailedIds\x12\x18\n" +
+	"\ablocked\x18\x05 \x01(\bR\ablocked\"\xc1\x01\n" +
+	"\bPeerView\x12,\n" +
+	"\x12pair_table_version\x18\x01 \x01(\x04R\x10pairTableVersion\x12-\n" +
+	"\x05peers\x18\x02 \x03(\v2\x17.ctrlz.hub.v1.PeerProbeR\x05peers\x12<\n" +
+	"\flast_refusal\x18\x03 \x01(\x0e2\x19.ctrlz.hub.v1.PushRefusalR\vlastRefusal\x12\x1a\n" +
+	"\brefusals\x18\x04 \x01(\x04R\brefusals\"\x8e\x01\n" +
+	"\tPeerProbe\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\fR\x06nodeId\x12\x14\n" +
+	"\x05known\x18\x02 \x01(\bR\x05known\x12\x12\n" +
+	"\x04down\x18\x03 \x01(\bR\x04down\x12\x1f\n" +
+	"\vproxy_known\x18\x04 \x01(\bR\n" +
+	"proxyKnown\x12\x1d\n" +
+	"\n" +
+	"proxy_down\x18\x05 \x01(\bR\tproxyDown\"Y\n" +
 	"\x0eUpstreamHealth\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\fR\x02id\x12\x18\n" +
 	"\ahealthy\x18\x02 \x01(\bR\ahealthy\x12\x1d\n" +
@@ -2381,20 +4314,19 @@ const file_ctrlz_hub_v1_hub_proto_rawDesc = "" +
 	"\tsource_ip\x18\x02 \x01(\fR\bsourceIp\x125\n" +
 	"\bprotocol\x18\x03 \x01(\x0e2\x19.ctrlz.common.v1.ProtocolR\bprotocol\x12\x1f\n" +
 	"\vobserved_at\x18\x04 \x01(\x03R\n" +
-	"observedAt\"\x9d\x01\n" +
-	"\x10ProofObservation\x12\x14\n" +
-	"\x05label\x18\x01 \x01(\tR\x05label\x12\x1b\n" +
-	"\tsource_ip\x18\x02 \x01(\fR\bsourceIp\x125\n" +
-	"\bprotocol\x18\x03 \x01(\x0e2\x19.ctrlz.common.v1.ProtocolR\bprotocol\x12\x1f\n" +
-	"\vobserved_at\x18\x04 \x01(\x03R\n" +
-	"observedAt\"\x7f\n" +
+	"observedAt\"\x9e\x01\n" +
 	"\x13BlockUnblockRequest\x12\x1f\n" +
 	"\vendpoint_id\x18\x01 \x01(\fR\n" +
 	"endpointId\x12\x1d\n" +
 	"\n" +
 	"qname_wire\x18\x02 \x01(\fR\tqnameWire\x12\x18\n" +
 	"\amessage\x18\x03 \x01(\tR\amessage\x12\x0e\n" +
-	"\x02at\x18\x04 \x01(\x03R\x02at\"\x8d\x03\n" +
+	"\x02at\x18\x04 \x01(\x03R\x02at\x12\x1d\n" +
+	"\n" +
+	"profile_id\x18\x05 \x01(\fR\tprofileId\"2\n" +
+	"\x0fBlockKeyRequest\x12\x1f\n" +
+	"\vendpoint_id\x18\x01 \x01(\fR\n" +
+	"endpointId\"\xf9\x04\n" +
 	"\n" +
 	"HubMessage\x12;\n" +
 	"\vhead_notice\x18\x01 \x01(\v2\x18.ctrlz.hub.v1.HeadNoticeH\x00R\n" +
@@ -2408,20 +4340,37 @@ const file_ctrlz_hub_v1_hub_proto_rawDesc = "" +
 	"certBundle\x12D\n" +
 	"\x0eacme_challenge\x18\x05 \x01(\v2\x1b.ctrlz.hub.v1.AcmeChallengeH\x00R\racmeChallenge\x12;\n" +
 	"\vserver_time\x18\x06 \x01(\v2\x18.ctrlz.hub.v1.ServerTimeH\x00R\n" +
-	"serverTimeB\x06\n" +
-	"\x04body\"k\n" +
+	"serverTime\x128\n" +
+	"\n" +
+	"pair_table\x18\a \x01(\v2\x17.ctrlz.sign.v1.EnvelopeH\x00R\tpairTable\x12<\n" +
+	"\ffree_dns_off\x18\b \x01(\v2\x18.ctrlz.hub.v1.FreeDnsOffH\x00R\n" +
+	"freeDnsOff\x125\n" +
+	"\trole_hold\x18\t \x01(\v2\x16.ctrlz.hub.v1.RoleHoldH\x00R\broleHold\x12;\n" +
+	"\vdomain_test\x18\n" +
+	" \x01(\v2\x18.ctrlz.hub.v1.DomainTestH\x00R\n" +
+	"domainTestB\x06\n" +
+	"\x04body\"&\n" +
+	"\n" +
+	"FreeDnsOff\x12\x18\n" +
+	"\aversion\x18\x01 \x01(\x04R\aversion\"J\n" +
+	"\bRoleHold\x12\x12\n" +
+	"\x04held\x18\x01 \x01(\bR\x04held\x12*\n" +
+	"\x11role_addrs_sha256\x18\x02 \x01(\fR\x0froleAddrsSha256\"k\n" +
 	"\n" +
 	"HeadNotice\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x121\n" +
 	"\x05class\x18\x02 \x01(\x0e2\x1b.ctrlz.common.v1.EntryClassR\x05class\x12\x18\n" +
-	"\arelease\x18\x03 \x01(\bR\arelease\"\x90\x01\n" +
+	"\arelease\x18\x03 \x01(\bR\arelease\"\x86\x02\n" +
 	"\n" +
 	"CertBundle\x12'\n" +
 	"\x04kind\x18\x01 \x01(\x0e2\x13.ctrlz.sign.v1.KindR\x04kind\x12\x1f\n" +
 	"\vwrapped_key\x18\x02 \x01(\fR\n" +
 	"wrappedKey\x12\x1b\n" +
 	"\tchain_pem\x18\x03 \x01(\fR\bchainPem\x12\x1b\n" +
-	"\tnot_after\x18\x04 \x01(\x03R\bnotAfter\"s\n" +
+	"\tnot_after\x18\x04 \x01(\x03R\bnotAfter\x12'\n" +
+	"\x03use\x18\x05 \x01(\x0e2\x15.ctrlz.hub.v1.CertUseR\x03use\x12!\n" +
+	"\faccount_hash\x18\x06 \x01(\fR\vaccountHash\x12(\n" +
+	"\x10block_root_epoch\x18\a \x01(\fR\x0eblockRootEpoch\"s\n" +
 	"\rAcmeChallenge\x12\x19\n" +
 	"\btoken_id\x18\x01 \x01(\fR\atokenId\x12\x12\n" +
 	"\x04fqdn\x18\x02 \x01(\tR\x04fqdn\x12\x14\n" +
@@ -2430,7 +4379,7 @@ const file_ctrlz_hub_v1_hub_proto_rawDesc = "" +
 	"expires_at\x18\x04 \x01(\x03R\texpiresAt\"\x1e\n" +
 	"\n" +
 	"ServerTime\x12\x10\n" +
-	"\x03now\x18\x01 \x01(\x03R\x03now\"\x88\x05\n" +
+	"\x03now\x18\x01 \x01(\x03R\x03now\"\xe0\a\n" +
 	"\n" +
 	"NodeConfig\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\x04R\aversion\x12\x1e\n" +
@@ -2444,11 +4393,22 @@ const file_ctrlz_hub_v1_hub_proto_rawDesc = "" +
 	"\tupstreams\x18\t \x03(\v2\x16.ctrlz.hub.v1.UpstreamR\tupstreams\x123\n" +
 	"\x06groups\x18\n" +
 	" \x03(\v2\x1b.ctrlz.hub.v1.UpstreamGroupR\x06groups\x120\n" +
-	"\x05rules\x18\v \x03(\v2\x1a.ctrlz.hub.v1.ResolverRuleR\x05rules\x12\x1b\n" +
-	"\tproof_key\x18\f \x01(\fR\bproofKey\x12(\n" +
+	"\x05rules\x18\v \x03(\v2\x1a.ctrlz.hub.v1.ResolverRuleR\x05rules\x12(\n" +
 	"\x10spool_public_key\x18\r \x01(\fR\x0espoolPublicKey\x12.\n" +
 	"\x13xray_schema_version\x18\x0e \x01(\tR\x11xraySchemaVersion\x12;\n" +
-	"\fxray_configs\x18\x0f \x03(\v2\x18.ctrlz.hub.v1.XrayConfigR\vxrayConfigs\"\xad\x02\n" +
+	"\fxray_configs\x18\x0f \x03(\v2\x18.ctrlz.hub.v1.XrayConfigR\vxrayConfigs\x129\n" +
+	"\vgrant_width\x18\x10 \x01(\x0e2\x18.ctrlz.hub.v1.GrantWidthR\n" +
+	"grantWidth\x12\x1d\n" +
+	"\n" +
+	"probe_urls\x18\x11 \x03(\tR\tprobeUrls\x12,\n" +
+	"\x12xray_fetch_version\x18\x12 \x01(\tR\x10xrayFetchVersion\x12(\n" +
+	"\x10block_root_epoch\x18\x13 \x01(\fR\x0eblockRootEpoch\x12 \n" +
+	"\ffree_bind_ip\x18\x14 \x01(\fR\n" +
+	"freeBindIp\x12,\n" +
+	"\x12free_advertised_ip\x18\x15 \x01(\fR\x10freeAdvertisedIp\x12\x1d\n" +
+	"\n" +
+	"root_chain\x18\x17 \x03(\fR\trootChain\x12A\n" +
+	"\x0ewanted_bundles\x18\x18 \x03(\v2\x1a.ctrlz.hub.v1.WantedBundleR\rwantedBundlesJ\x04\b\f\x10\rR\tproof_key\"\xad\x02\n" +
 	"\bUpstream\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\fR\x02id\x121\n" +
 	"\x04kind\x18\x02 \x01(\x0e2\x1d.ctrlz.common.v1.UpstreamKindR\x04kind\x12\x18\n" +
@@ -2470,7 +4430,7 @@ const file_ctrlz_hub_v1_hub_proto_rawDesc = "" +
 	"\vmatch_value\x18\x03 \x01(\tR\n" +
 	"matchValue\x12\x14\n" +
 	"\x05group\x18\x04 \x01(\tR\x05group\x12#\n" +
-	"\rfinal_default\x18\x05 \x01(\bR\ffinalDefault\"\xa5\x01\n" +
+	"\rfinal_default\x18\x05 \x01(\bR\ffinalDefault\"\xd0\x01\n" +
 	"\n" +
 	"XrayConfig\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\fR\x02id\x12\x1a\n" +
@@ -2478,13 +4438,111 @@ const file_ctrlz_hub_v1_hub_proto_rawDesc = "" +
 	"\x03tag\x18\x03 \x01(\tR\x03tag\x12\x1a\n" +
 	"\bpriority\x18\x04 \x01(\rR\bpriority\x12\x18\n" +
 	"\aenabled\x18\x05 \x01(\bR\aenabled\x12#\n" +
-	"\rfragment_json\x18\x06 \x01(\fR\ffragmentJson*Q\n" +
+	"\rfragment_json\x18\x06 \x01(\fR\ffragmentJson\x12)\n" +
+	"\x10accepted_unknown\x18\a \x03(\tR\x0facceptedUnknown\"\xbb\x01\n" +
+	"\n" +
+	"DomainTest\x12\x17\n" +
+	"\atest_id\x18\x01 \x01(\fR\x06testId\x12\x1f\n" +
+	"\vendpoint_id\x18\x02 \x01(\fR\n" +
+	"endpointId\x12!\n" +
+	"\fclient_label\x18\x03 \x01(\tR\vclientLabel\x12\x1d\n" +
+	"\n" +
+	"qname_wire\x18\x04 \x01(\fR\tqnameWire\x12\x14\n" +
+	"\x05qtype\x18\x05 \x01(\rR\x05qtype\x12\x1b\n" +
+	"\tsource_ip\x18\x06 \x01(\fR\bsourceIp\"\xd6\x04\n" +
+	"\x10DomainTestResult\x12\x17\n" +
+	"\atest_id\x18\x01 \x01(\fR\x06testId\x12\x14\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\x12\x14\n" +
+	"\x05rcode\x18\x03 \x01(\rR\x05rcode\x12\x0e\n" +
+	"\x02rd\x18\x04 \x01(\bR\x02rd\x12\x0e\n" +
+	"\x02ra\x18\x05 \x01(\bR\x02ra\x12\x0e\n" +
+	"\x02ad\x18\x06 \x01(\bR\x02ad\x12\x0e\n" +
+	"\x02cd\x18\a \x01(\bR\x02cd\x128\n" +
+	"\aanswers\x18\b \x03(\v2\x1e.ctrlz.hub.v1.DomainTestAnswerR\aanswers\x12/\n" +
+	"\x06action\x18\t \x01(\x0e2\x17.ctrlz.common.v1.ActionR\x06action\x12,\n" +
+	"\x05stage\x18\n" +
+	" \x01(\x0e2\x16.ctrlz.common.v1.StageR\x05stage\x12!\n" +
+	"\fdecision_ref\x18\v \x01(\tR\vdecisionRef\x12\x12\n" +
+	"\x04slot\x18\f \x01(\rR\x04slot\x12\x1a\n" +
+	"\blocation\x18\r \x01(\rR\blocation\x12\x14\n" +
+	"\x05flags\x18\x0e \x03(\tR\x05flags\x12\x1f\n" +
+	"\vtraffic_cat\x18\x0f \x01(\rR\n" +
+	"trafficCat\x123\n" +
+	"\x05trace\x18\x10 \x03(\v2\x1d.ctrlz.hub.v1.DomainTestTraceR\x05trace\x12\x1d\n" +
+	"\n" +
+	"config_seq\x18\x11 \x01(\x04R\tconfigSeq\x12'\n" +
+	"\x0fcatalog_version\x18\x12 \x01(\x04R\x0ecatalogVersion\x12\x1d\n" +
+	"\n" +
+	"latency_us\x18\x13 \x01(\rR\tlatencyUs\"L\n" +
+	"\x10DomainTestAnswer\x12\x12\n" +
+	"\x04type\x18\x01 \x01(\tR\x04type\x12\x10\n" +
+	"\x03ttl\x18\x02 \x01(\rR\x03ttl\x12\x12\n" +
+	"\x04data\x18\x03 \x01(\tR\x04data\"\x93\x01\n" +
+	"\x0fDomainTestTrace\x12\x14\n" +
+	"\x05level\x18\x01 \x01(\rR\x05level\x12,\n" +
+	"\x05stage\x18\x02 \x01(\x0e2\x16.ctrlz.common.v1.StageR\x05stage\x12\x12\n" +
+	"\x04slot\x18\x03 \x01(\rR\x04slot\x12\x10\n" +
+	"\x03hit\x18\x04 \x01(\bR\x03hit\x12\x16\n" +
+	"\x06detail\x18\x05 \x01(\tR\x06detail*Q\n" +
 	"\x05Scope\x12\x15\n" +
 	"\x11SCOPE_UNSPECIFIED\x10\x00\x12\x0f\n" +
 	"\vSCOPE_ENTRY\x10\x01\x12\x0e\n" +
 	"\n" +
 	"SCOPE_BLOB\x10\x02\x12\x10\n" +
-	"\fSCOPE_RECORD\x10\x032\xfa\x05\n" +
+	"\fSCOPE_RECORD\x10\x03*\x99\x01\n" +
+	"\x11BundleReportState\x12#\n" +
+	"\x1fBUNDLE_REPORT_STATE_UNSPECIFIED\x10\x00\x12 \n" +
+	"\x1cBUNDLE_REPORT_STATE_FETCHING\x10\x01\x12\x1d\n" +
+	"\x19BUNDLE_REPORT_STATE_READY\x10\x02\x12\x1e\n" +
+	"\x1aBUNDLE_REPORT_STATE_FAILED\x10\x03*\xab\x01\n" +
+	"\rRootZoneState\x12\x1f\n" +
+	"\x1bROOT_ZONE_STATE_UNSPECIFIED\x10\x00\x12\x18\n" +
+	"\x14ROOT_ZONE_STATE_NONE\x10\x01\x12\x19\n" +
+	"\x15ROOT_ZONE_STATE_FRESH\x10\x02\x12 \n" +
+	"\x1cROOT_ZONE_STATE_STALE_ONLINE\x10\x03\x12\"\n" +
+	"\x1eROOT_ZONE_STATE_STALE_ISOLATED\x10\x04*\xcf\x01\n" +
+	"\x13XrayConfigStateKind\x12&\n" +
+	"\"XRAY_CONFIG_STATE_KIND_UNSPECIFIED\x10\x00\x12\"\n" +
+	"\x1eXRAY_CONFIG_STATE_KIND_PENDING\x10\x01\x12\"\n" +
+	"\x1eXRAY_CONFIG_STATE_KIND_APPLIED\x10\x02\x12\"\n" +
+	"\x1eXRAY_CONFIG_STATE_KIND_REFUSED\x10\x03\x12$\n" +
+	" XRAY_CONFIG_STATE_KIND_LAST_GOOD\x10\x04*\xd5\x02\n" +
+	"\tNodeFault\x12\x1a\n" +
+	"\x16NODE_FAULT_UNSPECIFIED\x10\x00\x12\x19\n" +
+	"\x15NODE_FAULT_NFT_FAILED\x10\x01\x12\x18\n" +
+	"\x14NODE_FAULT_XRAY_DOWN\x10\x02\x12 \n" +
+	"\x1cNODE_FAULT_BLOCK_KEY_MISSING\x10\x03\x12\x1a\n" +
+	"\x16NODE_FAULT_GRANTS_FULL\x10\x04\x12\x19\n" +
+	"\x15NODE_FAULT_XRAY_STUCK\x10\x05\x12\x1b\n" +
+	"\x17NODE_FAULT_ROOT_REFUSED\x10\x06\x12 \n" +
+	"\x1cNODE_FAULT_ROOT_ZONE_REFUSED\x10\a\x12\"\n" +
+	"\x1eNODE_FAULT_ROOT_STALE_ISOLATED\x10\b\x12\x1a\n" +
+	"\x16NODE_FAULT_HOST_FILTER\x10\t\x12\x1f\n" +
+	"\x1bNODE_FAULT_FREE_BIND_FAILED\x10\n" +
+	"*\x9d\x01\n" +
+	"\tBindError\x12\x1a\n" +
+	"\x16BIND_ERROR_UNSPECIFIED\x10\x00\x12\x1c\n" +
+	"\x18BIND_ERROR_DNS_NOT_LOCAL\x10\x01\x12\x19\n" +
+	"\x15BIND_ERROR_DNS_FAILED\x10\x02\x12\x1e\n" +
+	"\x1aBIND_ERROR_PROXY_NOT_LOCAL\x10\x03\x12\x1b\n" +
+	"\x17BIND_ERROR_PROXY_FAILED\x10\x04*\xd3\x01\n" +
+	"\vPushRefusal\x12\x1c\n" +
+	"\x18PUSH_REFUSAL_UNSPECIFIED\x10\x00\x12\x1a\n" +
+	"\x16PUSH_REFUSAL_SIGNATURE\x10\x01\x12\x18\n" +
+	"\x14PUSH_REFUSAL_INVALID\x10\x02\x12\x18\n" +
+	"\x14PUSH_REFUSAL_EXPIRED\x10\x03\x12\x1e\n" +
+	"\x1aPUSH_REFUSAL_LOWER_VERSION\x10\x04\x12\x1e\n" +
+	"\x1aPUSH_REFUSAL_FLAG_CONFLICT\x10\x05\x12\x16\n" +
+	"\x12PUSH_REFUSAL_BUILD\x10\x06*D\n" +
+	"\aCertUse\x12\x18\n" +
+	"\x14CERT_USE_UNSPECIFIED\x10\x00\x12\x1f\n" +
+	"\x1bCERT_USE_BLOCK_INTERMEDIATE\x10\x01*s\n" +
+	"\n" +
+	"GrantWidth\x12\x1b\n" +
+	"\x17GRANT_WIDTH_UNSPECIFIED\x10\x00\x12\x15\n" +
+	"\x11GRANT_WIDTH_EXACT\x10\x01\x12\x18\n" +
+	"\x14GRANT_WIDTH_PREFIX24\x10\x02\x12\x17\n" +
+	"\x13GRANT_WIDTH_CARRIER\x10\x032\xfa\x05\n" +
 	"\aNodeHub\x12B\n" +
 	"\aControl\x12\x19.ctrlz.hub.v1.NodeMessage\x1a\x18.ctrlz.hub.v1.HubMessage(\x010\x01\x12N\n" +
 	"\fFetchEntries\x12!.ctrlz.hub.v1.FetchEntriesRequest\x1a\x19.ctrlz.hub.v1.StoredEntry0\x01\x12@\n" +
@@ -2510,106 +4568,156 @@ func file_ctrlz_hub_v1_hub_proto_rawDescGZIP() []byte {
 	return file_ctrlz_hub_v1_hub_proto_rawDescData
 }
 
-var file_ctrlz_hub_v1_hub_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_ctrlz_hub_v1_hub_proto_msgTypes = make([]protoimpl.MessageInfo, 30)
+var file_ctrlz_hub_v1_hub_proto_enumTypes = make([]protoimpl.EnumInfo, 9)
+var file_ctrlz_hub_v1_hub_proto_msgTypes = make([]protoimpl.MessageInfo, 44)
 var file_ctrlz_hub_v1_hub_proto_goTypes = []any{
 	(Scope)(0),                  // 0: ctrlz.hub.v1.Scope
-	(*FetchEntriesRequest)(nil), // 1: ctrlz.hub.v1.FetchEntriesRequest
-	(*StoredEntry)(nil),         // 2: ctrlz.hub.v1.StoredEntry
-	(*GetHeadRequest)(nil),      // 3: ctrlz.hub.v1.GetHeadRequest
-	(*FetchBlobRequest)(nil),    // 4: ctrlz.hub.v1.FetchBlobRequest
-	(*BlobChunk)(nil),           // 5: ctrlz.hub.v1.BlobChunk
-	(*GetSnapshotRequest)(nil),  // 6: ctrlz.hub.v1.GetSnapshotRequest
-	(*FetchBundleRequest)(nil),  // 7: ctrlz.hub.v1.FetchBundleRequest
-	(*RenewCertRequest)(nil),    // 8: ctrlz.hub.v1.RenewCertRequest
-	(*RenewCertResponse)(nil),   // 9: ctrlz.hub.v1.RenewCertResponse
-	(*NodeMessage)(nil),         // 10: ctrlz.hub.v1.NodeMessage
-	(*Heartbeat)(nil),           // 11: ctrlz.hub.v1.Heartbeat
-	(*UpstreamHealth)(nil),      // 12: ctrlz.hub.v1.UpstreamHealth
-	(*LocationHealth)(nil),      // 13: ctrlz.hub.v1.LocationHealth
-	(*ApplyResult)(nil),         // 14: ctrlz.hub.v1.ApplyResult
-	(*QuarantineReport)(nil),    // 15: ctrlz.hub.v1.QuarantineReport
-	(*RevocationAck)(nil),       // 16: ctrlz.hub.v1.RevocationAck
-	(*AcmeAck)(nil),             // 17: ctrlz.hub.v1.AcmeAck
-	(*LearnedIP)(nil),           // 18: ctrlz.hub.v1.LearnedIP
-	(*ProofObservation)(nil),    // 19: ctrlz.hub.v1.ProofObservation
-	(*BlockUnblockRequest)(nil), // 20: ctrlz.hub.v1.BlockUnblockRequest
-	(*HubMessage)(nil),          // 21: ctrlz.hub.v1.HubMessage
-	(*HeadNotice)(nil),          // 22: ctrlz.hub.v1.HeadNotice
-	(*CertBundle)(nil),          // 23: ctrlz.hub.v1.CertBundle
-	(*AcmeChallenge)(nil),       // 24: ctrlz.hub.v1.AcmeChallenge
-	(*ServerTime)(nil),          // 25: ctrlz.hub.v1.ServerTime
-	(*NodeConfig)(nil),          // 26: ctrlz.hub.v1.NodeConfig
-	(*Upstream)(nil),            // 27: ctrlz.hub.v1.Upstream
-	(*UpstreamGroup)(nil),       // 28: ctrlz.hub.v1.UpstreamGroup
-	(*ResolverRule)(nil),        // 29: ctrlz.hub.v1.ResolverRule
-	(*XrayConfig)(nil),          // 30: ctrlz.hub.v1.XrayConfig
-	(v1.Kind)(0),                // 31: ctrlz.sign.v1.Kind
-	(v11.Protocol)(0),           // 32: ctrlz.common.v1.Protocol
-	(*v12.Revocation)(nil),      // 33: ctrlz.policy.v1.Revocation
-	(v11.EntryClass)(0),         // 34: ctrlz.common.v1.EntryClass
-	(v11.ResolveMode)(0),        // 35: ctrlz.common.v1.ResolveMode
-	(v11.UpstreamKind)(0),       // 36: ctrlz.common.v1.UpstreamKind
-	(*v13.LogBatch)(nil),        // 37: ctrlz.telemetry.v1.LogBatch
-	(*v13.CountersBatch)(nil),   // 38: ctrlz.telemetry.v1.CountersBatch
-	(*v13.ActivityBatch)(nil),   // 39: ctrlz.telemetry.v1.ActivityBatch
-	(*v1.Envelope)(nil),         // 40: ctrlz.sign.v1.Envelope
-	(*v13.Ack)(nil),             // 41: ctrlz.telemetry.v1.Ack
+	(BundleReportState)(0),      // 1: ctrlz.hub.v1.BundleReportState
+	(RootZoneState)(0),          // 2: ctrlz.hub.v1.RootZoneState
+	(XrayConfigStateKind)(0),    // 3: ctrlz.hub.v1.XrayConfigStateKind
+	(NodeFault)(0),              // 4: ctrlz.hub.v1.NodeFault
+	(BindError)(0),              // 5: ctrlz.hub.v1.BindError
+	(PushRefusal)(0),            // 6: ctrlz.hub.v1.PushRefusal
+	(CertUse)(0),                // 7: ctrlz.hub.v1.CertUse
+	(GrantWidth)(0),             // 8: ctrlz.hub.v1.GrantWidth
+	(*FetchEntriesRequest)(nil), // 9: ctrlz.hub.v1.FetchEntriesRequest
+	(*StoredEntry)(nil),         // 10: ctrlz.hub.v1.StoredEntry
+	(*GetHeadRequest)(nil),      // 11: ctrlz.hub.v1.GetHeadRequest
+	(*FetchBlobRequest)(nil),    // 12: ctrlz.hub.v1.FetchBlobRequest
+	(*BlobChunk)(nil),           // 13: ctrlz.hub.v1.BlobChunk
+	(*GetSnapshotRequest)(nil),  // 14: ctrlz.hub.v1.GetSnapshotRequest
+	(*FetchBundleRequest)(nil),  // 15: ctrlz.hub.v1.FetchBundleRequest
+	(*RenewCertRequest)(nil),    // 16: ctrlz.hub.v1.RenewCertRequest
+	(*RenewCertResponse)(nil),   // 17: ctrlz.hub.v1.RenewCertResponse
+	(*NodeMessage)(nil),         // 18: ctrlz.hub.v1.NodeMessage
+	(*Heartbeat)(nil),           // 19: ctrlz.hub.v1.Heartbeat
+	(*BundleReport)(nil),        // 20: ctrlz.hub.v1.BundleReport
+	(*RootZoneReport)(nil),      // 21: ctrlz.hub.v1.RootZoneReport
+	(*WantedBundle)(nil),        // 22: ctrlz.hub.v1.WantedBundle
+	(*XrayConfigState)(nil),     // 23: ctrlz.hub.v1.XrayConfigState
+	(*ProxyState)(nil),          // 24: ctrlz.hub.v1.ProxyState
+	(*XrayUpgradeState)(nil),    // 25: ctrlz.hub.v1.XrayUpgradeState
+	(*PeerView)(nil),            // 26: ctrlz.hub.v1.PeerView
+	(*PeerProbe)(nil),           // 27: ctrlz.hub.v1.PeerProbe
+	(*UpstreamHealth)(nil),      // 28: ctrlz.hub.v1.UpstreamHealth
+	(*LocationHealth)(nil),      // 29: ctrlz.hub.v1.LocationHealth
+	(*ApplyResult)(nil),         // 30: ctrlz.hub.v1.ApplyResult
+	(*QuarantineReport)(nil),    // 31: ctrlz.hub.v1.QuarantineReport
+	(*RevocationAck)(nil),       // 32: ctrlz.hub.v1.RevocationAck
+	(*AcmeAck)(nil),             // 33: ctrlz.hub.v1.AcmeAck
+	(*LearnedIP)(nil),           // 34: ctrlz.hub.v1.LearnedIP
+	(*BlockUnblockRequest)(nil), // 35: ctrlz.hub.v1.BlockUnblockRequest
+	(*BlockKeyRequest)(nil),     // 36: ctrlz.hub.v1.BlockKeyRequest
+	(*HubMessage)(nil),          // 37: ctrlz.hub.v1.HubMessage
+	(*FreeDnsOff)(nil),          // 38: ctrlz.hub.v1.FreeDnsOff
+	(*RoleHold)(nil),            // 39: ctrlz.hub.v1.RoleHold
+	(*HeadNotice)(nil),          // 40: ctrlz.hub.v1.HeadNotice
+	(*CertBundle)(nil),          // 41: ctrlz.hub.v1.CertBundle
+	(*AcmeChallenge)(nil),       // 42: ctrlz.hub.v1.AcmeChallenge
+	(*ServerTime)(nil),          // 43: ctrlz.hub.v1.ServerTime
+	(*NodeConfig)(nil),          // 44: ctrlz.hub.v1.NodeConfig
+	(*Upstream)(nil),            // 45: ctrlz.hub.v1.Upstream
+	(*UpstreamGroup)(nil),       // 46: ctrlz.hub.v1.UpstreamGroup
+	(*ResolverRule)(nil),        // 47: ctrlz.hub.v1.ResolverRule
+	(*XrayConfig)(nil),          // 48: ctrlz.hub.v1.XrayConfig
+	(*DomainTest)(nil),          // 49: ctrlz.hub.v1.DomainTest
+	(*DomainTestResult)(nil),    // 50: ctrlz.hub.v1.DomainTestResult
+	(*DomainTestAnswer)(nil),    // 51: ctrlz.hub.v1.DomainTestAnswer
+	(*DomainTestTrace)(nil),     // 52: ctrlz.hub.v1.DomainTestTrace
+	(v1.Kind)(0),                // 53: ctrlz.sign.v1.Kind
+	(v11.Protocol)(0),           // 54: ctrlz.common.v1.Protocol
+	(*v12.Revocation)(nil),      // 55: ctrlz.policy.v1.Revocation
+	(*v1.Envelope)(nil),         // 56: ctrlz.sign.v1.Envelope
+	(v11.EntryClass)(0),         // 57: ctrlz.common.v1.EntryClass
+	(v11.ResolveMode)(0),        // 58: ctrlz.common.v1.ResolveMode
+	(v11.UpstreamKind)(0),       // 59: ctrlz.common.v1.UpstreamKind
+	(v11.Action)(0),             // 60: ctrlz.common.v1.Action
+	(v11.Stage)(0),              // 61: ctrlz.common.v1.Stage
+	(*v13.LogBatch)(nil),        // 62: ctrlz.telemetry.v1.LogBatch
+	(*v13.CountersBatch)(nil),   // 63: ctrlz.telemetry.v1.CountersBatch
+	(*v13.ActivityBatch)(nil),   // 64: ctrlz.telemetry.v1.ActivityBatch
+	(*v13.Ack)(nil),             // 65: ctrlz.telemetry.v1.Ack
 }
 var file_ctrlz_hub_v1_hub_proto_depIdxs = []int32{
-	31, // 0: ctrlz.hub.v1.FetchBundleRequest.kind:type_name -> ctrlz.sign.v1.Kind
-	11, // 1: ctrlz.hub.v1.NodeMessage.heartbeat:type_name -> ctrlz.hub.v1.Heartbeat
-	14, // 2: ctrlz.hub.v1.NodeMessage.apply_result:type_name -> ctrlz.hub.v1.ApplyResult
-	15, // 3: ctrlz.hub.v1.NodeMessage.quarantine_report:type_name -> ctrlz.hub.v1.QuarantineReport
-	16, // 4: ctrlz.hub.v1.NodeMessage.revocation_ack:type_name -> ctrlz.hub.v1.RevocationAck
-	17, // 5: ctrlz.hub.v1.NodeMessage.acme_ack:type_name -> ctrlz.hub.v1.AcmeAck
-	18, // 6: ctrlz.hub.v1.NodeMessage.learned_ip:type_name -> ctrlz.hub.v1.LearnedIP
-	19, // 7: ctrlz.hub.v1.NodeMessage.proof_observation:type_name -> ctrlz.hub.v1.ProofObservation
-	20, // 8: ctrlz.hub.v1.NodeMessage.block_unblock_request:type_name -> ctrlz.hub.v1.BlockUnblockRequest
-	12, // 9: ctrlz.hub.v1.Heartbeat.upstreams:type_name -> ctrlz.hub.v1.UpstreamHealth
-	13, // 10: ctrlz.hub.v1.Heartbeat.locations:type_name -> ctrlz.hub.v1.LocationHealth
-	0,  // 11: ctrlz.hub.v1.QuarantineReport.scope:type_name -> ctrlz.hub.v1.Scope
-	32, // 12: ctrlz.hub.v1.LearnedIP.protocol:type_name -> ctrlz.common.v1.Protocol
-	32, // 13: ctrlz.hub.v1.ProofObservation.protocol:type_name -> ctrlz.common.v1.Protocol
-	22, // 14: ctrlz.hub.v1.HubMessage.head_notice:type_name -> ctrlz.hub.v1.HeadNotice
-	33, // 15: ctrlz.hub.v1.HubMessage.revocation:type_name -> ctrlz.policy.v1.Revocation
-	26, // 16: ctrlz.hub.v1.HubMessage.node_config:type_name -> ctrlz.hub.v1.NodeConfig
-	23, // 17: ctrlz.hub.v1.HubMessage.cert_bundle:type_name -> ctrlz.hub.v1.CertBundle
-	24, // 18: ctrlz.hub.v1.HubMessage.acme_challenge:type_name -> ctrlz.hub.v1.AcmeChallenge
-	25, // 19: ctrlz.hub.v1.HubMessage.server_time:type_name -> ctrlz.hub.v1.ServerTime
-	34, // 20: ctrlz.hub.v1.HeadNotice.class:type_name -> ctrlz.common.v1.EntryClass
-	31, // 21: ctrlz.hub.v1.CertBundle.kind:type_name -> ctrlz.sign.v1.Kind
-	35, // 22: ctrlz.hub.v1.NodeConfig.mode:type_name -> ctrlz.common.v1.ResolveMode
-	27, // 23: ctrlz.hub.v1.NodeConfig.upstreams:type_name -> ctrlz.hub.v1.Upstream
-	28, // 24: ctrlz.hub.v1.NodeConfig.groups:type_name -> ctrlz.hub.v1.UpstreamGroup
-	29, // 25: ctrlz.hub.v1.NodeConfig.rules:type_name -> ctrlz.hub.v1.ResolverRule
-	30, // 26: ctrlz.hub.v1.NodeConfig.xray_configs:type_name -> ctrlz.hub.v1.XrayConfig
-	36, // 27: ctrlz.hub.v1.Upstream.kind:type_name -> ctrlz.common.v1.UpstreamKind
-	10, // 28: ctrlz.hub.v1.NodeHub.Control:input_type -> ctrlz.hub.v1.NodeMessage
-	1,  // 29: ctrlz.hub.v1.NodeHub.FetchEntries:input_type -> ctrlz.hub.v1.FetchEntriesRequest
-	3,  // 30: ctrlz.hub.v1.NodeHub.GetHead:input_type -> ctrlz.hub.v1.GetHeadRequest
-	4,  // 31: ctrlz.hub.v1.NodeHub.FetchBlob:input_type -> ctrlz.hub.v1.FetchBlobRequest
-	6,  // 32: ctrlz.hub.v1.NodeHub.GetSnapshot:input_type -> ctrlz.hub.v1.GetSnapshotRequest
-	7,  // 33: ctrlz.hub.v1.NodeHub.FetchBundle:input_type -> ctrlz.hub.v1.FetchBundleRequest
-	8,  // 34: ctrlz.hub.v1.NodeHub.RenewCert:input_type -> ctrlz.hub.v1.RenewCertRequest
-	37, // 35: ctrlz.hub.v1.NodeHub.UploadLogs:input_type -> ctrlz.telemetry.v1.LogBatch
-	38, // 36: ctrlz.hub.v1.NodeHub.UploadCounters:input_type -> ctrlz.telemetry.v1.CountersBatch
-	39, // 37: ctrlz.hub.v1.NodeHub.ReportActivity:input_type -> ctrlz.telemetry.v1.ActivityBatch
-	21, // 38: ctrlz.hub.v1.NodeHub.Control:output_type -> ctrlz.hub.v1.HubMessage
-	2,  // 39: ctrlz.hub.v1.NodeHub.FetchEntries:output_type -> ctrlz.hub.v1.StoredEntry
-	40, // 40: ctrlz.hub.v1.NodeHub.GetHead:output_type -> ctrlz.sign.v1.Envelope
-	5,  // 41: ctrlz.hub.v1.NodeHub.FetchBlob:output_type -> ctrlz.hub.v1.BlobChunk
-	5,  // 42: ctrlz.hub.v1.NodeHub.GetSnapshot:output_type -> ctrlz.hub.v1.BlobChunk
-	5,  // 43: ctrlz.hub.v1.NodeHub.FetchBundle:output_type -> ctrlz.hub.v1.BlobChunk
-	9,  // 44: ctrlz.hub.v1.NodeHub.RenewCert:output_type -> ctrlz.hub.v1.RenewCertResponse
-	41, // 45: ctrlz.hub.v1.NodeHub.UploadLogs:output_type -> ctrlz.telemetry.v1.Ack
-	41, // 46: ctrlz.hub.v1.NodeHub.UploadCounters:output_type -> ctrlz.telemetry.v1.Ack
-	41, // 47: ctrlz.hub.v1.NodeHub.ReportActivity:output_type -> ctrlz.telemetry.v1.Ack
-	38, // [38:48] is the sub-list for method output_type
-	28, // [28:38] is the sub-list for method input_type
-	28, // [28:28] is the sub-list for extension type_name
-	28, // [28:28] is the sub-list for extension extendee
-	0,  // [0:28] is the sub-list for field type_name
+	53, // 0: ctrlz.hub.v1.FetchBundleRequest.kind:type_name -> ctrlz.sign.v1.Kind
+	19, // 1: ctrlz.hub.v1.NodeMessage.heartbeat:type_name -> ctrlz.hub.v1.Heartbeat
+	30, // 2: ctrlz.hub.v1.NodeMessage.apply_result:type_name -> ctrlz.hub.v1.ApplyResult
+	31, // 3: ctrlz.hub.v1.NodeMessage.quarantine_report:type_name -> ctrlz.hub.v1.QuarantineReport
+	32, // 4: ctrlz.hub.v1.NodeMessage.revocation_ack:type_name -> ctrlz.hub.v1.RevocationAck
+	33, // 5: ctrlz.hub.v1.NodeMessage.acme_ack:type_name -> ctrlz.hub.v1.AcmeAck
+	34, // 6: ctrlz.hub.v1.NodeMessage.learned_ip:type_name -> ctrlz.hub.v1.LearnedIP
+	35, // 7: ctrlz.hub.v1.NodeMessage.block_unblock_request:type_name -> ctrlz.hub.v1.BlockUnblockRequest
+	36, // 8: ctrlz.hub.v1.NodeMessage.block_key_request:type_name -> ctrlz.hub.v1.BlockKeyRequest
+	50, // 9: ctrlz.hub.v1.NodeMessage.domain_test_result:type_name -> ctrlz.hub.v1.DomainTestResult
+	28, // 10: ctrlz.hub.v1.Heartbeat.upstreams:type_name -> ctrlz.hub.v1.UpstreamHealth
+	29, // 11: ctrlz.hub.v1.Heartbeat.locations:type_name -> ctrlz.hub.v1.LocationHealth
+	23, // 12: ctrlz.hub.v1.Heartbeat.xray_configs:type_name -> ctrlz.hub.v1.XrayConfigState
+	24, // 13: ctrlz.hub.v1.Heartbeat.proxy:type_name -> ctrlz.hub.v1.ProxyState
+	4,  // 14: ctrlz.hub.v1.Heartbeat.faults:type_name -> ctrlz.hub.v1.NodeFault
+	25, // 15: ctrlz.hub.v1.Heartbeat.xray_upgrade:type_name -> ctrlz.hub.v1.XrayUpgradeState
+	5,  // 16: ctrlz.hub.v1.Heartbeat.bind_error:type_name -> ctrlz.hub.v1.BindError
+	20, // 17: ctrlz.hub.v1.Heartbeat.bundles:type_name -> ctrlz.hub.v1.BundleReport
+	21, // 18: ctrlz.hub.v1.Heartbeat.root_zone:type_name -> ctrlz.hub.v1.RootZoneReport
+	53, // 19: ctrlz.hub.v1.BundleReport.kind:type_name -> ctrlz.sign.v1.Kind
+	1,  // 20: ctrlz.hub.v1.BundleReport.state:type_name -> ctrlz.hub.v1.BundleReportState
+	2,  // 21: ctrlz.hub.v1.RootZoneReport.state:type_name -> ctrlz.hub.v1.RootZoneState
+	53, // 22: ctrlz.hub.v1.WantedBundle.kind:type_name -> ctrlz.sign.v1.Kind
+	3,  // 23: ctrlz.hub.v1.XrayConfigState.state:type_name -> ctrlz.hub.v1.XrayConfigStateKind
+	27, // 24: ctrlz.hub.v1.PeerView.peers:type_name -> ctrlz.hub.v1.PeerProbe
+	6,  // 25: ctrlz.hub.v1.PeerView.last_refusal:type_name -> ctrlz.hub.v1.PushRefusal
+	0,  // 26: ctrlz.hub.v1.QuarantineReport.scope:type_name -> ctrlz.hub.v1.Scope
+	54, // 27: ctrlz.hub.v1.LearnedIP.protocol:type_name -> ctrlz.common.v1.Protocol
+	40, // 28: ctrlz.hub.v1.HubMessage.head_notice:type_name -> ctrlz.hub.v1.HeadNotice
+	55, // 29: ctrlz.hub.v1.HubMessage.revocation:type_name -> ctrlz.policy.v1.Revocation
+	44, // 30: ctrlz.hub.v1.HubMessage.node_config:type_name -> ctrlz.hub.v1.NodeConfig
+	41, // 31: ctrlz.hub.v1.HubMessage.cert_bundle:type_name -> ctrlz.hub.v1.CertBundle
+	42, // 32: ctrlz.hub.v1.HubMessage.acme_challenge:type_name -> ctrlz.hub.v1.AcmeChallenge
+	43, // 33: ctrlz.hub.v1.HubMessage.server_time:type_name -> ctrlz.hub.v1.ServerTime
+	56, // 34: ctrlz.hub.v1.HubMessage.pair_table:type_name -> ctrlz.sign.v1.Envelope
+	38, // 35: ctrlz.hub.v1.HubMessage.free_dns_off:type_name -> ctrlz.hub.v1.FreeDnsOff
+	39, // 36: ctrlz.hub.v1.HubMessage.role_hold:type_name -> ctrlz.hub.v1.RoleHold
+	49, // 37: ctrlz.hub.v1.HubMessage.domain_test:type_name -> ctrlz.hub.v1.DomainTest
+	57, // 38: ctrlz.hub.v1.HeadNotice.class:type_name -> ctrlz.common.v1.EntryClass
+	53, // 39: ctrlz.hub.v1.CertBundle.kind:type_name -> ctrlz.sign.v1.Kind
+	7,  // 40: ctrlz.hub.v1.CertBundle.use:type_name -> ctrlz.hub.v1.CertUse
+	58, // 41: ctrlz.hub.v1.NodeConfig.mode:type_name -> ctrlz.common.v1.ResolveMode
+	45, // 42: ctrlz.hub.v1.NodeConfig.upstreams:type_name -> ctrlz.hub.v1.Upstream
+	46, // 43: ctrlz.hub.v1.NodeConfig.groups:type_name -> ctrlz.hub.v1.UpstreamGroup
+	47, // 44: ctrlz.hub.v1.NodeConfig.rules:type_name -> ctrlz.hub.v1.ResolverRule
+	48, // 45: ctrlz.hub.v1.NodeConfig.xray_configs:type_name -> ctrlz.hub.v1.XrayConfig
+	8,  // 46: ctrlz.hub.v1.NodeConfig.grant_width:type_name -> ctrlz.hub.v1.GrantWidth
+	22, // 47: ctrlz.hub.v1.NodeConfig.wanted_bundles:type_name -> ctrlz.hub.v1.WantedBundle
+	59, // 48: ctrlz.hub.v1.Upstream.kind:type_name -> ctrlz.common.v1.UpstreamKind
+	51, // 49: ctrlz.hub.v1.DomainTestResult.answers:type_name -> ctrlz.hub.v1.DomainTestAnswer
+	60, // 50: ctrlz.hub.v1.DomainTestResult.action:type_name -> ctrlz.common.v1.Action
+	61, // 51: ctrlz.hub.v1.DomainTestResult.stage:type_name -> ctrlz.common.v1.Stage
+	52, // 52: ctrlz.hub.v1.DomainTestResult.trace:type_name -> ctrlz.hub.v1.DomainTestTrace
+	61, // 53: ctrlz.hub.v1.DomainTestTrace.stage:type_name -> ctrlz.common.v1.Stage
+	18, // 54: ctrlz.hub.v1.NodeHub.Control:input_type -> ctrlz.hub.v1.NodeMessage
+	9,  // 55: ctrlz.hub.v1.NodeHub.FetchEntries:input_type -> ctrlz.hub.v1.FetchEntriesRequest
+	11, // 56: ctrlz.hub.v1.NodeHub.GetHead:input_type -> ctrlz.hub.v1.GetHeadRequest
+	12, // 57: ctrlz.hub.v1.NodeHub.FetchBlob:input_type -> ctrlz.hub.v1.FetchBlobRequest
+	14, // 58: ctrlz.hub.v1.NodeHub.GetSnapshot:input_type -> ctrlz.hub.v1.GetSnapshotRequest
+	15, // 59: ctrlz.hub.v1.NodeHub.FetchBundle:input_type -> ctrlz.hub.v1.FetchBundleRequest
+	16, // 60: ctrlz.hub.v1.NodeHub.RenewCert:input_type -> ctrlz.hub.v1.RenewCertRequest
+	62, // 61: ctrlz.hub.v1.NodeHub.UploadLogs:input_type -> ctrlz.telemetry.v1.LogBatch
+	63, // 62: ctrlz.hub.v1.NodeHub.UploadCounters:input_type -> ctrlz.telemetry.v1.CountersBatch
+	64, // 63: ctrlz.hub.v1.NodeHub.ReportActivity:input_type -> ctrlz.telemetry.v1.ActivityBatch
+	37, // 64: ctrlz.hub.v1.NodeHub.Control:output_type -> ctrlz.hub.v1.HubMessage
+	10, // 65: ctrlz.hub.v1.NodeHub.FetchEntries:output_type -> ctrlz.hub.v1.StoredEntry
+	56, // 66: ctrlz.hub.v1.NodeHub.GetHead:output_type -> ctrlz.sign.v1.Envelope
+	13, // 67: ctrlz.hub.v1.NodeHub.FetchBlob:output_type -> ctrlz.hub.v1.BlobChunk
+	13, // 68: ctrlz.hub.v1.NodeHub.GetSnapshot:output_type -> ctrlz.hub.v1.BlobChunk
+	13, // 69: ctrlz.hub.v1.NodeHub.FetchBundle:output_type -> ctrlz.hub.v1.BlobChunk
+	17, // 70: ctrlz.hub.v1.NodeHub.RenewCert:output_type -> ctrlz.hub.v1.RenewCertResponse
+	65, // 71: ctrlz.hub.v1.NodeHub.UploadLogs:output_type -> ctrlz.telemetry.v1.Ack
+	65, // 72: ctrlz.hub.v1.NodeHub.UploadCounters:output_type -> ctrlz.telemetry.v1.Ack
+	65, // 73: ctrlz.hub.v1.NodeHub.ReportActivity:output_type -> ctrlz.telemetry.v1.Ack
+	64, // [64:74] is the sub-list for method output_type
+	54, // [54:64] is the sub-list for method input_type
+	54, // [54:54] is the sub-list for extension type_name
+	54, // [54:54] is the sub-list for extension extendee
+	0,  // [0:54] is the sub-list for field type_name
 }
 
 func init() { file_ctrlz_hub_v1_hub_proto_init() }
@@ -2624,24 +4732,29 @@ func file_ctrlz_hub_v1_hub_proto_init() {
 		(*NodeMessage_RevocationAck)(nil),
 		(*NodeMessage_AcmeAck)(nil),
 		(*NodeMessage_LearnedIp)(nil),
-		(*NodeMessage_ProofObservation)(nil),
 		(*NodeMessage_BlockUnblockRequest)(nil),
+		(*NodeMessage_BlockKeyRequest)(nil),
+		(*NodeMessage_DomainTestResult)(nil),
 	}
-	file_ctrlz_hub_v1_hub_proto_msgTypes[20].OneofWrappers = []any{
+	file_ctrlz_hub_v1_hub_proto_msgTypes[28].OneofWrappers = []any{
 		(*HubMessage_HeadNotice)(nil),
 		(*HubMessage_Revocation)(nil),
 		(*HubMessage_NodeConfig)(nil),
 		(*HubMessage_CertBundle)(nil),
 		(*HubMessage_AcmeChallenge)(nil),
 		(*HubMessage_ServerTime)(nil),
+		(*HubMessage_PairTable)(nil),
+		(*HubMessage_FreeDnsOff)(nil),
+		(*HubMessage_RoleHold)(nil),
+		(*HubMessage_DomainTest)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_ctrlz_hub_v1_hub_proto_rawDesc), len(file_ctrlz_hub_v1_hub_proto_rawDesc)),
-			NumEnums:      1,
-			NumMessages:   30,
+			NumEnums:      9,
+			NumMessages:   44,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

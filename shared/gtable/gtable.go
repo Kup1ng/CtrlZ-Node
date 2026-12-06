@@ -35,10 +35,14 @@ const (
 	KindFilter   Kind = 1
 	KindService  Kind = 2
 	KindCategory Kind = 3
+	// KindNoRedirect is the never-proxied list (D42, contract 10.5). Its entry is the filter
+	// entry, one key of 8 bytes, but it is its own kind so that a node cannot hand a filter
+	// table to the evaluator as the list, or the list as a filter.
+	KindNoRedirect Kind = 4
 )
 
 func (k Kind) entrySize() int {
-	if k == KindFilter {
+	if k == KindFilter || k == KindNoRedirect {
 		return 8
 	}
 	return 16
@@ -79,7 +83,7 @@ type rec struct {
 
 // Build returns the deterministic CZGT bytes.
 func (b *Builder) Build() ([]byte, error) {
-	if b.Kind < KindFilter || b.Kind > KindCategory {
+	if b.Kind < KindFilter || b.Kind > KindNoRedirect {
 		return nil, reason.New(reason.BadEnum, "", 8, "kind %d", b.Kind)
 	}
 	maxLabels := 0
@@ -116,7 +120,7 @@ func (b *Builder) Build() ([]byte, error) {
 		if n := len(out); n > 0 && out[n-1].key == r.key {
 			last := &out[n-1]
 			switch b.Kind {
-			case KindFilter:
+			case KindFilter, KindNoRedirect:
 				continue
 			case KindService:
 				if last.wire == r.wire {
@@ -134,28 +138,13 @@ func (b *Builder) Build() ([]byte, error) {
 	}
 	recs = out
 
-	bits := 0
-	for bits < MaxBucketBits && (1<<uint(bits))*4 < len(recs) {
-		bits++
-	}
-	offLen := 4 * ((1 << uint(bits)) + 1)
-	bodyStart := (HeaderLen + offLen + 7) &^ 7
-	es := b.Kind.entrySize()
-	total := bodyStart + es*len(recs)
+	bits, bodyStart, total := geometry(b.Kind, len(recs))
 	if total > MaxSize {
 		return nil, reason.New(reason.SizeCap, "", 0, "table of %d bytes", total)
 	}
+	es := b.Kind.entrySize()
 	buf := make([]byte, total)
-	copy(buf, Magic)
-	le.PutUint16(buf[4:], Major)
-	le.PutUint16(buf[6:], Minor)
-	buf[8] = byte(b.Kind)
-	buf[9] = byte(maxLabels)
-	buf[10] = byte(bits)
-	le.PutUint32(buf[12:], uint32(len(recs)))
-	le.PutUint64(buf[16:], uint64(total))
-	le.PutUint64(buf[24:], b.CatalogVersion)
-	copy(buf[32:], b.Key[:])
+	putHeader(buf, b.Kind, maxLabels, bits, len(recs), total, b.CatalogVersion, b.Key)
 
 	// offsets[i] is the first entry of bucket i, offsets[2^bits] the count.
 	bucket := func(k uint64) int { return int(k >> (64 - uint(bits))) }
@@ -184,6 +173,38 @@ func (b *Builder) Build() ([]byte, error) {
 		return nil, err
 	}
 	return buf, nil
+}
+
+// geometry is the one place the shape of a table follows from its kind and entry count:
+// the bucket bits (about four entries to a bucket, at most MaxBucketBits), the offset of
+// the first entry and the total length. Build and the streaming writers both call it, so
+// the bytes they write cannot drift apart.
+func geometry(k Kind, count int) (bits, bodyStart, total int) {
+	bits = bitsFor(count)
+	bodyStart = (HeaderLen + 4*((1<<uint(bits))+1) + 7) &^ 7
+	return bits, bodyStart, bodyStart + k.entrySize()*count
+}
+
+func bitsFor(count int) int {
+	bits := 0
+	for bits < MaxBucketBits && (1<<uint(bits))*4 < count {
+		bits++
+	}
+	return bits
+}
+
+// putHeader writes the 64 header bytes into buf (which is at least that long and zeroed).
+func putHeader(buf []byte, k Kind, maxLabels, bits, count, total int, version uint64, key [16]byte) {
+	copy(buf, Magic)
+	le.PutUint16(buf[4:], Major)
+	le.PutUint16(buf[6:], Minor)
+	buf[8] = byte(k)
+	buf[9] = byte(maxLabels)
+	buf[10] = byte(bits)
+	le.PutUint32(buf[12:], uint32(count))
+	le.PutUint64(buf[16:], uint64(total))
+	le.PutUint64(buf[24:], version)
+	copy(buf[32:], key[:])
 }
 
 // Table is a validated table. It is read-only and safe for concurrent use.
@@ -223,7 +244,7 @@ func open(data []byte) (*Table, error) {
 		return nil, reason.New(reason.UnsupportedMajor, "", 4, "major %d", m)
 	}
 	t := &Table{data: data, kind: Kind(data[8]), maxLabels: data[9], bits: data[10]}
-	if t.kind < KindFilter || t.kind > KindCategory {
+	if t.kind < KindFilter || t.kind > KindNoRedirect {
 		return nil, reason.New(reason.BadEnum, "", 8, "kind %d", t.kind)
 	}
 	if t.maxLabels > 127 {
@@ -284,7 +305,7 @@ func open(data []byte) (*Table, error) {
 					return nil, reason.New(reason.Unsorted, "entries", off, "keys not ascending")
 				case k == pk:
 					switch t.kind {
-					case KindFilter, KindCategory:
+					case KindFilter, KindNoRedirect, KindCategory:
 						return nil, reason.New(reason.Unsorted, "entries", off, "duplicate key")
 					case KindService:
 						if le.Uint32(e[8:]) <= le.Uint32(data[t.body+(i-1)*es+8:]) {
@@ -383,4 +404,14 @@ func (t *Table) Category(key uint64) (mask uint32, svcCat uint8, ok bool) {
 	}
 	e := t.data[t.body+i*16:]
 	return le.Uint32(e[8:]), e[12], true
+}
+
+// KeyAt returns the key of entry i in ascending order, for a reader that walks a table
+// (the streaming merge of WriteCategories, a consistency check). ok is false when i is
+// outside [0, Count()).
+func (t *Table) KeyAt(i int) (key uint64, ok bool) {
+	if i < 0 || i >= t.count {
+		return 0, false
+	}
+	return le.Uint64(t.data[t.body+i*t.kind.entrySize():]), true
 }

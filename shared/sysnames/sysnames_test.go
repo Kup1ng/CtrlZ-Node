@@ -121,3 +121,84 @@ func TestMatcherPanelHostnames(t *testing.T) {
 		t.Fatal("nil matcher must fall back to the static table")
 	}
 }
+
+// TestWildcardForEveryRow pins Entry.Wildcard for every row of the table (SC 8,
+// T-560): a row matched at a name it lists itself is not a wildcard, a row
+// matched at any other name is. Each pattern appears once with the name that
+// reaches it, so a row added to the table without a line here fails the coverage
+// check below, and a Wildcard that is wrong in either direction fails its line.
+func TestWildcardForEveryRow(t *testing.T) {
+	v6 := "1"
+	for i := 0; i < 31; i++ {
+		v6 += ".0"
+	}
+	type probe struct {
+		pattern, name string
+		wild          bool
+	}
+	probes := []probe{
+		{"*-dnsotls-ds.metric.gstatic.com", "abc-dnsotls-ds.metric.gstatic.com", true},
+		{"*.metric.gstatic.com", "www.metric.gstatic.com", true},
+		{"connectivitycheck.gstatic.com", "connectivitycheck.gstatic.com", false},
+		{"connectivitycheck.android.com", "connectivitycheck.android.com", false},
+		{"clients3.google.com", "clients3.google.com", false},
+		{"captive.apple.com", "captive.apple.com", false},
+		{"www.appleiphonecell.com", "www.appleiphonecell.com", false},
+		{"www.itools.info", "www.itools.info", false},
+		{"www.ibook.info", "www.ibook.info", false},
+		{"www.airport.us", "www.airport.us", false},
+		{"www.thinkdifferent.us", "www.thinkdifferent.us", false},
+		{"www.msftconnecttest.com", "www.msftconnecttest.com", false},
+		{"ipv6.msftconnecttest.com", "ipv6.msftconnecttest.com", false},
+		{"dns.msftncsi.com", "dns.msftncsi.com", false},
+		{"www.msftncsi.com", "www.msftncsi.com", false},
+		{"ipv4only.arpa", "ipv4only.arpa", false},
+		{"resolver.arpa", "resolver.arpa", false},
+		{"*.resolver.arpa", "_dns.resolver.arpa", true},
+		{"localhost", "localhost", false},
+		{"*.localhost", "app.localhost", true},
+		{"1.0.0.127.in-addr.arpa", "1.0.0.127.in-addr.arpa", false},
+		{"1.0...0.ip6.arpa", v6 + ".ip6.arpa", false},
+	}
+	// The RFC 6303 zones are "and below" rows: the zone name itself is listed by
+	// the row, a name under it is not.
+	zones := []string{"10.in-addr.arpa", "168.192.in-addr.arpa", "254.169.in-addr.arpa", "d.f.ip6.arpa"}
+	for i := 16; i <= 31; i++ {
+		zones = append(zones, itoa(i)+".172.in-addr.arpa")
+	}
+	for _, c := range []string{"8", "9", "a", "b"} {
+		zones = append(zones, c+".e.f.ip6.arpa")
+	}
+	for _, z := range zones {
+		probes = append(probes, probe{z, z, false}, probe{z, "5.4." + z, true})
+	}
+
+	covered := map[string]bool{}
+	for _, p := range probes {
+		e, ok := look(t, p.name, 1, false)
+		if !ok || e.Pattern != p.pattern {
+			t.Errorf("%s: matched %q (found %v), want row %q", p.name, e.Pattern, ok, p.pattern)
+			continue
+		}
+		if e.Wildcard != p.wild {
+			t.Errorf("%s (row %q): Wildcard = %v, want %v", p.name, p.pattern, e.Wildcard, p.wild)
+		}
+		covered[p.pattern] = true
+	}
+	for i := range table {
+		if !covered[table[i].pattern] {
+			t.Errorf("row %q has no Wildcard probe", table[i].pattern)
+		}
+	}
+}
+
+// A runtime panel hostname is an exact name, so it is never a wildcard even when
+// it sits under a wildcard row.
+func TestPanelHostnameIsNotAWildcard(t *testing.T) {
+	h := names.MustString("panel.metric.gstatic.com")
+	m := NewMatcher([]names.Name{h})
+	e, ok := m.Lookup(&h, 1, false)
+	if !ok || e.Pattern != "panel_hostnames" || e.Wildcard {
+		t.Fatalf("%+v %v", e, ok)
+	}
+}

@@ -88,8 +88,11 @@ type EnrollRequest struct {
 	ProxyAdvertisedIp []byte                 `protobuf:"bytes,7,opt,name=proxy_advertised_ip,json=proxyAdvertisedIp,proto3" json:"proxy_advertised_ip,omitempty"`
 	OsRelease         string                 `protobuf:"bytes,8,opt,name=os_release,json=osRelease,proto3" json:"os_release,omitempty"`
 	NodeVersion       string                 `protobuf:"bytes,9,opt,name=node_version,json=nodeVersion,proto3" json:"node_version,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// D82 (contract 5.2b): both empty or both set.
+	FreeBindIp       []byte `protobuf:"bytes,10,opt,name=free_bind_ip,json=freeBindIp,proto3" json:"free_bind_ip,omitempty"`
+	FreeAdvertisedIp []byte `protobuf:"bytes,11,opt,name=free_advertised_ip,json=freeAdvertisedIp,proto3" json:"free_advertised_ip,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *EnrollRequest) Reset() {
@@ -183,6 +186,20 @@ func (x *EnrollRequest) GetNodeVersion() string {
 		return x.NodeVersion
 	}
 	return ""
+}
+
+func (x *EnrollRequest) GetFreeBindIp() []byte {
+	if x != nil {
+		return x.FreeBindIp
+	}
+	return nil
+}
+
+func (x *EnrollRequest) GetFreeAdvertisedIp() []byte {
+	if x != nil {
+		return x.FreeAdvertisedIp
+	}
+	return nil
 }
 
 type EnrollResponse struct {
@@ -361,7 +378,7 @@ var File_ctrlz_enroll_v1_enroll_proto protoreflect.FileDescriptor
 
 const file_ctrlz_enroll_v1_enroll_proto_rawDesc = "" +
 	"\n" +
-	"\x1cctrlz/enroll/v1/enroll.proto\x12\x0fctrlz.enroll.v1\"\xbc\x02\n" +
+	"\x1cctrlz/enroll/v1/enroll.proto\x12\x0fctrlz.enroll.v1\"\x8c\x03\n" +
 	"\rEnrollRequest\x12\x14\n" +
 	"\x05token\x18\x01 \x01(\tR\x05token\x12\x17\n" +
 	"\acsr_der\x18\x02 \x01(\fR\x06csrDer\x12\x1a\n" +
@@ -372,7 +389,11 @@ const file_ctrlz_enroll_v1_enroll_proto_rawDesc = "" +
 	"\x13proxy_advertised_ip\x18\a \x01(\fR\x11proxyAdvertisedIp\x12\x1d\n" +
 	"\n" +
 	"os_release\x18\b \x01(\tR\tosRelease\x12!\n" +
-	"\fnode_version\x18\t \x01(\tR\vnodeVersion\"^\n" +
+	"\fnode_version\x18\t \x01(\tR\vnodeVersion\x12 \n" +
+	"\ffree_bind_ip\x18\n" +
+	" \x01(\fR\n" +
+	"freeBindIp\x12,\n" +
+	"\x12free_advertised_ip\x18\v \x01(\fR\x10freeAdvertisedIp\"^\n" +
 	"\x0eEnrollResponse\x12#\n" +
 	"\renrollment_id\x18\x01 \x01(\fR\fenrollmentId\x12'\n" +
 	"\x0fkey_fingerprint\x18\x02 \x01(\tR\x0ekeyFingerprint\"O\n" +

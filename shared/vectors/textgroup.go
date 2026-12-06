@@ -16,6 +16,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Shared/identity"
 	"github.com/Kup1ng/CtrlZ-Shared/locations"
 	"github.com/Kup1ng/CtrlZ-Shared/names"
+	"github.com/Kup1ng/CtrlZ-Shared/noredirect"
 	"github.com/Kup1ng/CtrlZ-Shared/reason"
 	"github.com/Kup1ng/CtrlZ-Shared/route"
 	"github.com/Kup1ng/CtrlZ-Shared/rules"
@@ -239,6 +240,14 @@ func textOp(c *TextCase) (string, error) {
 		}
 		return fmt.Sprintf("kind=%s negated=%v key=%s lit_labels=%d lit_bytes=%d", p.Kind, p.Negated, p.Key(), p.LitLabels, p.LitBytes), nil
 
+	// decision-ref (p5-analytics 3.2 item 5)
+	case "decision_ref":
+		return decisionRefOp(c)
+
+	// no-redirect (D42, contract 10.5)
+	case "no_redirect":
+		return noRedirect(c)
+
 	// schedule
 	case "cell":
 		return scheduleCell(c)
@@ -250,16 +259,28 @@ func textOp(c *TextCase) (string, error) {
 	// route
 	case "route_match":
 		return routeMatch(c)
+	case "route_service_tag":
+		w, ok := route.ParseServiceTag(c.Input)
+		if !ok {
+			return "", errors.New("route: not a service tag")
+		}
+		return strconv.FormatUint(uint64(w), 10), nil
 
 	// location sets
 	case "loc_allowed", "loc_service", "loc_selection":
 		return locationSets(c)
+	}
+	if out, ok, err := xrayOps(c); ok {
+		return out, err
 	}
 	if c.Op == "build_transitions" {
 		return zoneTransitions(c)
 	}
 	if out, ok := manifestOp(c.Op, c.Args); ok {
 		return out, nil
+	}
+	if out, ok, err := appleOp(c.Op, c.Input, c.Args); ok {
+		return out, err
 	}
 	return "", fmt.Errorf("%w %q", errUnknownOp, c.Op)
 }
@@ -519,4 +540,73 @@ func runBinaryGroup(t *testing.T, g *GroupFile) {
 			t.Errorf("blob group has no case for reasons %v", missing)
 		}
 	}
+}
+
+// noRedirect parses Input as a rule token and judges it with the entries named in Args
+// ("domain:<name>" or "host:<name>"). The answer is iranian_name or allowed, the two
+// outcomes the write path has for a Redirect on that pattern.
+func noRedirect(c *TextCase) (string, error) {
+	p, err := rules.Parse(c.Input)
+	if err != nil {
+		return "", err
+	}
+	e := noredirect.Entries{}
+	for _, a := range c.Args {
+		scope, name, ok := strings.Cut(a, ":")
+		if !ok {
+			return "", fmt.Errorf("bad entry %q", a)
+		}
+		switch scope {
+		case "domain":
+			e[name] = noredirect.ScopeDomain
+		case "host":
+			e[name] = noredirect.ScopeHost
+		default:
+			return "", fmt.Errorf("bad entry scope %q", scope)
+		}
+	}
+	// A plain name is judged twice, over the map the panel reads from the database and over
+	// the kind 4 table a node reads: the two must say the same (p6-catalog 17.3).
+	if p.Kind == rules.KindDomain {
+		if err := noRedirectTableAgrees(p, e); err != nil {
+			return "", err
+		}
+	}
+	if noredirect.Pattern(p, e) {
+		return "iranian_name", nil
+	}
+	return "allowed", nil
+}
+
+// noRedirectTableAgrees builds the table of e and checks that NameIn over FromTable answers
+// as Name over e for the name of p.
+func noRedirectTableAgrees(p rules.Pattern, e noredirect.Entries) error {
+	var es []gtable.Entry
+	for text, sc := range e {
+		n, err := names.FromString(text)
+		if err != nil {
+			return err
+		}
+		es = append(es, gtable.Entry{Name: append([]byte(nil), n.Wire()...), Exact: sc == noredirect.ScopeHost})
+	}
+	data, err := (&gtable.Builder{Kind: gtable.KindNoRedirect, CatalogVersion: 1, Key: [16]byte{7, 7, 7, 7, 7, 7, 7, 7, 1, 2, 3, 4, 5, 6, 7, 8}, Entries: es}).Build()
+	if err != nil {
+		return err
+	}
+	tb, err := gtable.Open(data)
+	if err != nil {
+		return err
+	}
+	l, err := noredirect.FromTable(tb)
+	if err != nil {
+		return err
+	}
+	n, err := names.FromCanonicalWire(p.LiteralSuffix())
+	if err != nil {
+		return err
+	}
+	if got, want := noredirect.NameIn(n, l), noredirect.Name(n, e); got != want {
+		return fmt.Errorf("the table says %v and the entries say %v for %s", got, want, n.String())
+	}
+	return nil
 }

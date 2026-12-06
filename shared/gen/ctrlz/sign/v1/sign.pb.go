@@ -694,14 +694,16 @@ func (x *SignedHead) GetCreatedAt() int64 {
 }
 
 type Snapshot struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Seq           uint64                 `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`
-	EntryHash     []byte                 `protobuf:"bytes,2,opt,name=entry_hash,json=entryHash,proto3" json:"entry_hash,omitempty"`
-	Blobs         []*v1.BlobRef          `protobuf:"bytes,3,rep,name=blobs,proto3" json:"blobs,omitempty"`
-	Endpoints     []*v1.EndpointRecord   `protobuf:"bytes,4,rep,name=endpoints,proto3" json:"endpoints,omitempty"`
-	Claims        []*v1.ClaimRecord      `protobuf:"bytes,5,rep,name=claims,proto3" json:"claims,omitempty"`
-	PairTable     *v1.PairTable          `protobuf:"bytes,6,opt,name=pair_table,json=pairTable,proto3" json:"pair_table,omitempty"`
-	Catalog       *v1.CatalogRef         `protobuf:"bytes,7,opt,name=catalog,proto3" json:"catalog,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Seq       uint64                 `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`
+	EntryHash []byte                 `protobuf:"bytes,2,opt,name=entry_hash,json=entryHash,proto3" json:"entry_hash,omitempty"`
+	Blobs     []*v1.BlobRef          `protobuf:"bytes,3,rep,name=blobs,proto3" json:"blobs,omitempty"`
+	Endpoints []*v1.EndpointRecord   `protobuf:"bytes,4,rep,name=endpoints,proto3" json:"endpoints,omitempty"`
+	Claims    []*v1.ClaimRecord      `protobuf:"bytes,5,rep,name=claims,proto3" json:"claims,omitempty"`
+	PairTable *v1.PairTable          `protobuf:"bytes,6,opt,name=pair_table,json=pairTable,proto3" json:"pair_table,omitempty"`
+	Catalog   *v1.CatalogRef         `protobuf:"bytes,7,opt,name=catalog,proto3" json:"catalog,omitempty"`
+	// The free DNS value in force at seq (contract 5.2a).
+	FreeDns       *v1.FreeDns `protobuf:"bytes,8,opt,name=free_dns,json=freeDns,proto3" json:"free_dns,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -785,6 +787,13 @@ func (x *Snapshot) GetCatalog() *v1.CatalogRef {
 	return nil
 }
 
+func (x *Snapshot) GetFreeDns() *v1.FreeDns {
+	if x != nil {
+		return x.FreeDns
+	}
+	return nil
+}
+
 var File_ctrlz_sign_v1_sign_proto protoreflect.FileDescriptor
 
 const file_ctrlz_sign_v1_sign_proto_rawDesc = "" +
@@ -840,7 +849,7 @@ const file_ctrlz_sign_v1_sign_proto_rawDesc = "" +
 	"\n" +
 	"entry_hash\x18\x02 \x01(\fR\tentryHash\x12\x1d\n" +
 	"\n" +
-	"created_at\x18\x03 \x01(\x03R\tcreatedAt\"\xd2\x02\n" +
+	"created_at\x18\x03 \x01(\x03R\tcreatedAt\"\x87\x03\n" +
 	"\bSnapshot\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x12\x1d\n" +
 	"\n" +
@@ -850,7 +859,8 @@ const file_ctrlz_sign_v1_sign_proto_rawDesc = "" +
 	"\x06claims\x18\x05 \x03(\v2\x1c.ctrlz.policy.v1.ClaimRecordR\x06claims\x129\n" +
 	"\n" +
 	"pair_table\x18\x06 \x01(\v2\x1a.ctrlz.policy.v1.PairTableR\tpairTable\x125\n" +
-	"\acatalog\x18\a \x01(\v2\x1b.ctrlz.policy.v1.CatalogRefR\acatalog*P\n" +
+	"\acatalog\x18\a \x01(\v2\x1b.ctrlz.policy.v1.CatalogRefR\acatalog\x123\n" +
+	"\bfree_dns\x18\b \x01(\v2\x18.ctrlz.policy.v1.FreeDnsR\afreeDns*P\n" +
 	"\x04Role\x12\x14\n" +
 	"\x10ROLE_UNSPECIFIED\x10\x00\x12\x0f\n" +
 	"\vROLE_POLICY\x10\x01\x12\x10\n" +
@@ -905,6 +915,7 @@ var file_ctrlz_sign_v1_sign_proto_goTypes = []any{
 	(*v1.ClaimRecord)(nil),    // 13: ctrlz.policy.v1.ClaimRecord
 	(*v1.PairTable)(nil),      // 14: ctrlz.policy.v1.PairTable
 	(*v1.CatalogRef)(nil),     // 15: ctrlz.policy.v1.CatalogRef
+	(*v1.FreeDns)(nil),        // 16: ctrlz.policy.v1.FreeDns
 }
 var file_ctrlz_sign_v1_sign_proto_depIdxs = []int32{
 	3,  // 0: ctrlz.sign.v1.Envelope.signatures:type_name -> ctrlz.sign.v1.Signature
@@ -918,11 +929,12 @@ var file_ctrlz_sign_v1_sign_proto_depIdxs = []int32{
 	13, // 8: ctrlz.sign.v1.Snapshot.claims:type_name -> ctrlz.policy.v1.ClaimRecord
 	14, // 9: ctrlz.sign.v1.Snapshot.pair_table:type_name -> ctrlz.policy.v1.PairTable
 	15, // 10: ctrlz.sign.v1.Snapshot.catalog:type_name -> ctrlz.policy.v1.CatalogRef
-	11, // [11:11] is the sub-list for method output_type
-	11, // [11:11] is the sub-list for method input_type
-	11, // [11:11] is the sub-list for extension type_name
-	11, // [11:11] is the sub-list for extension extendee
-	0,  // [0:11] is the sub-list for field type_name
+	16, // 11: ctrlz.sign.v1.Snapshot.free_dns:type_name -> ctrlz.policy.v1.FreeDns
+	12, // [12:12] is the sub-list for method output_type
+	12, // [12:12] is the sub-list for method input_type
+	12, // [12:12] is the sub-list for extension type_name
+	12, // [12:12] is the sub-list for extension extendee
+	0,  // [0:12] is the sub-list for field type_name
 }
 
 func init() { file_ctrlz_sign_v1_sign_proto_init() }

@@ -14,7 +14,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"strings"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -450,9 +452,18 @@ func VerifyManifest(env *signv1.Envelope, root *signv1.Root, kind signv1.Kind, n
 // highestSeen is the highest version the node has persisted for m.Kind. A
 // replayed old, validly signed manifest fails here, because a signature says
 // nothing about whether the manifest is still current.
+//
+// It also refuses the future (p6-ops 4.3): a created_at more than a day ahead of now, or a
+// version above the number YYYYMMDDHHMM of now plus a day. Versions are a sequence per kind and
+// the high-water mark only rises, so without this a signer with a wrong clock, or a stolen
+// catalog key, could push the mark so far that every honest build after it is refused as a
+// rollback. With it no signature moves the mark more than a day.
 func CheckManifestFresh(m *signv1.Manifest, now int64, highestSeen uint64) error {
 	if m == nil || m.MinVersion > m.Version {
 		return ErrBadManifest
+	}
+	if now <= math.MaxInt64-FutureSlack && (m.CreatedAt > now+FutureSlack || m.Version > VersionNumber(now+FutureSlack)) {
+		return ErrFuture
 	}
 	if m.ExpiresAt != 0 && now >= m.ExpiresAt {
 		return ErrManifestExpired
@@ -580,6 +591,59 @@ func (ix *Index) CheckEntry(path string, mode fs.FileMode, size uint64) error {
 	}
 	if f.Size != size {
 		return ErrSizeMismatch
+	}
+	return nil
+}
+
+// FutureSlack is how far ahead of the checker's clock a manifest may be dated, in seconds.
+const FutureSlack = 86_400
+
+// VersionNumber is the number YYYYMMDDHHMM of a Unix time in UTC, the version of a bundle that
+// is made now (p6-ops 4.3). It is a number and not a time of day: 202612041760 is a version and
+// is no minute, and the future rule compares versions as numbers only.
+func VersionNumber(unix int64) uint64 {
+	if unix < 0 {
+		unix = 0
+	}
+	t := time.Unix(unix, 0).UTC()
+	return uint64(t.Year())*100_000_000 + uint64(t.Month())*1_000_000 + uint64(t.Day())*10_000 + uint64(t.Hour())*100 + uint64(t.Minute())
+}
+
+// CheckNodeFiles is the closed list of what a node may fetch of the data kinds (p6-ops 4.3):
+// dnsroot is root.zone, geoip is country.mmdb and asn.mmdb, each at most once and at least
+// one file. A signed manifest that lists another name gives a node nothing, because a node
+// that fetched what a manifest names would let the catalog key choose which files land on
+// a node's disk. Kinds without a closed list (node, xray, unbound, os_debs) pass: their own
+// install checks read their files. A kind a node never fetches is ErrNodeKind. Publish, the hub
+// before it names a version, and the agent before its first file call it.
+func CheckNodeFiles(m *signv1.Manifest) error {
+	if m == nil {
+		return ErrBadManifest
+	}
+	// The lists are literals here and not package variables: a closed list that code could
+	// append to is no closed list (contract 1 allows no package-level mutable state).
+	var allowed []string
+	switch m.Kind {
+	case signv1.Kind_KIND_DNSROOT:
+		allowed = []string{"root.zone"}
+	case signv1.Kind_KIND_GEOIP:
+		allowed = []string{"country.mmdb", "asn.mmdb"}
+	case signv1.Kind_KIND_NODE, signv1.Kind_KIND_XRAY, signv1.Kind_KIND_UNBOUND, signv1.Kind_KIND_OS_DEBS:
+		return nil
+	default:
+		return ErrNodeKind
+	}
+	if len(m.Files) == 0 {
+		return ErrBadManifest
+	}
+	for _, f := range m.Files {
+		ok := false
+		for _, a := range allowed {
+			ok = ok || f.Path == a
+		}
+		if !ok {
+			return fmt.Errorf("%w: %q is not in the list of %s", ErrNotListed, f.Path, ManifestPayloadType(m.Kind))
+		}
 	}
 	return nil
 }

@@ -34,6 +34,9 @@ const (
 	Protocol_PROTOCOL_DOH         Protocol = 3
 	Protocol_PROTOCOL_DOT         Protocol = 4
 	Protocol_PROTOCOL_DOQ         Protocol = 5
+	// DoH over HTTP/3 and QUIC on UDP 443 of DNS_IP (Plan.md D51). It is DoH with
+	// the same host names, path, token and certificate, on a transport of its own.
+	Protocol_PROTOCOL_DOH3 Protocol = 6
 )
 
 // Enum value maps for Protocol.
@@ -45,6 +48,7 @@ var (
 		3: "PROTOCOL_DOH",
 		4: "PROTOCOL_DOT",
 		5: "PROTOCOL_DOQ",
+		6: "PROTOCOL_DOH3",
 	}
 	Protocol_value = map[string]int32{
 		"PROTOCOL_UNSPECIFIED": 0,
@@ -53,6 +57,7 @@ var (
 		"PROTOCOL_DOH":         3,
 		"PROTOCOL_DOT":         4,
 		"PROTOCOL_DOQ":         5,
+		"PROTOCOL_DOH3":        6,
 	}
 )
 
@@ -578,14 +583,15 @@ const file_ctrlz_common_v1_common_proto_rawDesc = "" +
 	"\x1cctrlz/common/v1/common.proto\x12\x0fctrlz.common.v1\"0\n" +
 	"\x06Prefix\x12\x12\n" +
 	"\x04addr\x18\x01 \x01(\fR\x04addr\x12\x12\n" +
-	"\x04bits\x18\x02 \x01(\rR\x04bits*~\n" +
+	"\x04bits\x18\x02 \x01(\rR\x04bits*\x91\x01\n" +
 	"\bProtocol\x12\x18\n" +
 	"\x14PROTOCOL_UNSPECIFIED\x10\x00\x12\x10\n" +
 	"\fPROTOCOL_UDP\x10\x01\x12\x10\n" +
 	"\fPROTOCOL_TCP\x10\x02\x12\x10\n" +
 	"\fPROTOCOL_DOH\x10\x03\x12\x10\n" +
 	"\fPROTOCOL_DOT\x10\x04\x12\x10\n" +
-	"\fPROTOCOL_DOQ\x10\x05*Z\n" +
+	"\fPROTOCOL_DOQ\x10\x05\x12\x11\n" +
+	"\rPROTOCOL_DOH3\x10\x06*Z\n" +
 	"\x06Action\x12\x16\n" +
 	"\x12ACTION_UNSPECIFIED\x10\x00\x12\x10\n" +
 	"\fACTION_BLOCK\x10\x01\x12\x11\n" +

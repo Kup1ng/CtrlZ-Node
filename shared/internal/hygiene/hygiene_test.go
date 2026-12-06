@@ -111,6 +111,7 @@ func TestNoPackageLevelMutableState(t *testing.T) {
 		"policy.defaultEffective": true, // computed once from empty options
 		"policy.flagNames":        true, // fixed names
 		"sysnames.table":          true, // the compiled system-names table
+		"ctrlzshared.version":     true, // go:embed
 		"vectors.files":           true, // go:embed
 		"wire.urlAuthority":       true, // a regexp compiled once, only read
 	}
@@ -177,7 +178,7 @@ func TestImportDirection(t *testing.T) {
 	if len(deps["names"]) != 0 {
 		t.Errorf("names is the leaf but imports %v", sorted(deps["names"]))
 	}
-	for _, p := range []string{"names", "blob", "gtable", "policy", "rules", "locations", "schedule", "sysnames", "netclass", "identity", "reason"} {
+	for _, p := range []string{"names", "blob", "gtable", "policy", "rules", "locations", "schedule", "sysnames", "netclass", "identity", "reason", "zone", "noredirect", "route"} {
 		if reach(p)["gen"] {
 			t.Errorf("%s reaches the generated protobuf code (gen); only wire, quarantine and manifest may", p)
 		}
@@ -187,8 +188,28 @@ func TestImportDirection(t *testing.T) {
 			t.Errorf("a core package imports %s", bad)
 		}
 	}
+	// zone is pure and imports only netclass (contract 8a.2), so the hub and the
+	// node's local mode share it without pulling in gen or wire.
+	for q := range deps["zone"] {
+		if q != "netclass" {
+			t.Errorf("zone imports %s; contract 8a.2 allows only netclass", q)
+		}
+	}
+	// deps holds this module's packages only, so a third-party import (x/net,
+	// protobuf) would pass the loop above. Check every import of zone directly:
+	// the standard library (no dot in the first path element) or netclass.
+	for rel, f := range files {
+		if pkgOf(rel) != "zone" {
+			continue
+		}
+		for _, imp := range importsOf(f) {
+			if strings.Contains(strings.SplitN(imp, "/", 2)[0], ".") && imp != modulePath+"/netclass" {
+				t.Errorf("%s imports %q; contract 8a.2 allows only the standard library and netclass", rel, imp)
+			}
+		}
+	}
 	// Dependency cycle check for the policy layer.
-	for _, p := range []string{"blob", "gtable", "schedule", "sysnames", "locations", "netclass"} {
+	for _, p := range []string{"blob", "gtable", "schedule", "sysnames", "locations", "netclass", "noredirect"} {
 		if reach(p)["policy"] {
 			t.Errorf("%s imports policy: cycle", p)
 		}
@@ -199,8 +220,13 @@ func TestImportDirection(t *testing.T) {
 // only) and golang.org/x/net. golang.org/x/text is used for NFKC in SlugClient
 // and is already in the module graph through x/net/idna; it is listed here so
 // that any further third-party import fails this test until someone decides.
+// github.com/klauspost/compress/zstd is allowed for shared/spool alone (P5, the
+// one pure-Go zstd, because the standard library has no zstd writer): the second
+// list names the directory that may import it. github.com/miekg/dns is allowed for shared/rootzone alone (P6 O8a: the
+// zone-file parser and the record types of the root-zone proof; the signature and date checks are our own, see there).
 func TestAllowedDependencies(t *testing.T) {
 	allowed := []string{"google.golang.org/protobuf", "golang.org/x/net/", "golang.org/x/text/unicode/norm"}
+	onlyIn := map[string]string{"github.com/klauspost/compress/zstd": "spool/", "github.com/miekg/dns": "rootzone/"}
 	for rel, f := range sourceFiles(t) {
 		for _, imp := range importsOf(f) {
 			if !strings.Contains(strings.SplitN(imp, "/", 2)[0], ".") || strings.HasPrefix(imp, modulePath) {
@@ -211,6 +237,9 @@ func TestAllowedDependencies(t *testing.T) {
 				if strings.HasPrefix(imp, a) {
 					ok = true
 				}
+			}
+			if dir, listed := onlyIn[imp]; listed && strings.HasPrefix(rel, dir) {
+				ok = true
 			}
 			if !ok {
 				t.Errorf("%s imports %q, which is not on the allowed list (contract 1)", rel, imp)

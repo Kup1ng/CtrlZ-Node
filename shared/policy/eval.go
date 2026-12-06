@@ -63,6 +63,7 @@ func (ev *eval) pre() PreResult {
 		// Nothing a CNAME hop could match, so the answer need not be fetched.
 		return ev.conclude(res, d)
 	}
+	d = ev.neverProxied(d)
 	res.Walk = true
 	res.held = d
 	res.Final = ev.seal(ev.baseFinal(d))
@@ -121,7 +122,7 @@ func (ev *eval) post(ctx context.Context, pre *PreResult, ans *TrueAnswer, r Res
 		for i := 1; i < len(ans.Chain) && i <= MaxCNAMEHops; i++ {
 			hop := ans.Chain[i]
 			if hd := ev.explicitMatch(&hop); hd.hit {
-				hd.hop, hd.hopSet = uint8(i), true
+				hd.hop, hd.hopSet, hd.hopName = uint8(i), true, hop
 				d = hd
 				ev.tr(0, d.stage, d.slot, true, "cname hop")
 				break
@@ -129,6 +130,25 @@ func (ev *eval) post(ctx context.Context, pre *PreResult, ans *TrueAnswer, r Res
 		}
 	}
 	return ev.finish(ctx, d, ans, r)
+}
+
+// PostDefault is the answer of every path that resolves with no policy: a
+// soft_disabled Endpoint, the degraded mode and the free path (SC 5.1). It is Pre
+// and Post over a stack with no profile in force, so it is exactly the row
+// Bypass, default, no match of section 7: the DNSSEC shaping of 5.11 with
+// EffectiveCD equal to the client's CD, the failure rule of 5.12 and the ANY
+// HINFO. No option applies (no Rebind, DNS64, Safe Search, ECS or TTL override),
+// no catalog or location is read, and no Grant is wanted.
+//
+// It is one function so that no caller can build the answer by hand and skip the
+// shaping or the failure rule. It calls no lookup: the caller resolves the name
+// with ResolveParams{EffectiveCD: in.CD} and no ECS, and passes the result. ans
+// may be nil for ANY, which is never resolved, and a nil or Failed ans is SERVFAIL.
+func PostDefault(in *Input, ans *TrueAnswer) Final {
+	st := &Stack{} // no slot is active, so pre() takes its no-profile branch
+	var noEnv Env  // nothing here reads a catalog, a location or an address
+	pre := Pre(in, st, &noEnv)
+	return Post(context.Background(), in, st, &noEnv, &pre, ans, nil)
 }
 
 // bogusRefused reports whether an answer fails DNSSEC validation and the query
@@ -237,30 +257,34 @@ type GrantOffer struct {
 //
 // A receiver behind the sender's config_seq keeps the grant short until it
 // catches up; that stays in the receiver's glue.
-func AcceptGrant(in *Input, st *Stack, env *Env, r Resolver, offer GrantOffer) bool {
+//
+// It returns the receiver's own Final too, accepted or not: the receiver stores the
+// pick mode (Target), the widening (Widenable) and the page hash of its own
+// result with the holder, never the sender's (p4b-proxy 3.4, item 10).
+func AcceptGrant(in *Input, st *Stack, env *Env, r Resolver, offer GrantOffer) (Final, bool) {
 	f := Decide(context.Background(), in, st, env, r)
 	if !f.WantGrant || !bytes.Equal(f.DialHost.Wire(), offer.DialHost.Wire()) {
-		return false
+		return f, false
 	}
 	switch f.Action {
 	case ActionBlock:
-		// A Branded block page: every node serves the same page, so there is no
-		// location to compare.
-		return offer.Kind == GrantBlockPage
+		// A Branded block page: the location is not compared, and the page hash is
+		// the receiver's own (it is in f.PageHash).
+		return f, offer.Kind == GrantBlockPage
 	case ActionRedirect:
 		if offer.Kind != GrantRedirect {
-			return false
+			return f, false
 		}
 		if f.Target == TargetLocation {
-			return f.Location == offer.Location
+			return f, f.Location == offer.Location
 		}
 		for _, l := range f.Effective {
 			if l == offer.Location {
-				return true
+				return f, true
 			}
 		}
 	}
-	return false
+	return f, false
 }
 
 // ---- completion ---------------------------------------------------------------
@@ -306,13 +330,23 @@ func (ev *eval) seal(f Final) Final {
 	return f
 }
 
+// proxyIPs lists the PROXY_IPs of an answer (SC 7, p4b-proxy 4.4). Own comes first,
+// except that it comes last when it is proxy_blocked and the peer is usable, so a
+// client that cannot reach it tries the peer's first. Own is left out while this
+// node's proxy is down: an address that nothing answers on is worse than none.
 func (ev *eval) proxyIPs() []netip.Addr {
+	self := &ev.env.Self
+	own := self.ProxyIP.IsValid() && !self.ProxyDown
+	peer := self.PeerProxyIP.IsValid() && self.PeerProxyUsable
 	var out []netip.Addr
-	if ev.env.Self.ProxyIP.IsValid() {
-		out = append(out, ev.env.Self.ProxyIP)
+	if own && !(self.ProxyBlocked && peer) {
+		out = append(out, self.ProxyIP)
 	}
-	if ev.env.Self.PeerProxyIP.IsValid() && ev.env.Self.PeerProxyUsable {
-		out = append(out, ev.env.Self.PeerProxyIP)
+	if peer {
+		out = append(out, self.PeerProxyIP)
+	}
+	if own && self.ProxyBlocked && peer {
+		out = append(out, self.ProxyIP)
 	}
 	return out
 }
@@ -329,11 +363,15 @@ func (ev *eval) hostTarget(d decision) names.Name {
 // Redirect answers, and reports what is still needed. fetch supplies the
 // redirect host's records and is nil in Pre.
 func (ev *eval) complete(d decision, fetch func() *TrueAnswer) (Final, completion) {
+	d = ev.neverProxied(d)
 	f := ev.baseFinal(d)
 	switch d.action {
 	case ActionBlock:
 		out := Synthesize(&SynthIn{Name: ev.in.Name, QType: ev.in.QType, Action: ActionBlock, Eff: ev.eff, Proxy: ev.proxyIPs()})
 		f.Answer, f.WantGrant, f.GrantKind = out.Answer, out.WantGrant, out.GrantKind
+		if f.WantGrant {
+			f.PageHash = ev.eff.BlockPageHash
+		}
 		return f, compDone
 	case ActionRedirect:
 		return ev.completeRedirect(d, f, fetch)
@@ -354,6 +392,17 @@ func (ev *eval) completeRedirect(d decision, f Final, fetch func() *TrueAnswer) 
 	p := ev.st.Slots[d.slot-1]
 	tg := p.Target(d.target)
 	f.Target = tg.Kind
+	// A location, Auto or Random sends the client to a PROXY_IP. With none usable (the
+	// proxy is down and the peer is not usable) the LocationView has no location, so the
+	// whole name is Bypass with FlagLocationUnavailable, for every qtype (p4b-proxy 4.4).
+	// Checked before any pick, so a hysteresis state is never moved for an answer that
+	// cannot be given.
+	switch tg.Kind {
+	case TargetLocation, TargetAuto, TargetRandom:
+		if len(ev.proxyIPs()) == 0 {
+			return ev.unavailable(f)
+		}
+	}
 	in := SynthIn{Name: ev.in.Name, QType: ev.in.QType, Action: ActionRedirect, Eff: ev.eff, TargetKind: tg.Kind}
 
 	switch tg.Kind {
@@ -453,4 +502,28 @@ func (ev *eval) rewriteTarget(n names.Name) (names.Name, bool) {
 		}
 	}
 	return names.Name{}, false
+}
+
+// neverProxied is T-524 (D42, contract 10.5): a Redirect for an Iranian name, to a
+// location or to a custom IP or host, becomes Bypass with no Grant, whatever level
+// decided it and also on a CNAME match. So a wildcard rule proxies no Iranian
+// site under it, and a rule that a later catalog version covers acts as Bypass.
+//
+// Every Redirect passes complete, which is why the check sits there: no stage can
+// forget it. A decision keeps its stage and reference, so Domain Test still shows
+// which rule matched, and only its action changes. Both names count: the one the
+// client asked for, which is what the proxy would be given, and the hop a CNAME
+// match came from, because an old rule on an Iranian hop must not proxy the chain
+// either.
+func (ev *eval) neverProxied(d decision) decision {
+	if d.action != ActionRedirect || ev.env.NeverProxied == nil {
+		return d
+	}
+	if !ev.env.NeverProxied(ev.in.Name) && !(d.hopSet && ev.env.NeverProxied(d.hopName)) {
+		return d
+	}
+	d.action = ActionBypass
+	d.target = blob.NoTarget
+	ev.tr(0, d.stage, d.slot, true, "iranian name: redirect acts as bypass")
+	return d
 }

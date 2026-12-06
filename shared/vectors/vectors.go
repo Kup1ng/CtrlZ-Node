@@ -103,6 +103,13 @@ type Request struct {
 	ClientHash [16]byte
 	Isolated   bool
 	Resolver   policy.Resolver
+	// Self overrides the fixture's address state for this request, and Latency the
+	// published latency of its locations (milliseconds by wire id): the cases that pin
+	// the order of PROXY_IPs and the pick of Auto change them from one case to the next.
+	Self    *SelfOverride
+	Latency map[uint16]uint32
+	// NoPolicy asks for policy.PostDefault: the answer of a path with no profile.
+	NoPolicy bool
 }
 
 // Outcome is what a harness returns for a Request.
@@ -111,6 +118,8 @@ type Outcome struct {
 	Deferred bool
 	Walk     bool
 	Final    policy.Final
+	// Wildcard is sysnames.Entry.Wildcard of the row that answered.
+	Wildcard bool
 }
 
 // Evaluator runs requests against one compiled fixture.
@@ -156,8 +165,38 @@ func runGroup(t *testing.T, g *GroupFile, h Harness) {
 		runEvaluatorGroup(t, g, h)
 	case g.Group == "blob" || g.Group == "gtable":
 		runBinaryGroup(t, g)
+	case g.Group == "zone-failover":
+		runZoneFailoverGroup(t, g)
+	case g.Group == "pair-table-validate":
+		runPairTableValidateGroup(t, g)
+	case g.Group == "catalog-ref" || g.Group == "rewrites":
+		runCatalogGroup(t, g)
+	case g.Group == "categories":
+		runCategoriesGroup(t, g)
+	case g.Group == "telemetry-validate":
+		runTelemetryValidateGroup(t, g)
+	case g.Group == "counters-validate":
+		runCountersValidateGroup(t, g)
+	case g.Group == "stack-validate":
+		runStackValidateGroup(t, g)
+	case g.Group == "domain-test-validate":
+		runDomainTestValidateGroup(t, g)
+	case g.Group == "spool-seal":
+		runSpoolSealGroup(t, g)
+	case g.Group == "pair-table-apply":
+		runPairTableApplyGroup(t, g, h)
+	case g.Group == "zone-answer":
+		runZoneAnswerGroup(t, g)
 	case g.Group == "quarantine":
 		runQuarantineGroup(t, g)
+	case g.Group == "grants":
+		runGrantsGroup(t, g)
+	case g.Group == "bundle-archive":
+		runBundleArchiveGroup(t, g)
+	case g.Group == "root-chain":
+		runRootChainGroup(t, g)
+	case g.Group == "zonemd":
+		runZonemdGroup(t, g)
 	default:
 		runTextGroup(t, g)
 	}

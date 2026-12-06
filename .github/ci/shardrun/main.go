@@ -18,6 +18,13 @@
 // must report, and a skip that is not on the expected list fails. The Node repository carries
 // a byte-identical copy of this file, because both repositories judge their tests alike.
 //
+// A package line and an exit status are not a verdict on the tests (CI review round 10, ci-r10-1):
+// a TestMain that calls m.Run and then os.Exit(0), or exits before it, makes go test print "ok"
+// for a package whose tests failed or never ran. So a failing test or subtest is a problem of its
+// own, and for a packages or module shard every top-level Test and Fuzz function the package's test
+// files declare (read with go/parser from the files go list names, so build constraints are go's
+// own) must have a result event.
+//
 // Nothing here prints test output that the test itself did not print, and no environment
 // variable is echoed.
 package main
@@ -26,14 +33,21 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Shard is the part of the planner's shard objects this command reads. Unknown keys are
@@ -54,40 +68,182 @@ type Shard struct {
 	Dir string `json:"dir"`
 }
 
-// expectedSkips are the reasons for which a skip is part of the design and not a defect.
-// Every other skip fails the shard. They are patterns over the output of the test.
+// A skipRule is a skip that is part of the design, valid only in the packages it names: the import
+// path of the package must end with one of pkgs, in whole path elements. The same skip in another
+// package is not accepted. The workspace reason is owed to the local run, which runs internal/lint
+// and nothing else (ci/local-only.sh), so a test elsewhere that copied the message would be skipped
+// on GitHub and run nowhere (CI review round 7, ci-r7-4).
+//
+// A rule names the skip by the test that holds it, not by the wording of its message (CI review
+// round 9, ci-r9-3): a branch that rewrites a message would otherwise turn a by-design skip into an
+// unexpected one with nothing wrong in the code. tests are top-level test names. The one rule that
+// cannot name a test (internal/lint, where a helper skips for every test that needs the workspace
+// documents) names the workspace document the skip says it lacks, a path of the workspace and not a
+// phrase of prose.
+//
+// The narrow kind of rule (cases, with reason) names the exact tests, subtests included, and the exact
+// reason they print, and holds only in the build it names: the lab cases of the golden vectors skip in
+// a release build and the release cases skip in a lab build, and neither is a by-design skip of the
+// other build. A rule may also be off while an environment variable has a value (unless): the install
+// test skips by design when CTRLZ_INSTALL_TEST is not 1, and in the job that sets it, a skip is the
+// job's failure.
+type skipRule struct {
+	pkgs  []string
+	tests []string
+	re    *regexp.Regexp
+	// cases are full test names (a subtest is TestX/group/id), judged with reason, which is what the
+	// test printed before it skipped, without the file and line.
+	cases  []string
+	reason string
+	// build is "lab" or "release": the rule holds only in a run of that build. Empty: both.
+	build string
+	// unless is "NAME=value": the rule is off while that variable has that value.
+	unless string
+}
+
+// labTag is the build tag of the lab builds (the P4 fault tests on a private network).
+const labTag = "ctrlz_lab"
+
+// labBuild says whether the tests of this run are built with the lab tag, from the GOFLAGS go itself
+// reports for dir (-tags=ctrlz_lab in the job "tests (lab)"). An error reads as a release build, where
+// the lab-only skips are not accepted: the safe side.
+func labBuild(dir string) bool {
+	out, err := goOut(dir, "env", "GOFLAGS")
+	if err != nil {
+		return false
+	}
+	for _, f := range strings.Fields(out) {
+		if v, ok := strings.CutPrefix(f, "-tags="); ok {
+			for _, tag := range strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' }) {
+				if tag == labTag {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// expectedSkips are the skips that are part of the design and not a defect. Every other skip fails
+// the shard.
 //
 //   - The workspace documents (spec and rules.md of the owner's workspace) are not in a
-//     repository checked out alone. The local run, which has them, owes these tests.
-//   - a test in internal/netpool skips when two addresses land on the same shared
-//     place by chance of the per-process seed, which the test itself calls by design.
+//     repository checked out alone. The local run, which has them, owes these tests, and it runs
+//     internal/lint: so only there.
+//   - TestARefusedTryGivesBackEverythingItTook in internal/netpool skips when two addresses land
+//     on the same shared place by chance of the per-process seed, which the test itself calls by
+//     design.
 //   - TestOpenCatalogGolden of internal/store/catalogtest does nothing without -update: it
 //     is the switch that rewrites its golden file, and a run that does not rewrite goldens
 //     is the normal run.
-//   - the corpus and vector writers of the shared module (CTRLZ_WRITE_CORPUS and
-//     CTRLZ_WRITE_VECTORS) are regeneration switches of the same kind, off in a CI run.
+//   - the corpus and vector writers of the shared module (TestWriteCorpus in blob, gtable and wire,
+//     TestGenerate in vectors) are regeneration switches of the same kind, off in a CI run.
+//   - the lab cases of the pair-table vectors (ptv-050, ptv-052, ptv-053) skip in a release build, which
+//     is every job but "tests (lab)", where they run; the release cases (ptv-049, ptv-051) skip in the
+//     lab job, where the same ids run in the other jobs. They are in the shared vectors, which three
+//     packages run (internal/policy, internal/dns, shared/vectors). Two tests that are about a release
+//     build skip in a lab build (TestBootRefusesTheLabRootInAReleaseBuild, TestCheckEachPlace). Each
+//     is named with the reason it prints and the build it holds in.
+//   - TestInstallInContainer of internal/installtest needs Docker and the image, and runs in the job
+//     "install" with CTRLZ_INSTALL_TEST=1, where this rule is off, so that a skip there fails the job.
+//   - TestAcceptedCorpusPassesXrayRunTest of internal/xraycorpus needs a real Xray binary (CTRLZ_XRAY_BIN), which a
+//     shard does not fetch. It runs in the job "xray corpus" with the pinned release, which does not go through this
+//     runner and fails on its skip. Only that test, with the reason it prints when the variable is empty.
 //
 // What is NOT on the list, on purpose: the "host is too slow to measure" skip of
-// TestRotatedCookieSession... in internal/api, which fails a shard on a loaded runner so
+// TestRotatingTheCookieDoesNotResetTheSessionClass in internal/api, which fails a shard on a loaded runner so
 // that the slow host is looked at (see the README); and the noise skip of the linear-time
 // guard in shared/quarantine, which has its own rule (noiseSkips).
-func expectedSkips() []*regexp.Regexp {
-	return []*regexp.Regexp{
-		regexp.MustCompile(`no workspace around this repository`),
-		regexp.MustCompile(`the two /64s meet in this process's seed`),
-		regexp.MustCompile(`run with -update to rewrite testdata/pg_catalog_open\.golden`),
-		regexp.MustCompile(`set CTRLZ_WRITE_CORPUS=1 to regenerate seed corpus`),
-		regexp.MustCompile(`set CTRLZ_WRITE_VECTORS=1 to regenerate blob\.json and gtable\.json`),
+func expectedSkips() []skipRule {
+	return []skipRule{
+		{pkgs: []string{"internal/lint"}, re: regexp.MustCompile(`docs/(specs|reviews)/[A-Za-z0-9_./-]+\.md`)},
+		{pkgs: []string{"internal/netpool"}, tests: []string{"TestARefusedTryGivesBackEverythingItTook"}},
+		{pkgs: []string{"internal/store/catalogtest"}, tests: []string{"TestOpenCatalogGolden"}},
+		{pkgs: []string{"CtrlZ-Shared/blob", "CtrlZ-Shared/gtable", "CtrlZ-Shared/wire"}, tests: []string{"TestWriteCorpus"}},
+		{pkgs: []string{"CtrlZ-Shared/vectors"}, tests: []string{"TestGenerate"}},
+		{pkgs: []string{"internal/installtest"}, tests: []string{"TestInstallInContainer"}, unless: "CTRLZ_INSTALL_TEST=1"},
+		{pkgs: []string{"internal/xraycorpus"}, reason: "CTRLZ_XRAY_BIN names no Xray binary", cases: []string{"TestAcceptedCorpusPassesXrayRunTest"}},
+		{pkgs: []string{"internal/policy"}, build: "release", reason: "a lab case, and this is not a lab build", cases: pairLabCases("TestGoldenVectors")},
+		{pkgs: []string{"internal/dns"}, build: "release", reason: "a lab case, and this is not a lab build", cases: pairLabCases("TestGoldenVectorsThroughTheGlue")},
+		{pkgs: []string{"CtrlZ-Shared/vectors"}, build: "release", reason: "a lab case, and this is not a lab build", cases: pairLabCases("TestReferenceHarness")},
+		{pkgs: []string{"internal/policy"}, build: "lab", reason: "a release case, and this is not a release build", cases: pairReleaseCases("TestGoldenVectors")},
+		{pkgs: []string{"internal/dns"}, build: "lab", reason: "a release case, and this is not a release build", cases: pairReleaseCases("TestGoldenVectorsThroughTheGlue")},
+		{pkgs: []string{"CtrlZ-Shared/vectors"}, build: "lab", reason: "a release case, and this is not a release build", cases: pairReleaseCases("TestReferenceHarness")},
+		{pkgs: []string{"internal/agent"}, build: "lab", reason: "a lab build accepts the lab root", cases: []string{"TestBootRefusesTheLabRootInAReleaseBuild"}},
+		{pkgs: []string{"internal/labroot"}, build: "lab", reason: "lab build accepts the lab root", cases: []string{"TestCheckEachPlace"}},
 	}
+}
+
+// pairLabCases and pairReleaseCases are the cases of shared/vectors/pair-table-validate.json that carry
+// "build":"lab" and "build":"release". A new case with a build is a new skip in one of the two builds, and
+// stays unexpected until it is named here, which is the point of naming them.
+func pairLabCases(top string) []string {
+	return pairCases(top, "ptv-050", "ptv-052", "ptv-053")
+}
+
+func pairReleaseCases(top string) []string {
+	return pairCases(top, "ptv-049", "ptv-051")
+}
+
+func pairCases(top string, ids ...string) []string {
+	var out []string
+	for _, id := range ids {
+		out = append(out, top+"/pair-table-validate/"+id)
+	}
+	return out
+}
+
+// isExpectedSkip is true when a skipped test is a by-design skip of its own package: it is the test
+// a rule names, or its output holds what the rule looks for. A rule that names neither accepts
+// nothing, so an empty rule cannot become a wildcard.
+func isExpectedSkip(pkg, test, out string, lab bool) bool {
+	top, _, _ := strings.Cut(test, "/")
+	for _, r := range expectedSkips() {
+		if !inPackages(r.pkgs, pkg) {
+			continue
+		}
+		if (r.build == "lab" && !lab) || (r.build == "release" && lab) {
+			continue
+		}
+		if name, val, ok := strings.Cut(r.unless, "="); ok && os.Getenv(name) == val {
+			continue
+		}
+		for _, t := range r.tests {
+			if t == top {
+				return true
+			}
+		}
+		if r.re != nil && r.re.MatchString(out) {
+			return true
+		}
+		for _, c := range r.cases {
+			if c == test && r.reason != "" && skipReason(out) == r.reason {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func inPackages(pkgs []string, pkg string) bool {
+	for _, p := range pkgs {
+		if pkg == p || strings.HasSuffix(pkg, "/"+p) {
+			return true
+		}
+	}
+	return false
 }
 
 // noiseSkips are skips of a guard that measures time and gives up when the host is too
 // noisy to measure. Such a test proves nothing on that run, and it is the guard that keeps a
 // hostile config entry from costing a node quadratic time, so a quiet skip is not accepted:
 // the test is run again, up to noiseAttempts times in all, and the shard fails when it never
-// manages to measure. A pass on a later attempt is reported in the summary.
-var noiseSkips = []*regexp.Regexp{
-	regexp.MustCompile(`so the timing is noise here and proves nothing`),
+// manages to measure. A pass on a later attempt is reported in the summary. A function, not a
+// var: internal/lint forbids package-level mutable state in every .go file of the module.
+func noiseSkips() []*regexp.Regexp {
+	return []*regexp.Regexp{
+		regexp.MustCompile(`so the timing is noise here and proves nothing`),
+	}
 }
 
 const noiseAttempts = 3
@@ -99,6 +255,10 @@ type event struct {
 	Output     string
 	ImportPath string // build-output events carry this and no Package
 	Elapsed    float64
+	// Time is the stamp go test puts on the event. The wall time of a shard is the span between
+	// the first and the last of them, so this helper never reads the machine's clock (the Panel's
+	// internal/lint refuses time.Now and time.Since in any file that is not on its list).
+	Time time.Time
 }
 
 func main() {
@@ -182,6 +342,68 @@ func goOut(dir string, args ...string) (string, error) {
 	return string(b), err
 }
 
+// listed is the part of `go list -json` this command reads: where the package is and which test
+// files go builds for it on this host.
+type listed struct {
+	ImportPath   string
+	Dir          string
+	TestGoFiles  []string
+	XTestGoFiles []string
+}
+
+// listPackages is `go list -e -json` of the patterns. -e keeps a pattern that names no package in the
+// answer instead of failing the call: the shard then reports it as a package that gave no result.
+func listPackages(dir string, patterns ...string) ([]listed, error) {
+	out, err := goOut(dir, append([]string{"list", "-e", "-json"}, patterns...)...)
+	if err != nil {
+		return nil, err
+	}
+	var all []listed
+	dec := json.NewDecoder(strings.NewReader(out))
+	for {
+		var l listed
+		if err := dec.Decode(&l); err == io.EOF {
+			return all, nil
+		} else if err != nil {
+			return nil, err
+		}
+		all = append(all, l)
+	}
+}
+
+// isTestName is the rule of go test for a function that is a test or fuzz target: the prefix, then
+// nothing or a character that is not a lower-case letter. TestMain is the entry point, not a test.
+func isTestName(name string) bool {
+	if name == "TestMain" {
+		return false
+	}
+	for _, prefix := range []string{"Test", "Fuzz"} {
+		if rest, ok := strings.CutPrefix(name, prefix); ok {
+			r, _ := utf8.DecodeRuneInString(rest)
+			return rest == "" || !unicode.IsLower(r)
+		}
+	}
+	return false
+}
+
+// declaredTests are the top-level tests and fuzz targets of the package's test files.
+func declaredTests(l listed) ([]string, error) {
+	var names []string
+	fset := token.NewFileSet()
+	for _, f := range append(append([]string{}, l.TestGoFiles...), l.XTestGoFiles...) {
+		file, err := parser.ParseFile(fset, filepath.Join(l.Dir, f), nil, parser.SkipObjectResolution)
+		if err != nil {
+			return nil, err
+		}
+		for _, d := range file.Decls {
+			if fn, ok := d.(*ast.FuncDecl); ok && fn.Recv == nil && isTestName(fn.Name.Name) {
+				names = append(names, fn.Name.Name)
+			}
+		}
+	}
+	return names, nil
+}
+
 // want is a package the shard was given: the argument of go test and the import path its
 // events carry. The two are tied here, once, from the module path that `go list -m` reports,
 // so that the module root (written ".") and a package whose name ends like another one are
@@ -196,12 +418,39 @@ func importPathOf(module, arg string) string {
 	return module + "/" + rel
 }
 
+// shapeProblem says whether a shard has one of the shapes the planner makes, and no other. It is
+// built from the kinds and not from the patterns a bad plan might hold: a -run or -skip on a
+// packages shard selects fewer tests than its packages hold, and go test calls a package whose
+// tests were all filtered out "ok [no tests to run]", so only the shape can catch it. An api
+// shard with no named tests would switch off the check below that every named test ran and
+// passed and that nothing else did, which is what a bad -run or -skip pattern is caught by. The
+// planner's proof (.github/ci/plan: prove) checks the same, and this is the second lock (CI
+// review round 8, ci-r8-1).
+func shapeProblem(sh Shard) string {
+	switch sh.Kind {
+	case "packages", "module":
+		if sh.Run != "" || sh.Skip != "" || len(sh.Tests) > 0 {
+			return "shard " + sh.ID + " (" + sh.Kind + ") carries a -run, a -skip or a list of tests, so it would run fewer tests than its packages hold and still pass"
+		}
+	case "api-split", "api-rest":
+		if len(sh.Tests) == 0 {
+			return "shard " + sh.ID + " (" + sh.Kind + ") names no tests, so nothing could judge what its pattern selected"
+		}
+		if sh.Kind == "api-split" && (sh.Run == "" || sh.Skip != "") {
+			return "shard " + sh.ID + " (api-split) must select its test with -run alone"
+		}
+		if sh.Kind == "api-rest" && sh.Run != "" {
+			return "shard " + sh.ID + " (api-rest) selects by -skip, or by nothing, and never by -run"
+		}
+	default:
+		return "shard " + sh.ID + " has the unknown kind " + strconv.Quote(sh.Kind)
+	}
+	return ""
+}
+
 func runTests(sh Shard) []string {
-	// An api shard with no named tests would switch off the check below that every named
-	// test ran and passed and that nothing else did, which is the check a bad -run or -skip
-	// pattern is caught by. The planner's proof checks the same, and this is the second lock.
-	if (sh.Kind == "api-rest" || sh.Kind == "api-split") && len(sh.Tests) == 0 {
-		return []string{"shard " + sh.ID + " (" + sh.Kind + ") names no tests, so nothing could judge what its pattern selected"}
+	if why := shapeProblem(sh); why != "" {
+		return []string{why}
 	}
 	module, err := goOut(sh.Dir, "list", "-m")
 	if err != nil || strings.TrimSpace(module) == "" {
@@ -212,29 +461,31 @@ func runTests(sh Shard) []string {
 	var wants []want
 	var pkgArgs []string
 	if sh.Kind == "module" {
-		out, err := goOut(sh.Dir, "list", "./...")
-		if err != nil {
-			return []string{"go list ./... failed: " + err.Error()}
-		}
-		for _, l := range strings.Split(strings.TrimSpace(out), "\n") {
-			if l = strings.TrimSpace(l); l != "" {
-				wants = append(wants, want{arg: l, ip: l})
-			}
-		}
 		pkgArgs = []string{"./..."}
+	} else {
+		pkgArgs = sh.Packages
+	}
+	listing, err := listPackages(sh.Dir, pkgArgs...)
+	if err != nil {
+		return []string{"go list failed: " + err.Error()}
+	}
+	if sh.Kind == "module" {
+		for _, l := range listing {
+			wants = append(wants, want{arg: l.ImportPath, ip: l.ImportPath})
+		}
 	} else {
 		for _, pk := range sh.Packages {
 			wants = append(wants, want{arg: pk, ip: importPathOf(module, pk)})
 		}
-		pkgArgs = sh.Packages
 	}
 	if len(wants) == 0 {
 		return []string{"the shard has no packages"}
 	}
-	timeout := sh.TimeoutMinutes - 10
-	if timeout < 20 {
-		timeout = 20
+	lab := labBuild(sh.Dir)
+	if lab {
+		fmt.Println("shardrun: a lab build (" + labTag + "): the release-only tests skip, and the lab-only ones run")
 	}
+	timeout := innerMinutes(sh.TimeoutMinutes, 20)
 	// -count=1: container tests must run, not be replayed from the cache. The timeout stays
 	// under the job's, so a hang ends in a stack dump and a summary and not a killed job.
 	args := []string{"test", "-count=1", "-json", "-timeout", strconv.Itoa(timeout) + "m"}
@@ -257,18 +508,20 @@ func runTests(sh Shard) []string {
 	if err != nil {
 		return []string{err.Error()}
 	}
-	start := time.Now()
 	if err := cmd.Start(); err != nil {
 		return []string{"cannot start go test: " + err.Error()}
 	}
+	var firstEvent, lastEvent time.Time
 
 	pkgResult := map[string]string{}
 	pkgElapsed := map[string]float64{}
 	noTestFiles := map[string]bool{}
 	topLevel := map[string]string{} // package + "\x00" + test -> pass | fail | skip
 	counts := map[string]int{}
+	var failedTests []string                 // package + " " + test, of every test and subtest that reported fail
 	pending := map[string]*strings.Builder{} // output of the tests that have no result yet
 	var skips []skipped
+	expectedTop := map[string]bool{} // top-level tests that skipped for a reason on expectedSkips
 
 	sc := bufio.NewScanner(stdout)
 	sc.Buffer(make([]byte, 0, 1<<20), 64<<20)
@@ -277,6 +530,12 @@ func runTests(sh Shard) []string {
 		if json.Unmarshal(sc.Bytes(), &ev) != nil {
 			fmt.Println(sc.Text()) // the go tool's own line
 			continue
+		}
+		if !ev.Time.IsZero() {
+			if firstEvent.IsZero() {
+				firstEvent = ev.Time
+			}
+			lastEvent = ev.Time
 		}
 		// Since Go 1.24 a compile or vet error reaches -json only as build-output events,
 		// which carry an ImportPath and no Package. They are the only place the diagnostic
@@ -309,6 +568,9 @@ func runTests(sh Shard) []string {
 			continue
 		}
 		counts[ev.Action]++
+		if ev.Action == "fail" {
+			failedTests = append(failedTests, ev.Package+" "+ev.Test)
+		}
 		k := ev.Package + "\x00" + ev.Test
 		top := !strings.Contains(ev.Test, "/")
 		if top {
@@ -320,15 +582,14 @@ func runTests(sh Shard) []string {
 				raw = b.String()
 			}
 			s := skipped{pkg: ev.Package, test: ev.Test, reason: skipReason(raw)}
-			for _, re := range expectedSkips() {
-				if re.MatchString(raw) {
-					s.expected = true
-				}
-			}
-			for _, re := range noiseSkips {
+			s.expected = isExpectedSkip(ev.Package, ev.Test, raw, lab)
+			for _, re := range noiseSkips() {
 				if top && re.MatchString(raw) {
 					s.noise = true
 				}
+			}
+			if s.expected && top {
+				expectedTop[k] = true
 			}
 			skips = append(skips, s)
 		}
@@ -354,7 +615,7 @@ func runTests(sh Shard) []string {
 			}
 		}
 	}
-	wall := time.Since(start)
+	wall := lastEvent.Sub(firstEvent)
 
 	var problems []string
 	if waitErr != nil {
@@ -368,6 +629,34 @@ func runTests(sh Shard) []string {
 			problems = append(problems, "package "+w.arg+" failed")
 		case r == "skip" && !noTestFiles[w.ip]:
 			problems = append(problems, "package "+w.arg+" was skipped as a whole")
+		}
+	}
+	// A test that failed is a problem whatever the package line says (ci-r10-1).
+	if len(failedTests) > 0 {
+		problems = append(problems, fmt.Sprintf("%d tests or subtests reported fail, whatever the package line says; the first: %s", len(failedTests), strings.Join(firstOf(failedTests, 5), ", ")))
+	}
+	// A packages or module shard is the whole of its packages, so every test they declare must have
+	// a result. Judged only for a package that reported "pass": a package that failed or gave no
+	// result is already a problem above, and its missing tests are a consequence of that.
+	if sh.Kind == "packages" || sh.Kind == "module" {
+		for _, l := range listing {
+			if pkgResult[l.ImportPath] != "pass" {
+				continue
+			}
+			names, err := declaredTests(l)
+			if err != nil {
+				problems = append(problems, "cannot read the test files of "+l.ImportPath+": "+err.Error())
+				continue
+			}
+			var missing []string
+			for _, n := range names {
+				if _, ok := topLevel[l.ImportPath+"\x00"+n]; !ok {
+					missing = append(missing, n)
+				}
+			}
+			if len(missing) > 0 {
+				problems = append(problems, fmt.Sprintf("package %s reported ok and %d of its %d declared tests have no result (a TestMain that exits without handing back m.Run's code?); the first: %s", l.ImportPath, len(missing), len(names), strings.Join(firstOf(missing, 5), ", ")))
+			}
 		}
 	}
 	// The tests the shard names must each have run, once, and passed. The patterns of
@@ -386,9 +675,13 @@ func runTests(sh Shard) []string {
 			if _, ok := resolved[ip+"\x00"+t]; ok && r == "skip" {
 				r = "pass"
 			}
-			switch r {
-			case "pass":
-			case "":
+			switch {
+			case r == "pass":
+			case r == "skip" && expectedTop[ip+"\x00"+t]:
+				// A named test may skip for a reason that is part of the design (the workspace
+				// documents are not in a repository checked out alone). Every other skip fails,
+				// here as in the loop below (CI review round 3, ci-r3-3).
+			case r == "":
 				problems = append(problems, "test "+t+" did not run (no result: a pattern that selects nothing, or a test that was never reached)")
 			default:
 				problems = append(problems, "test "+t+" did not pass: "+r)
@@ -417,6 +710,13 @@ func runTests(sh Shard) []string {
 	sort.Strings(problems)
 	appendSummary(testSummary(sh, wall, counts, pkgElapsed, skips, resolved))
 	return problems
+}
+
+func firstOf(s []string, n int) []string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
 }
 
 // runOne runs one top-level test of one package again and returns its result (pass, fail,
@@ -503,12 +803,35 @@ func testSummary(sh Shard, wall time.Duration, counts map[string]int, pkgElapsed
 
 // ---- mutants --------------------------------------------------------------------------
 
+// innerMinutes is what the tool inside a shard may take: the bound of the job less five minutes, so that a hang ends with
+// the shard's own message (a stack dump from go test, the line of runMutants) and not with a job that GitHub cancelled. The job
+// bound is a few times the measured wall time of the shard (the planner derives it, ci-r16-1), so this is too. A shard with
+// no bound (the local run, which ci/local-only.sh bounds from outside) gets whenUnset; 0 there means no limit at all.
+func innerMinutes(jobMinutes, whenUnset int) int {
+	if jobMinutes <= 0 {
+		return whenUnset
+	}
+	if jobMinutes-5 < 5 {
+		return 5
+	}
+	return jobMinutes - 5
+}
+
 var (
 	mutantLine  = regexp.MustCompile(`^mutant (\S+)\s+(killed|SURVIVED|INVALID|skipped)\b\s*(.*)$`)
 	mutantTotal = regexp.MustCompile(`^mutants: (\d+) killed, (\d+) skipped, (\d+) total`)
 )
 
 func runMutants(sh Shard) []string {
+	return runMutantsWithin(sh, time.Duration(innerMinutes(sh.TimeoutMinutes, 0))*time.Minute)
+}
+
+// runMutantsWithin runs the shard and stops tools/mutants when limit has passed (0 is no limit). tools/mutants has no
+// bound of its own over a whole run, so a hung mutant (a container that never starts, a test that waits for ever) used to hold
+// the shard until the job's own bound, hours after the shard's usual end, and the run's summary with it (ci-r16-1). The
+// process is killed and the pipe is closed from the timer, so the read loop ends even when a child of go run still holds the
+// other end; that child is left to the end of the job.
+func runMutantsWithin(sh Shard, limit time.Duration) []string {
 	if len(sh.IDs) == 0 {
 		return []string{"the shard has no mutant ids"}
 	}
@@ -524,9 +847,17 @@ func runMutants(sh Shard) []string {
 	if err != nil {
 		return []string{err.Error()}
 	}
-	start := time.Now()
 	if err := cmd.Start(); err != nil {
 		return []string{"cannot start tools/mutants: " + err.Error()}
+	}
+	var hit atomic.Bool
+	if limit > 0 {
+		timer := time.AfterFunc(limit, func() {
+			hit.Store(true)
+			_ = cmd.Process.Kill()
+			_ = stdout.Close()
+		})
+		defer timer.Stop()
 	}
 	status := map[string][]string{} // id -> statuses seen
 	detail := map[string]string{}
@@ -547,10 +878,11 @@ func runMutants(sh Shard) []string {
 		}
 	}
 	waitErr := cmd.Wait()
-	wall := time.Since(start)
 
 	var problems []string
-	if waitErr != nil {
+	if hit.Load() {
+		problems = append(problems, fmt.Sprintf("tools/mutants did not finish within %s (the bound of the job less five minutes, from the measured wall time of its shards) and was stopped: the last mutant lines above show where it stood", limit))
+	} else if waitErr != nil {
 		problems = append(problems, "tools/mutants failed: "+waitErr.Error())
 	}
 	// The count is the guard against an id the tool ignored: -only drops a name it does not
@@ -579,7 +911,7 @@ func runMutants(sh Shard) []string {
 		}
 	}
 	sort.Strings(problems)
-	appendSummary(fmt.Sprintf("### mutant shard `%s`\n\nWall time %s. %d ids given, %d killed, %d skipped, %d judged in total.\n\n",
-		sh.ID, wall.Round(time.Second), len(sh.IDs), killed, skippedN, total))
+	appendSummary(fmt.Sprintf("### mutant shard `%s`\n\n%d ids given, %d killed, %d skipped, %d judged in total (the wall time of the shard is the time of its job).\n\n",
+		sh.ID, len(sh.IDs), killed, skippedN, total))
 	return problems
 }

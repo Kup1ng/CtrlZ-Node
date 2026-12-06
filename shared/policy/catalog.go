@@ -16,9 +16,11 @@ func FilterWire(filterID, modeWire uint16) uint32 { return uint32(filterID)<<16 
 // NewCatalog checks that the opened tables belong together and builds the
 // Catalog. Every table must carry the same SipHash key and catalog_version,
 // because one query hashes each suffix once and probes every table with that
-// hash (2.3). A mixed set would silently miss, so it is refused here instead.
-func NewCatalog(services *gtable.Table, filters map[uint32]*gtable.Table, category *gtable.Table, rw Rewrite) (*Catalog, error) {
-	c := &Catalog{Services: services, Filters: filters, Category: category, Rewrite: rw}
+// hash (2.3). A mixed set would silently miss, so it is refused here instead. The
+// never-proxied table is held to the same rule: one of another key would answer "not
+// Iranian" for every name, the fail-open answer D42 forbids.
+func NewCatalog(services *gtable.Table, filters map[uint32]*gtable.Table, category, noRedirect *gtable.Table, rw Rewrite) (*Catalog, error) {
+	c := &Catalog{Services: services, Filters: filters, Category: category, NoRedirect: noRedirect, Rewrite: rw}
 	var first *gtable.Table
 	check := func(t *gtable.Table, want gtable.Kind, what string) error {
 		if t == nil {
@@ -30,6 +32,7 @@ func NewCatalog(services *gtable.Table, filters map[uint32]*gtable.Table, catego
 		if first == nil {
 			first = t
 			c.Key = t.Key()
+			c.Version = t.CatalogVersion()
 		} else if t.Key() != c.Key || t.CatalogVersion() != first.CatalogVersion() {
 			return errors.New("policy: tables of one catalog must share key and catalog_version (" + what + ")")
 		}
@@ -44,6 +47,13 @@ func NewCatalog(services *gtable.Table, filters map[uint32]*gtable.Table, catego
 	if err := check(category, gtable.KindCategory, "category"); err != nil {
 		return nil, err
 	}
+	// The never-proxied list is probed by its own lookup (noredirect.NameIn), never by the
+	// walk that MaxDepth bounds, so its depth must not widen that walk.
+	depth := c.MaxDepth
+	if err := check(noRedirect, gtable.KindNoRedirect, "no-redirect"); err != nil {
+		return nil, err
+	}
+	c.MaxDepth = depth
 	for id, t := range filters {
 		if err := check(t, gtable.KindFilter, fmt.Sprintf("filter %#x", id)); err != nil {
 			return nil, err

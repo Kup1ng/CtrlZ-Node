@@ -181,3 +181,41 @@ func Match(rules []Rule, n *names.Name, qtype uint16, geo GeoSites) (string, boo
 	}
 	return "", false
 }
+
+// ServicePrefix starts the tag of a service's domains: geosite:svc-<wire>, the service's
+// wire id in decimal. The hub writes it into NodeConfig in place of the slug an admin
+// typed, so a node never needs the slug table and a renamed slug cannot change what a rule
+// matches (p6-catalog 11.4).
+const ServicePrefix = "geosite:svc-"
+
+// ServiceTag returns the tag of the service with this wire id.
+func ServiceTag(wire uint32) string { return ServicePrefix + strconv.FormatUint(uint64(wire), 10) }
+
+// ParseServiceTag returns the service wire id of a geosite:svc-<wire> tag. ok is false for
+// any other tag, including the tag of the Iranian list, and for a number that is not the
+// canonical decimal of a positive uint32 (no sign, no leading zero, not zero), so one
+// service has one tag and a tag cannot be spelled two ways.
+func ParseServiceTag(tag string) (wire uint32, ok bool) {
+	num, found := strings.CutPrefix(tag, ServicePrefix)
+	if !found || num == "" || len(num) > 10 || num[0] == '0' {
+		return 0, false
+	}
+	for i := 0; i < len(num); i++ {
+		if num[i] < '0' || num[i] > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseUint(num, 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return uint32(v), true
+}
+
+// ServiceWire is the service wire id a geosite rule names, when its tag is a service tag.
+func (r *Rule) ServiceWire() (wire uint32, ok bool) {
+	if r.Cond != CondGeosite {
+		return 0, false
+	}
+	return ParseServiceTag(r.Tag)
+}

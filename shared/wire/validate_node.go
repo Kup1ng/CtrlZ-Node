@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"bytes"
 	"errors"
 	"net/netip"
 	"net/url"
@@ -24,13 +25,21 @@ const (
 	MaxUnblockNoteChars  = 500
 	MaxVersionString     = 64
 	MaxHeartbeatItems    = 1 << 16
-	MaxPeerView          = 64 << 10
-	MaxAcmeTokenID       = 64
-	MaxApplyMillis       = 3_600_000
+	// MaxHeartbeatFaults bounds the list of faults. Every value the enum defines is at most
+	// once, so a real list is a dozen; the room is for values a newer shared defines, which
+	// the hub keeps as unknown (G-XG-32), and stops a node from making it count thousands.
+	MaxHeartbeatFaults = 32
+	MaxPeerView        = 64 << 10
+	// MaxHeartbeatQPS bounds Heartbeat.qps. A node is sized for 20,000 queries a second
+	// (p4-nodes 11), so this is 50 times that: a lie shows on the Overview, but a real
+	// reading is never refused. Provisional until the P5 load test (D31).
+	MaxHeartbeatQPS = 1_000_000
+	MaxAcmeTokenID  = 64
+	MaxApplyMillis  = 3_600_000
 
 	// MaxObservationAge and MaxObservationSkew bound the clock of an
 	// observation against the receiver's: older than an hour is a replay or a
-	// stuck queue (a proof challenge lives ten minutes), and more than five
+	// stuck queue, and more than five
 	// minutes ahead is a wrong clock.
 	MaxObservationAge  = 3600
 	MaxObservationSkew = 300
@@ -69,6 +78,13 @@ func ValidateBlockPage(b *policyv1.BlockPage) error {
 		if err := lenIs(w, "logo_hash", b.LogoHash, 32); err != nil {
 			return err
 		}
+	}
+	if err := validateBlockLogo(b.Logo, b.LogoHash); err != nil {
+		return err
+	}
+	// The node has no profile id of its own and an unblock request names one (3.4).
+	if err := lenIs(w, "profile_id", b.ProfileId, 16); err != nil {
+		return err
 	}
 	switch b.UnblockMode {
 	case policyv1.UnblockMode_UNBLOCK_MODE_NONE, policyv1.UnblockMode_UNBLOCK_MODE_REQUEST:
@@ -123,7 +139,7 @@ func validHTTPSURL(s string) error {
 // validSourceIP reports whether b is a client address in its one canonical
 // byte form: 4 bytes for IPv4, 16 for IPv6, and never an IPv4-mapped IPv6
 // address (::ffff:a.b.c.d). The mapped form is a second spelling of an IPv4
-// source, and anything computed over the address text, such as the proof code,
+// source, and anything keyed on the address text
 // would differ between a sender that unmaps and a receiver that does not.
 func validSourceIP(b []byte) bool {
 	a, ok := netip.AddrFromSlice(b)
@@ -137,27 +153,6 @@ func saneObservedAt(w string, t, now int64) error {
 		return bad(reason.BadEnum, w, "observed_at %d against the receiver's %d", t, now)
 	}
 	return nil
-}
-
-// ValidateProofObservation checks what a node reports for a query to a
-// proof label: the label grammar, a 4 or 16 byte source address, a known
-// transport and a plausible time. The hub derives the TXT code from exactly
-// these three values, so each is checked before it reaches the HMAC.
-func ValidateProofObservation(p *hubv1.ProofObservation, now int64) error {
-	const w = "proof_observation"
-	if p == nil {
-		return bad(reason.BadSection, w, "missing")
-	}
-	if !names.ValidVerifyLabel(p.Label) {
-		return bad(reason.BadName, w, "label is not [a-z2-7]{26}")
-	}
-	if !validSourceIP(p.SourceIp) {
-		return bad(reason.BadSection, w, "source_ip is not a 4-byte or 16-byte non-mapped address (%d bytes)", len(p.SourceIp))
-	}
-	if !validProtocol(p.Protocol) {
-		return bad(reason.BadEnum, w, "protocol %d", p.Protocol)
-	}
-	return saneObservedAt(w, p.ObservedAt, now)
 }
 
 // ValidateLearnedIP checks an address a node learned for an Endpoint.
@@ -186,6 +181,11 @@ func ValidateBlockUnblockRequest(r *hubv1.BlockUnblockRequest, now int64) error 
 		return bad(reason.BadSection, w, "missing")
 	}
 	if err := lenIs(w, "endpoint_id", r.EndpointId, 16); err != nil {
+		return err
+	}
+	// unblock_requests.profile_id is NOT NULL, and the node knows it only from the
+	// block page blob (3.4).
+	if err := lenIs(w, "profile_id", r.ProfileId, 16); err != nil {
 		return err
 	}
 	n, err := names.FromCanonicalWire(r.QnameWire)
@@ -225,12 +225,26 @@ func ValidateHeartbeat(h *hubv1.Heartbeat) error {
 	if h.BlobMajorMax < 1 || h.BlobMajorMax > 255 {
 		return bad(reason.BadEnum, w, "blob_major_max %d", h.BlobMajorMax)
 	}
-	if len(h.Upstreams) > MaxHeartbeatItems || len(h.Locations) > MaxHeartbeatItems {
+	if h.Qps > MaxHeartbeatQPS || h.CacheHitPermille > 1000 {
+		return bad(reason.BadEnum, w, "qps %d or cache_hit_permille %d out of range", h.Qps, h.CacheHitPermille)
+	}
+	// A node reports the union of the locations of the configs it runs and of the configs it wants, each set at most
+	// MaxXrayConfigs, so a node on any shared sends at most twice that (G-PG1-21, SH14-r1-6). A smaller bound would
+	// refuse the whole Heartbeat, faults included, of a node in the middle of a reconcile.
+	if len(h.Upstreams) > MaxHeartbeatItems || len(h.Locations) > MaxHeartbeatLocations {
 		return bad(reason.SizeCap, w, "too many upstreams or locations")
 	}
+	// The local Unbound reports under its reserved id (8a.4), once.
+	local := LocalUnboundID()
+	locals := 0
 	for _, u := range h.Upstreams {
 		if err := lenIs(w, "upstream id", u.GetId(), 16); err != nil {
 			return err
+		}
+		if bytes.Equal(u.Id, local[:]) {
+			if locals++; locals > 1 {
+				return bad(reason.BadSection, w, "the local Unbound is listed twice")
+			}
 		}
 	}
 	seen := map[uint32]bool{}
@@ -240,10 +254,13 @@ func ValidateHeartbeat(h *hubv1.Heartbeat) error {
 		}
 		seen[l.Location] = true
 	}
-	if len(h.PeerView) > MaxPeerView {
-		return bad(reason.SizeCap, w, "peer_view of %d bytes", len(h.PeerView))
+	if _, err := ValidatePeerView(h.PeerView); err != nil {
+		return err
 	}
-	return nil
+	if err := validateHeartbeatP4b(h); err != nil {
+		return err
+	}
+	return validateHeartbeatP6(h)
 }
 
 // ValidateApplyResult checks a node's answer about one applied entry.
@@ -293,10 +310,12 @@ func ValidateNodeMessage(m *hubv1.NodeMessage, now int64) error {
 		return nil
 	case *hubv1.NodeMessage_LearnedIp:
 		return ValidateLearnedIP(b.LearnedIp, now)
-	case *hubv1.NodeMessage_ProofObservation:
-		return ValidateProofObservation(b.ProofObservation, now)
 	case *hubv1.NodeMessage_BlockUnblockRequest:
 		return ValidateBlockUnblockRequest(b.BlockUnblockRequest, now)
+	case *hubv1.NodeMessage_BlockKeyRequest:
+		return ValidateBlockKeyRequest(b.BlockKeyRequest)
+	case *hubv1.NodeMessage_DomainTestResult:
+		return ValidateDomainTestResult(b.DomainTestResult)
 	case nil:
 		return bad(reason.BadSection, "node_message", "empty body")
 	}

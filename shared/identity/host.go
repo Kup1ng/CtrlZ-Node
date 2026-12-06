@@ -49,7 +49,10 @@ type Host struct {
 
 func reservedName(s string) bool {
 	switch s {
-	case "verify", "myip", "_acme-challenge", "ns1", "ns2", "ns3", "ns4":
+	// _acme-challenge.verify holds a dot, so without its own entry it would fall to
+	// HostMalformed and the DNS-01 TXT query of the *.verify.<zone> SAN would get
+	// NXDOMAIN (SC 3 step 5).
+	case "verify", "myip", "_acme-challenge", "_acme-challenge.verify", "ns1", "ns2", "ns3", "ns4":
 		return true
 	}
 	return false

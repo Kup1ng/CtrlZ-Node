@@ -32,6 +32,19 @@
     {"id": "route-021", "why": "Unknown match type", "op": "route_match", "input": "x.example.com/A", "args": ["1|regex|x|g"], "error": true, "error_contains": "route: unknown match_type"},
     {"id": "route-022", "why": "geosite without the geosite: prefix", "op": "route_match", "input": "x.example.com/A", "args": ["1|geosite|ir|g"], "error": true, "error_contains": "route: bad match_value"},
     {"id": "route-023", "why": "A rule must name a group", "op": "route_match", "input": "x.example.com/A", "args": ["1|domain|x.example.com|"], "error": true, "error_contains": "route: a rule needs a group"},
-    {"id": "route-024", "why": "tld takes exactly one label", "op": "route_match", "input": "x.example.com/A", "args": ["1|tld|a.b|g"], "error": true, "error_contains": "route: bad match_value"}
+    {"id": "route-024", "why": "tld takes exactly one label", "op": "route_match", "input": "x.example.com/A", "args": ["1|tld|a.b|g"], "error": true, "error_contains": "route: bad match_value"},
+    {"id": "route-025", "why": "a service tag is an ordinary geosite value: membership in the set of that service", "op": "route_match", "input": "www.example.com/A",
+     "args": ["G|geosite:svc-42|www.example.com", "1|geosite|geosite:svc-42|g-svc", "9|||g-default|final"], "expect": "g-svc"},
+    {"id": "route-026", "why": "a service tag does not match a name outside its set", "op": "route_match", "input": "other.example.com/A",
+     "args": ["G|geosite:svc-42|www.example.com", "1|geosite|geosite:svc-42|g-svc", "9|||g-default|final"], "expect": "g-default"},
+    {"id": "route-027", "why": "geosite:svc-<wire> parses to the service wire id", "op": "route_service_tag", "input": "geosite:svc-42", "expect": "42"},
+    {"id": "route-028", "why": "the largest wire id", "op": "route_service_tag", "input": "geosite:svc-4294967295", "expect": "4294967295"},
+    {"id": "route-029", "why": "the tag of the Iranian list is not a service", "op": "route_service_tag", "input": "geosite:ir", "error": true, "error_contains": "route: not a service tag"},
+    {"id": "route-030", "why": "a service slug is not a wire id", "op": "route_service_tag", "input": "geosite:google", "error": true, "error_contains": "route: not a service tag"},
+    {"id": "route-031", "why": "a leading zero is a second spelling of one service, refused", "op": "route_service_tag", "input": "geosite:svc-042", "error": true, "error_contains": "route: not a service tag"},
+    {"id": "route-032", "why": "wire id 0 names no service", "op": "route_service_tag", "input": "geosite:svc-0", "error": true, "error_contains": "route: not a service tag"},
+    {"id": "route-033", "why": "a number above uint32", "op": "route_service_tag", "input": "geosite:svc-4294967296", "error": true, "error_contains": "route: not a service tag"},
+    {"id": "route-034", "why": "no number", "op": "route_service_tag", "input": "geosite:svc-", "error": true, "error_contains": "route: not a service tag"},
+    {"id": "route-035", "why": "a sign is not a digit", "op": "route_service_tag", "input": "geosite:svc-+5", "error": true, "error_contains": "route: not a service tag"}
   ]
 }

@@ -25,6 +25,203 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// What decided the answer to a Plain DNS query from a source with no identity
+// (contract 5.2a, Counters). hop is the one outcome that sends no reply.
+type FreeOutcome int32
+
+const (
+	FreeOutcome_FREE_OUTCOME_UNSPECIFIED       FreeOutcome = 0
+	FreeOutcome_FREE_OUTCOME_ANSWERED          FreeOutcome = 1
+	FreeOutcome_FREE_OUTCOME_OFF               FreeOutcome = 2
+	FreeOutcome_FREE_OUTCOME_HOP               FreeOutcome = 3
+	FreeOutcome_FREE_OUTCOME_NOT_CAUGHT_UP     FreeOutcome = 4
+	FreeOutcome_FREE_OUTCOME_RD0               FreeOutcome = 5
+	FreeOutcome_FREE_OUTCOME_RATE_LIMITED      FreeOutcome = 6
+	FreeOutcome_FREE_OUTCOME_PREFIX_SHARE      FreeOutcome = 7
+	FreeOutcome_FREE_OUTCOME_UNVALIDATED_SHARE FreeOutcome = 8
+	FreeOutcome_FREE_OUTCOME_VALIDATED_SHARE   FreeOutcome = 9
+	FreeOutcome_FREE_OUTCOME_SOURCE_SHARE      FreeOutcome = 10
+	FreeOutcome_FREE_OUTCOME_OVER_BUDGET       FreeOutcome = 11
+	FreeOutcome_FREE_OUTCOME_ISOLATED          FreeOutcome = 12
+	FreeOutcome_FREE_OUTCOME_OVER_MISS_CAP     FreeOutcome = 13
+	FreeOutcome_FREE_OUTCOME_MYIP              FreeOutcome = 14
+)
+
+// Enum value maps for FreeOutcome.
+var (
+	FreeOutcome_name = map[int32]string{
+		0:  "FREE_OUTCOME_UNSPECIFIED",
+		1:  "FREE_OUTCOME_ANSWERED",
+		2:  "FREE_OUTCOME_OFF",
+		3:  "FREE_OUTCOME_HOP",
+		4:  "FREE_OUTCOME_NOT_CAUGHT_UP",
+		5:  "FREE_OUTCOME_RD0",
+		6:  "FREE_OUTCOME_RATE_LIMITED",
+		7:  "FREE_OUTCOME_PREFIX_SHARE",
+		8:  "FREE_OUTCOME_UNVALIDATED_SHARE",
+		9:  "FREE_OUTCOME_VALIDATED_SHARE",
+		10: "FREE_OUTCOME_SOURCE_SHARE",
+		11: "FREE_OUTCOME_OVER_BUDGET",
+		12: "FREE_OUTCOME_ISOLATED",
+		13: "FREE_OUTCOME_OVER_MISS_CAP",
+		14: "FREE_OUTCOME_MYIP",
+	}
+	FreeOutcome_value = map[string]int32{
+		"FREE_OUTCOME_UNSPECIFIED":       0,
+		"FREE_OUTCOME_ANSWERED":          1,
+		"FREE_OUTCOME_OFF":               2,
+		"FREE_OUTCOME_HOP":               3,
+		"FREE_OUTCOME_NOT_CAUGHT_UP":     4,
+		"FREE_OUTCOME_RD0":               5,
+		"FREE_OUTCOME_RATE_LIMITED":      6,
+		"FREE_OUTCOME_PREFIX_SHARE":      7,
+		"FREE_OUTCOME_UNVALIDATED_SHARE": 8,
+		"FREE_OUTCOME_VALIDATED_SHARE":   9,
+		"FREE_OUTCOME_SOURCE_SHARE":      10,
+		"FREE_OUTCOME_OVER_BUDGET":       11,
+		"FREE_OUTCOME_ISOLATED":          12,
+		"FREE_OUTCOME_OVER_MISS_CAP":     13,
+		"FREE_OUTCOME_MYIP":              14,
+	}
+)
+
+func (x FreeOutcome) Enum() *FreeOutcome {
+	p := new(FreeOutcome)
+	*p = x
+	return p
+}
+
+func (x FreeOutcome) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (FreeOutcome) Descriptor() protoreflect.EnumDescriptor {
+	return file_ctrlz_telemetry_v1_telemetry_proto_enumTypes[0].Descriptor()
+}
+
+func (FreeOutcome) Type() protoreflect.EnumType {
+	return &file_ctrlz_telemetry_v1_telemetry_proto_enumTypes[0]
+}
+
+func (x FreeOutcome) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use FreeOutcome.Descriptor instead.
+func (FreeOutcome) EnumDescriptor() ([]byte, []int) {
+	return file_ctrlz_telemetry_v1_telemetry_proto_rawDescGZIP(), []int{0}
+}
+
+// Why step 4b refused a query to an Endpoint (p4-nodes 7.6).
+type RefusalReason int32
+
+const (
+	RefusalReason_REFUSAL_REASON_UNSPECIFIED    RefusalReason = 0
+	RefusalReason_REFUSAL_REASON_HARD_DISABLED  RefusalReason = 1
+	RefusalReason_REFUSAL_REASON_NOT_AUTHORIZED RefusalReason = 2
+	RefusalReason_REFUSAL_REASON_REVOKED        RefusalReason = 3
+)
+
+// Enum value maps for RefusalReason.
+var (
+	RefusalReason_name = map[int32]string{
+		0: "REFUSAL_REASON_UNSPECIFIED",
+		1: "REFUSAL_REASON_HARD_DISABLED",
+		2: "REFUSAL_REASON_NOT_AUTHORIZED",
+		3: "REFUSAL_REASON_REVOKED",
+	}
+	RefusalReason_value = map[string]int32{
+		"REFUSAL_REASON_UNSPECIFIED":    0,
+		"REFUSAL_REASON_HARD_DISABLED":  1,
+		"REFUSAL_REASON_NOT_AUTHORIZED": 2,
+		"REFUSAL_REASON_REVOKED":        3,
+	}
+)
+
+func (x RefusalReason) Enum() *RefusalReason {
+	p := new(RefusalReason)
+	*p = x
+	return p
+}
+
+func (x RefusalReason) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (RefusalReason) Descriptor() protoreflect.EnumDescriptor {
+	return file_ctrlz_telemetry_v1_telemetry_proto_enumTypes[1].Descriptor()
+}
+
+func (RefusalReason) Type() protoreflect.EnumType {
+	return &file_ctrlz_telemetry_v1_telemetry_proto_enumTypes[1]
+}
+
+func (x RefusalReason) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use RefusalReason.Descriptor instead.
+func (RefusalReason) EnumDescriptor() ([]byte, []int) {
+	return file_ctrlz_telemetry_v1_telemetry_proto_rawDescGZIP(), []int{1}
+}
+
+// ACK_REFUSAL_UNSPECIFIED is "none": the batch was taken (buf lint wants the zero value
+// to end in _UNSPECIFIED, as BindError does).
+type AckRefusal int32
+
+const (
+	AckRefusal_ACK_REFUSAL_UNSPECIFIED AckRefusal = 0
+	// Never send this batch again.
+	AckRefusal_ACK_REFUSAL_INVALID AckRefusal = 1
+	// Send it later: the hub's quota or disk for this node is full.
+	AckRefusal_ACK_REFUSAL_FULL AckRefusal = 2
+	// Send it later: a rate limit.
+	AckRefusal_ACK_REFUSAL_RATE AckRefusal = 3
+)
+
+// Enum value maps for AckRefusal.
+var (
+	AckRefusal_name = map[int32]string{
+		0: "ACK_REFUSAL_UNSPECIFIED",
+		1: "ACK_REFUSAL_INVALID",
+		2: "ACK_REFUSAL_FULL",
+		3: "ACK_REFUSAL_RATE",
+	}
+	AckRefusal_value = map[string]int32{
+		"ACK_REFUSAL_UNSPECIFIED": 0,
+		"ACK_REFUSAL_INVALID":     1,
+		"ACK_REFUSAL_FULL":        2,
+		"ACK_REFUSAL_RATE":        3,
+	}
+)
+
+func (x AckRefusal) Enum() *AckRefusal {
+	p := new(AckRefusal)
+	*p = x
+	return p
+}
+
+func (x AckRefusal) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (AckRefusal) Descriptor() protoreflect.EnumDescriptor {
+	return file_ctrlz_telemetry_v1_telemetry_proto_enumTypes[2].Descriptor()
+}
+
+func (AckRefusal) Type() protoreflect.EnumType {
+	return &file_ctrlz_telemetry_v1_telemetry_proto_enumTypes[2]
+}
+
+func (x AckRefusal) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use AckRefusal.Descriptor instead.
+func (AckRefusal) EnumDescriptor() ([]byte, []int) {
+	return file_ctrlz_telemetry_v1_telemetry_proto_rawDescGZIP(), []int{2}
+}
+
 // sealed is compressed LogRows under X25519 plus an AEAD to the hub key (R16),
 // so a stolen spool file reveals nothing.
 type LogBatch struct {
@@ -384,11 +581,23 @@ func (x *LogRow) GetLatencyUs() uint32 {
 	return 0
 }
 
+// Exactly one of free, sealed and lost is set (wire.ValidateCountersBatch).
 type CountersBatch struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	BatchId       uint64                 `protobuf:"varint,1,opt,name=batch_id,json=batchId,proto3" json:"batch_id,omitempty"`
-	BucketStart   int64                  `protobuf:"varint,2,opt,name=bucket_start,json=bucketStart,proto3" json:"bucket_start,omitempty"`
-	Counters      []*Counter             `protobuf:"bytes,3,rep,name=counters,proto3" json:"counters,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	BatchId     uint64                 `protobuf:"varint,1,opt,name=batch_id,json=batchId,proto3" json:"batch_id,omitempty"`
+	BucketStart int64                  `protobuf:"varint,2,opt,name=bucket_start,json=bucketStart,proto3" json:"bucket_start,omitempty"`
+	// Free DNS counts of one 5-minute bucket (contract 5.2a, Counters). They hold
+	// no name and no address.
+	Free []*FreeCounter `protobuf:"bytes,4,rep,name=free,proto3" json:"free,omitempty"`
+	// HPKE enc of the sealed field (shared/spool, SealCounters).
+	EphemeralPub []byte `protobuf:"bytes,5,opt,name=ephemeral_pub,json=ephemeralPub,proto3" json:"ephemeral_pub,omitempty"`
+	// Sealed zstd of a CounterRows, opened by the hub with its spool key.
+	Sealed []byte `protobuf:"bytes,6,opt,name=sealed,proto3" json:"sealed,omitempty"`
+	// A window the node could not write or seal: it names the time only, so the
+	// reader shows the gap as lost and not as quiet (p5-analytics 4.4).
+	Lost bool `protobuf:"varint,7,opt,name=lost,proto3" json:"lost,omitempty"`
+	// The window length in seconds, 300 or 1800, with sealed or lost.
+	Window        uint32 `protobuf:"varint,8,opt,name=window,proto3" json:"window,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -437,26 +646,131 @@ func (x *CountersBatch) GetBucketStart() int64 {
 	return 0
 }
 
-func (x *CountersBatch) GetCounters() []*Counter {
+func (x *CountersBatch) GetFree() []*FreeCounter {
 	if x != nil {
-		return x.Counters
+		return x.Free
 	}
 	return nil
 }
 
+func (x *CountersBatch) GetEphemeralPub() []byte {
+	if x != nil {
+		return x.EphemeralPub
+	}
+	return nil
+}
+
+func (x *CountersBatch) GetSealed() []byte {
+	if x != nil {
+		return x.Sealed
+	}
+	return nil
+}
+
+func (x *CountersBatch) GetLost() bool {
+	if x != nil {
+		return x.Lost
+	}
+	return false
+}
+
+func (x *CountersBatch) GetWindow() uint32 {
+	if x != nil {
+		return x.Window
+	}
+	return 0
+}
+
+// One item of CountersBatch.free: the key is (protocol, outcome, rcode), with
+// protocol udp or tcp only.
+type FreeCounter struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Protocol      v1.Protocol            `protobuf:"varint,1,opt,name=protocol,proto3,enum=ctrlz.common.v1.Protocol" json:"protocol,omitempty"`
+	Outcome       FreeOutcome            `protobuf:"varint,2,opt,name=outcome,proto3,enum=ctrlz.telemetry.v1.FreeOutcome" json:"outcome,omitempty"`
+	Rcode         uint32                 `protobuf:"varint,3,opt,name=rcode,proto3" json:"rcode,omitempty"`
+	Count         uint64                 `protobuf:"varint,4,opt,name=count,proto3" json:"count,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FreeCounter) Reset() {
+	*x = FreeCounter{}
+	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FreeCounter) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FreeCounter) ProtoMessage() {}
+
+func (x *FreeCounter) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FreeCounter.ProtoReflect.Descriptor instead.
+func (*FreeCounter) Descriptor() ([]byte, []int) {
+	return file_ctrlz_telemetry_v1_telemetry_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *FreeCounter) GetProtocol() v1.Protocol {
+	if x != nil {
+		return x.Protocol
+	}
+	return v1.Protocol(0)
+}
+
+func (x *FreeCounter) GetOutcome() FreeOutcome {
+	if x != nil {
+		return x.Outcome
+	}
+	return FreeOutcome_FREE_OUTCOME_UNSPECIFIED
+}
+
+func (x *FreeCounter) GetRcode() uint32 {
+	if x != nil {
+		return x.Rcode
+	}
+	return 0
+}
+
+func (x *FreeCounter) GetCount() uint64 {
+	if x != nil {
+		return x.Count
+	}
+	return 0
+}
+
+// One item of CounterRows. Exactly one of action and refusal is set: a refusal is
+// the counter-only record of a query that step 4b refused (p5-analytics 4.6).
+// client_id is a ClientHash and may be empty, and so are the profile ids.
 type Counter struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	EndpointId    []byte                 `protobuf:"bytes,1,opt,name=endpoint_id,json=endpointId,proto3" json:"endpoint_id,omitempty"`
 	Protocol      v1.Protocol            `protobuf:"varint,2,opt,name=protocol,proto3,enum=ctrlz.common.v1.Protocol" json:"protocol,omitempty"`
 	Action        v1.Action              `protobuf:"varint,3,opt,name=action,proto3,enum=ctrlz.common.v1.Action" json:"action,omitempty"`
 	Count         uint64                 `protobuf:"varint,4,opt,name=count,proto3" json:"count,omitempty"`
+	ClientId      []byte                 `protobuf:"bytes,5,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
+	ProfileId     []byte                 `protobuf:"bytes,6,opt,name=profile_id,json=profileId,proto3" json:"profile_id,omitempty"`
+	Profile2Id    []byte                 `protobuf:"bytes,7,opt,name=profile2_id,json=profile2Id,proto3" json:"profile2_id,omitempty"`
+	Refusal       RefusalReason          `protobuf:"varint,8,opt,name=refusal,proto3,enum=ctrlz.telemetry.v1.RefusalReason" json:"refusal,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Counter) Reset() {
 	*x = Counter{}
-	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[4]
+	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -468,7 +782,7 @@ func (x *Counter) String() string {
 func (*Counter) ProtoMessage() {}
 
 func (x *Counter) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[4]
+	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -481,7 +795,7 @@ func (x *Counter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Counter.ProtoReflect.Descriptor instead.
 func (*Counter) Descriptor() ([]byte, []int) {
-	return file_ctrlz_telemetry_v1_telemetry_proto_rawDescGZIP(), []int{4}
+	return file_ctrlz_telemetry_v1_telemetry_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *Counter) GetEndpointId() []byte {
@@ -512,17 +826,189 @@ func (x *Counter) GetCount() uint64 {
 	return 0
 }
 
-type ActivityBatch struct {
+func (x *Counter) GetClientId() []byte {
+	if x != nil {
+		return x.ClientId
+	}
+	return nil
+}
+
+func (x *Counter) GetProfileId() []byte {
+	if x != nil {
+		return x.ProfileId
+	}
+	return nil
+}
+
+func (x *Counter) GetProfile2Id() []byte {
+	if x != nil {
+		return x.Profile2Id
+	}
+	return nil
+}
+
+func (x *Counter) GetRefusal() RefusalReason {
+	if x != nil {
+		return x.Refusal
+	}
+	return RefusalReason_REFUSAL_REASON_UNSPECIFIED
+}
+
+// Traffic Categories counted at Some and Full (p5-analytics 3.1). traffic_cat is at
+// most 65535.
+type CategoryCounter struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	BatchId       uint64                 `protobuf:"varint,1,opt,name=batch_id,json=batchId,proto3" json:"batch_id,omitempty"`
-	Entries       []*ActivityEntry       `protobuf:"bytes,2,rep,name=entries,proto3" json:"entries,omitempty"`
+	EndpointId    []byte                 `protobuf:"bytes,1,opt,name=endpoint_id,json=endpointId,proto3" json:"endpoint_id,omitempty"`
+	ProfileId     []byte                 `protobuf:"bytes,2,opt,name=profile_id,json=profileId,proto3" json:"profile_id,omitempty"`
+	Profile2Id    []byte                 `protobuf:"bytes,3,opt,name=profile2_id,json=profile2Id,proto3" json:"profile2_id,omitempty"`
+	Action        v1.Action              `protobuf:"varint,4,opt,name=action,proto3,enum=ctrlz.common.v1.Action" json:"action,omitempty"`
+	TrafficCat    uint32                 `protobuf:"varint,5,opt,name=traffic_cat,json=trafficCat,proto3" json:"traffic_cat,omitempty"`
+	Count         uint64                 `protobuf:"varint,6,opt,name=count,proto3" json:"count,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
+func (x *CategoryCounter) Reset() {
+	*x = CategoryCounter{}
+	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CategoryCounter) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CategoryCounter) ProtoMessage() {}
+
+func (x *CategoryCounter) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CategoryCounter.ProtoReflect.Descriptor instead.
+func (*CategoryCounter) Descriptor() ([]byte, []int) {
+	return file_ctrlz_telemetry_v1_telemetry_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *CategoryCounter) GetEndpointId() []byte {
+	if x != nil {
+		return x.EndpointId
+	}
+	return nil
+}
+
+func (x *CategoryCounter) GetProfileId() []byte {
+	if x != nil {
+		return x.ProfileId
+	}
+	return nil
+}
+
+func (x *CategoryCounter) GetProfile2Id() []byte {
+	if x != nil {
+		return x.Profile2Id
+	}
+	return nil
+}
+
+func (x *CategoryCounter) GetAction() v1.Action {
+	if x != nil {
+		return x.Action
+	}
+	return v1.Action(0)
+}
+
+func (x *CategoryCounter) GetTrafficCat() uint32 {
+	if x != nil {
+		return x.TrafficCat
+	}
+	return 0
+}
+
+func (x *CategoryCounter) GetCount() uint64 {
+	if x != nil {
+		return x.Count
+	}
+	return 0
+}
+
+// The plaintext of CountersBatch.sealed.
+type CounterRows struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Counters      []*Counter             `protobuf:"bytes,1,rep,name=counters,proto3" json:"counters,omitempty"`
+	Categories    []*CategoryCounter     `protobuf:"bytes,2,rep,name=categories,proto3" json:"categories,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CounterRows) Reset() {
+	*x = CounterRows{}
+	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CounterRows) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CounterRows) ProtoMessage() {}
+
+func (x *CounterRows) ProtoReflect() protoreflect.Message {
+	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CounterRows.ProtoReflect.Descriptor instead.
+func (*CounterRows) Descriptor() ([]byte, []int) {
+	return file_ctrlz_telemetry_v1_telemetry_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *CounterRows) GetCounters() []*Counter {
+	if x != nil {
+		return x.Counters
+	}
+	return nil
+}
+
+func (x *CounterRows) GetCategories() []*CategoryCounter {
+	if x != nil {
+		return x.Categories
+	}
+	return nil
+}
+
+type ActivityBatch struct {
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	BatchId uint64                 `protobuf:"varint,1,opt,name=batch_id,json=batchId,proto3" json:"batch_id,omitempty"`
+	Entries []*ActivityEntry       `protobuf:"bytes,2,rep,name=entries,proto3" json:"entries,omitempty"`
+	// P5 (p5-analytics 5.5): the Endpoints whose activity the node dropped since its
+	// last report (junk labels, a full table), at most 20,000 ids of 16 bytes, and
+	// whether more were dropped than fit. A quiet node and a dropping one differ.
+	DroppedEndpoints [][]byte `protobuf:"bytes,3,rep,name=dropped_endpoints,json=droppedEndpoints,proto3" json:"dropped_endpoints,omitempty"`
+	DroppedMore      bool     `protobuf:"varint,4,opt,name=dropped_more,json=droppedMore,proto3" json:"dropped_more,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
 func (x *ActivityBatch) Reset() {
 	*x = ActivityBatch{}
-	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[5]
+	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -534,7 +1020,7 @@ func (x *ActivityBatch) String() string {
 func (*ActivityBatch) ProtoMessage() {}
 
 func (x *ActivityBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[5]
+	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -547,7 +1033,7 @@ func (x *ActivityBatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ActivityBatch.ProtoReflect.Descriptor instead.
 func (*ActivityBatch) Descriptor() ([]byte, []int) {
-	return file_ctrlz_telemetry_v1_telemetry_proto_rawDescGZIP(), []int{5}
+	return file_ctrlz_telemetry_v1_telemetry_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ActivityBatch) GetBatchId() uint64 {
@@ -562,6 +1048,20 @@ func (x *ActivityBatch) GetEntries() []*ActivityEntry {
 		return x.Entries
 	}
 	return nil
+}
+
+func (x *ActivityBatch) GetDroppedEndpoints() [][]byte {
+	if x != nil {
+		return x.DroppedEndpoints
+	}
+	return nil
+}
+
+func (x *ActivityBatch) GetDroppedMore() bool {
+	if x != nil {
+		return x.DroppedMore
+	}
+	return false
 }
 
 // Buckets are 5 minutes. Never a qname. Sent at every analytics level and for
@@ -581,7 +1081,7 @@ type ActivityEntry struct {
 
 func (x *ActivityEntry) Reset() {
 	*x = ActivityEntry{}
-	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[6]
+	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -593,7 +1093,7 @@ func (x *ActivityEntry) String() string {
 func (*ActivityEntry) ProtoMessage() {}
 
 func (x *ActivityEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[6]
+	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -606,7 +1106,7 @@ func (x *ActivityEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ActivityEntry.ProtoReflect.Descriptor instead.
 func (*ActivityEntry) Descriptor() ([]byte, []int) {
-	return file_ctrlz_telemetry_v1_telemetry_proto_rawDescGZIP(), []int{6}
+	return file_ctrlz_telemetry_v1_telemetry_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ActivityEntry) GetEndpointId() []byte {
@@ -661,16 +1161,19 @@ func (x *ActivityEntry) GetProtocol() v1.Protocol {
 // durable is true only after fsync at the hub; a node deletes spool data only
 // on durable acks.
 type Ack struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	BatchId       uint64                 `protobuf:"varint,1,opt,name=batch_id,json=batchId,proto3" json:"batch_id,omitempty"`
-	Durable       bool                   `protobuf:"varint,2,opt,name=durable,proto3" json:"durable,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	BatchId uint64                 `protobuf:"varint,1,opt,name=batch_id,json=batchId,proto3" json:"batch_id,omitempty"`
+	Durable bool                   `protobuf:"varint,2,opt,name=durable,proto3" json:"durable,omitempty"`
+	// P5 (p5-analytics 3.2 item 6): why a batch was not stored. A refusal names its
+	// batch and leaves the stream open.
+	Refused       AckRefusal `protobuf:"varint,3,opt,name=refused,proto3,enum=ctrlz.telemetry.v1.AckRefusal" json:"refused,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Ack) Reset() {
 	*x = Ack{}
-	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[7]
+	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -682,7 +1185,7 @@ func (x *Ack) String() string {
 func (*Ack) ProtoMessage() {}
 
 func (x *Ack) ProtoReflect() protoreflect.Message {
-	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[7]
+	mi := &file_ctrlz_telemetry_v1_telemetry_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -695,7 +1198,7 @@ func (x *Ack) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Ack.ProtoReflect.Descriptor instead.
 func (*Ack) Descriptor() ([]byte, []int) {
-	return file_ctrlz_telemetry_v1_telemetry_proto_rawDescGZIP(), []int{7}
+	return file_ctrlz_telemetry_v1_telemetry_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *Ack) GetBatchId() uint64 {
@@ -710,6 +1213,13 @@ func (x *Ack) GetDurable() bool {
 		return x.Durable
 	}
 	return false
+}
+
+func (x *Ack) GetRefused() AckRefusal {
+	if x != nil {
+		return x.Refused
+	}
+	return AckRefusal_ACK_REFUSAL_UNSPECIFIED
 }
 
 var File_ctrlz_telemetry_v1_telemetry_proto protoreflect.FileDescriptor
@@ -760,20 +1270,53 @@ const file_ctrlz_telemetry_v1_telemetry_proto_rawDesc = "" +
 	"\vtraffic_cat\x18\x18 \x01(\rR\n" +
 	"trafficCat\x12\x1d\n" +
 	"\n" +
-	"latency_us\x18\x19 \x01(\rR\tlatencyUs\"\x86\x01\n" +
+	"latency_us\x18\x19 \x01(\rR\tlatencyUs\"\xfb\x01\n" +
 	"\rCountersBatch\x12\x19\n" +
 	"\bbatch_id\x18\x01 \x01(\x04R\abatchId\x12!\n" +
-	"\fbucket_start\x18\x02 \x01(\x03R\vbucketStart\x127\n" +
-	"\bcounters\x18\x03 \x03(\v2\x1b.ctrlz.telemetry.v1.CounterR\bcounters\"\xa8\x01\n" +
+	"\fbucket_start\x18\x02 \x01(\x03R\vbucketStart\x123\n" +
+	"\x04free\x18\x04 \x03(\v2\x1f.ctrlz.telemetry.v1.FreeCounterR\x04free\x12#\n" +
+	"\rephemeral_pub\x18\x05 \x01(\fR\fephemeralPub\x12\x16\n" +
+	"\x06sealed\x18\x06 \x01(\fR\x06sealed\x12\x12\n" +
+	"\x04lost\x18\a \x01(\bR\x04lost\x12\x16\n" +
+	"\x06window\x18\b \x01(\rR\x06windowJ\x04\b\x03\x10\x04R\bcounters\"\xab\x01\n" +
+	"\vFreeCounter\x125\n" +
+	"\bprotocol\x18\x01 \x01(\x0e2\x19.ctrlz.common.v1.ProtocolR\bprotocol\x129\n" +
+	"\aoutcome\x18\x02 \x01(\x0e2\x1f.ctrlz.telemetry.v1.FreeOutcomeR\aoutcome\x12\x14\n" +
+	"\x05rcode\x18\x03 \x01(\rR\x05rcode\x12\x14\n" +
+	"\x05count\x18\x04 \x01(\x04R\x05count\"\xc2\x02\n" +
 	"\aCounter\x12\x1f\n" +
 	"\vendpoint_id\x18\x01 \x01(\fR\n" +
 	"endpointId\x125\n" +
 	"\bprotocol\x18\x02 \x01(\x0e2\x19.ctrlz.common.v1.ProtocolR\bprotocol\x12/\n" +
 	"\x06action\x18\x03 \x01(\x0e2\x17.ctrlz.common.v1.ActionR\x06action\x12\x14\n" +
-	"\x05count\x18\x04 \x01(\x04R\x05count\"g\n" +
+	"\x05count\x18\x04 \x01(\x04R\x05count\x12\x1b\n" +
+	"\tclient_id\x18\x05 \x01(\fR\bclientId\x12\x1d\n" +
+	"\n" +
+	"profile_id\x18\x06 \x01(\fR\tprofileId\x12\x1f\n" +
+	"\vprofile2_id\x18\a \x01(\fR\n" +
+	"profile2Id\x12;\n" +
+	"\arefusal\x18\b \x01(\x0e2!.ctrlz.telemetry.v1.RefusalReasonR\arefusal\"\xda\x01\n" +
+	"\x0fCategoryCounter\x12\x1f\n" +
+	"\vendpoint_id\x18\x01 \x01(\fR\n" +
+	"endpointId\x12\x1d\n" +
+	"\n" +
+	"profile_id\x18\x02 \x01(\fR\tprofileId\x12\x1f\n" +
+	"\vprofile2_id\x18\x03 \x01(\fR\n" +
+	"profile2Id\x12/\n" +
+	"\x06action\x18\x04 \x01(\x0e2\x17.ctrlz.common.v1.ActionR\x06action\x12\x1f\n" +
+	"\vtraffic_cat\x18\x05 \x01(\rR\n" +
+	"trafficCat\x12\x14\n" +
+	"\x05count\x18\x06 \x01(\x04R\x05count\"\x8b\x01\n" +
+	"\vCounterRows\x127\n" +
+	"\bcounters\x18\x01 \x03(\v2\x1b.ctrlz.telemetry.v1.CounterR\bcounters\x12C\n" +
+	"\n" +
+	"categories\x18\x02 \x03(\v2#.ctrlz.telemetry.v1.CategoryCounterR\n" +
+	"categories\"\xb7\x01\n" +
 	"\rActivityBatch\x12\x19\n" +
 	"\bbatch_id\x18\x01 \x01(\x04R\abatchId\x12;\n" +
-	"\aentries\x18\x02 \x03(\v2!.ctrlz.telemetry.v1.ActivityEntryR\aentries\"\xa1\x02\n" +
+	"\aentries\x18\x02 \x03(\v2!.ctrlz.telemetry.v1.ActivityEntryR\aentries\x12+\n" +
+	"\x11dropped_endpoints\x18\x03 \x03(\fR\x10droppedEndpoints\x12!\n" +
+	"\fdropped_more\x18\x04 \x01(\bR\vdroppedMore\"\xa1\x02\n" +
 	"\rActivityEntry\x12\x1f\n" +
 	"\vendpoint_id\x18\x01 \x01(\fR\n" +
 	"endpointId\x12!\n" +
@@ -782,10 +1325,39 @@ const file_ctrlz_telemetry_v1_telemetry_proto_rawDesc = "" +
 	"\x0esource_ip_hash\x18\x04 \x01(\fR\fsourceIpHash\x12(\n" +
 	"\x10last_seen_bucket\x18\x05 \x01(\x03R\x0elastSeenBucket\x12*\n" +
 	"\x11first_seen_bucket\x18\x06 \x01(\x03R\x0ffirstSeenBucket\x125\n" +
-	"\bprotocol\x18\a \x01(\x0e2\x19.ctrlz.common.v1.ProtocolR\bprotocol\":\n" +
+	"\bprotocol\x18\a \x01(\x0e2\x19.ctrlz.common.v1.ProtocolR\bprotocol\"t\n" +
 	"\x03Ack\x12\x19\n" +
 	"\bbatch_id\x18\x01 \x01(\x04R\abatchId\x12\x18\n" +
-	"\adurable\x18\x02 \x01(\bR\adurableBCZAgithub.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/telemetry/v1;telemetryv1b\x06proto3"
+	"\adurable\x18\x02 \x01(\bR\adurable\x128\n" +
+	"\arefused\x18\x03 \x01(\x0e2\x1e.ctrlz.telemetry.v1.AckRefusalR\arefused*\xbb\x03\n" +
+	"\vFreeOutcome\x12\x1c\n" +
+	"\x18FREE_OUTCOME_UNSPECIFIED\x10\x00\x12\x19\n" +
+	"\x15FREE_OUTCOME_ANSWERED\x10\x01\x12\x14\n" +
+	"\x10FREE_OUTCOME_OFF\x10\x02\x12\x14\n" +
+	"\x10FREE_OUTCOME_HOP\x10\x03\x12\x1e\n" +
+	"\x1aFREE_OUTCOME_NOT_CAUGHT_UP\x10\x04\x12\x14\n" +
+	"\x10FREE_OUTCOME_RD0\x10\x05\x12\x1d\n" +
+	"\x19FREE_OUTCOME_RATE_LIMITED\x10\x06\x12\x1d\n" +
+	"\x19FREE_OUTCOME_PREFIX_SHARE\x10\a\x12\"\n" +
+	"\x1eFREE_OUTCOME_UNVALIDATED_SHARE\x10\b\x12 \n" +
+	"\x1cFREE_OUTCOME_VALIDATED_SHARE\x10\t\x12\x1d\n" +
+	"\x19FREE_OUTCOME_SOURCE_SHARE\x10\n" +
+	"\x12\x1c\n" +
+	"\x18FREE_OUTCOME_OVER_BUDGET\x10\v\x12\x19\n" +
+	"\x15FREE_OUTCOME_ISOLATED\x10\f\x12\x1e\n" +
+	"\x1aFREE_OUTCOME_OVER_MISS_CAP\x10\r\x12\x15\n" +
+	"\x11FREE_OUTCOME_MYIP\x10\x0e*\x90\x01\n" +
+	"\rRefusalReason\x12\x1e\n" +
+	"\x1aREFUSAL_REASON_UNSPECIFIED\x10\x00\x12 \n" +
+	"\x1cREFUSAL_REASON_HARD_DISABLED\x10\x01\x12!\n" +
+	"\x1dREFUSAL_REASON_NOT_AUTHORIZED\x10\x02\x12\x1a\n" +
+	"\x16REFUSAL_REASON_REVOKED\x10\x03*n\n" +
+	"\n" +
+	"AckRefusal\x12\x1b\n" +
+	"\x17ACK_REFUSAL_UNSPECIFIED\x10\x00\x12\x17\n" +
+	"\x13ACK_REFUSAL_INVALID\x10\x01\x12\x14\n" +
+	"\x10ACK_REFUSAL_FULL\x10\x02\x12\x14\n" +
+	"\x10ACK_REFUSAL_RATE\x10\x03BCZAgithub.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/telemetry/v1;telemetryv1b\x06proto3"
 
 var (
 	file_ctrlz_telemetry_v1_telemetry_proto_rawDescOnce sync.Once
@@ -799,35 +1371,49 @@ func file_ctrlz_telemetry_v1_telemetry_proto_rawDescGZIP() []byte {
 	return file_ctrlz_telemetry_v1_telemetry_proto_rawDescData
 }
 
-var file_ctrlz_telemetry_v1_telemetry_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_ctrlz_telemetry_v1_telemetry_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
+var file_ctrlz_telemetry_v1_telemetry_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
 var file_ctrlz_telemetry_v1_telemetry_proto_goTypes = []any{
-	(*LogBatch)(nil),      // 0: ctrlz.telemetry.v1.LogBatch
-	(*LogRows)(nil),       // 1: ctrlz.telemetry.v1.LogRows
-	(*LogRow)(nil),        // 2: ctrlz.telemetry.v1.LogRow
-	(*CountersBatch)(nil), // 3: ctrlz.telemetry.v1.CountersBatch
-	(*Counter)(nil),       // 4: ctrlz.telemetry.v1.Counter
-	(*ActivityBatch)(nil), // 5: ctrlz.telemetry.v1.ActivityBatch
-	(*ActivityEntry)(nil), // 6: ctrlz.telemetry.v1.ActivityEntry
-	(*Ack)(nil),           // 7: ctrlz.telemetry.v1.Ack
-	(v1.Action)(0),        // 8: ctrlz.common.v1.Action
-	(v1.Stage)(0),         // 9: ctrlz.common.v1.Stage
-	(v1.Protocol)(0),      // 10: ctrlz.common.v1.Protocol
+	(FreeOutcome)(0),        // 0: ctrlz.telemetry.v1.FreeOutcome
+	(RefusalReason)(0),      // 1: ctrlz.telemetry.v1.RefusalReason
+	(AckRefusal)(0),         // 2: ctrlz.telemetry.v1.AckRefusal
+	(*LogBatch)(nil),        // 3: ctrlz.telemetry.v1.LogBatch
+	(*LogRows)(nil),         // 4: ctrlz.telemetry.v1.LogRows
+	(*LogRow)(nil),          // 5: ctrlz.telemetry.v1.LogRow
+	(*CountersBatch)(nil),   // 6: ctrlz.telemetry.v1.CountersBatch
+	(*FreeCounter)(nil),     // 7: ctrlz.telemetry.v1.FreeCounter
+	(*Counter)(nil),         // 8: ctrlz.telemetry.v1.Counter
+	(*CategoryCounter)(nil), // 9: ctrlz.telemetry.v1.CategoryCounter
+	(*CounterRows)(nil),     // 10: ctrlz.telemetry.v1.CounterRows
+	(*ActivityBatch)(nil),   // 11: ctrlz.telemetry.v1.ActivityBatch
+	(*ActivityEntry)(nil),   // 12: ctrlz.telemetry.v1.ActivityEntry
+	(*Ack)(nil),             // 13: ctrlz.telemetry.v1.Ack
+	(v1.Action)(0),          // 14: ctrlz.common.v1.Action
+	(v1.Stage)(0),           // 15: ctrlz.common.v1.Stage
+	(v1.Protocol)(0),        // 16: ctrlz.common.v1.Protocol
 }
 var file_ctrlz_telemetry_v1_telemetry_proto_depIdxs = []int32{
-	2,  // 0: ctrlz.telemetry.v1.LogRows.rows:type_name -> ctrlz.telemetry.v1.LogRow
-	8,  // 1: ctrlz.telemetry.v1.LogRow.action:type_name -> ctrlz.common.v1.Action
-	9,  // 2: ctrlz.telemetry.v1.LogRow.decision_stage:type_name -> ctrlz.common.v1.Stage
-	10, // 3: ctrlz.telemetry.v1.LogRow.protocol:type_name -> ctrlz.common.v1.Protocol
-	4,  // 4: ctrlz.telemetry.v1.CountersBatch.counters:type_name -> ctrlz.telemetry.v1.Counter
-	10, // 5: ctrlz.telemetry.v1.Counter.protocol:type_name -> ctrlz.common.v1.Protocol
-	8,  // 6: ctrlz.telemetry.v1.Counter.action:type_name -> ctrlz.common.v1.Action
-	6,  // 7: ctrlz.telemetry.v1.ActivityBatch.entries:type_name -> ctrlz.telemetry.v1.ActivityEntry
-	10, // 8: ctrlz.telemetry.v1.ActivityEntry.protocol:type_name -> ctrlz.common.v1.Protocol
-	9,  // [9:9] is the sub-list for method output_type
-	9,  // [9:9] is the sub-list for method input_type
-	9,  // [9:9] is the sub-list for extension type_name
-	9,  // [9:9] is the sub-list for extension extendee
-	0,  // [0:9] is the sub-list for field type_name
+	5,  // 0: ctrlz.telemetry.v1.LogRows.rows:type_name -> ctrlz.telemetry.v1.LogRow
+	14, // 1: ctrlz.telemetry.v1.LogRow.action:type_name -> ctrlz.common.v1.Action
+	15, // 2: ctrlz.telemetry.v1.LogRow.decision_stage:type_name -> ctrlz.common.v1.Stage
+	16, // 3: ctrlz.telemetry.v1.LogRow.protocol:type_name -> ctrlz.common.v1.Protocol
+	7,  // 4: ctrlz.telemetry.v1.CountersBatch.free:type_name -> ctrlz.telemetry.v1.FreeCounter
+	16, // 5: ctrlz.telemetry.v1.FreeCounter.protocol:type_name -> ctrlz.common.v1.Protocol
+	0,  // 6: ctrlz.telemetry.v1.FreeCounter.outcome:type_name -> ctrlz.telemetry.v1.FreeOutcome
+	16, // 7: ctrlz.telemetry.v1.Counter.protocol:type_name -> ctrlz.common.v1.Protocol
+	14, // 8: ctrlz.telemetry.v1.Counter.action:type_name -> ctrlz.common.v1.Action
+	1,  // 9: ctrlz.telemetry.v1.Counter.refusal:type_name -> ctrlz.telemetry.v1.RefusalReason
+	14, // 10: ctrlz.telemetry.v1.CategoryCounter.action:type_name -> ctrlz.common.v1.Action
+	8,  // 11: ctrlz.telemetry.v1.CounterRows.counters:type_name -> ctrlz.telemetry.v1.Counter
+	9,  // 12: ctrlz.telemetry.v1.CounterRows.categories:type_name -> ctrlz.telemetry.v1.CategoryCounter
+	12, // 13: ctrlz.telemetry.v1.ActivityBatch.entries:type_name -> ctrlz.telemetry.v1.ActivityEntry
+	16, // 14: ctrlz.telemetry.v1.ActivityEntry.protocol:type_name -> ctrlz.common.v1.Protocol
+	2,  // 15: ctrlz.telemetry.v1.Ack.refused:type_name -> ctrlz.telemetry.v1.AckRefusal
+	16, // [16:16] is the sub-list for method output_type
+	16, // [16:16] is the sub-list for method input_type
+	16, // [16:16] is the sub-list for extension type_name
+	16, // [16:16] is the sub-list for extension extendee
+	0,  // [0:16] is the sub-list for field type_name
 }
 
 func init() { file_ctrlz_telemetry_v1_telemetry_proto_init() }
@@ -840,13 +1426,14 @@ func file_ctrlz_telemetry_v1_telemetry_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_ctrlz_telemetry_v1_telemetry_proto_rawDesc), len(file_ctrlz_telemetry_v1_telemetry_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   8,
+			NumEnums:      3,
+			NumMessages:   11,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
 		GoTypes:           file_ctrlz_telemetry_v1_telemetry_proto_goTypes,
 		DependencyIndexes: file_ctrlz_telemetry_v1_telemetry_proto_depIdxs,
+		EnumInfos:         file_ctrlz_telemetry_v1_telemetry_proto_enumTypes,
 		MessageInfos:      file_ctrlz_telemetry_v1_telemetry_proto_msgTypes,
 	}.Build()
 	File_ctrlz_telemetry_v1_telemetry_proto = out.File

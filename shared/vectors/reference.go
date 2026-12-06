@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/Kup1ng/CtrlZ-Shared/names"
+	"github.com/Kup1ng/CtrlZ-Shared/noredirect"
 	"github.com/Kup1ng/CtrlZ-Shared/policy"
 	"github.com/Kup1ng/CtrlZ-Shared/sysnames"
 )
@@ -121,7 +122,20 @@ func (fx *Fixture) Env() (policy.Env, []names.Name, error) {
 		}
 		panel = append(panel, n)
 	}
-	return policy.Env{Cat: fx.Catalog, Geo: geo, Locs: locs, Self: self}, panel, nil
+	// The list is the one a node builds: the kind 4 table through noredirect.FromTable, in the
+	// CatalogSet whose NeverProxied the node passes (D42).
+	set, err := policy.NewCatalogSet(fx.Catalog)
+	if fx.Catalog.NoRedirect != nil && fx.Catalog.NoRedirect.Count() == 0 {
+		// A fixture with no never-proxied row is a catalogue whose only Iranian names are the
+		// two top-level domains. NewCatalogSet refuses an empty table, because a node must
+		// never take one for the real list, so the fixture's set is made by hand: the
+		// evaluator still gets a list, and it is one with no entry.
+		set, err = &policy.CatalogSet{Cat: fx.Catalog, NoRedirect: noredirect.Entries{}, Version: fx.Catalog.Version}, nil
+	}
+	if err != nil {
+		return policy.Env{}, nil, err
+	}
+	return policy.Env{Cat: fx.Catalog, Geo: geo, Locs: locs, Self: self, NeverProxied: set.NeverProxied}, panel, nil
 }
 
 // Evaluate implements Evaluator.
@@ -131,12 +145,16 @@ func (e *refEval) Evaluate(ctx context.Context, r *Request) (*Outcome, error) {
 		return nil, fmt.Errorf("unknown endpoint %q (have %v)", r.Endpoint, e.fx.sortedEndpoints())
 	}
 	in := r.Input
+	if r.NoPolicy {
+		return e.defaultOutcome(ctx, &in, r), nil
+	}
 	// Pipeline step 2: system names come before identity and any profile (R24).
 	if ent, ok := e.sys.Lookup(&in.Name, in.QType, r.Isolated); ok {
 		return e.systemOutcome(ctx, &in, ent, r), nil
 	}
 	st, _ := policy.SelectStack(ep, r.ClientHash, in.Now)
-	f, pre := policy.DecideWithPre(ctx, &in, st, &e.env, r.Resolver)
+	env := r.Apply(e.env)
+	f, pre := policy.DecideWithPre(ctx, &in, st, &env, r.Resolver)
 	return &Outcome{PreDone: pre.Done, Deferred: pre.Deferred, Walk: pre.Walk, Final: f}, nil
 }
 
@@ -177,5 +195,56 @@ func (e *refEval) systemOutcome(ctx context.Context, in *policy.Input, ent sysna
 	case sysnames.OutcomeNXDomain:
 		f.Answer = policy.Answer{RCode: policy.RCodeNXDomain, Authority: []policy.RR{policy.SyntheticSOA(in.Name, ent.TTL)}}
 	}
-	return &Outcome{Final: f}
+	return &Outcome{Final: f, Wildcard: ent.Wildcard}
+}
+
+// defaultOutcome is the path with no policy: the caller resolves the name as the
+// glue does (the client's CD, no ECS, ANY never resolved) and PostDefault shapes
+// the answer. The Endpoint's profile is not read.
+func (e *refEval) defaultOutcome(ctx context.Context, in *policy.Input, r *Request) *Outcome {
+	var ans *policy.TrueAnswer
+	if in.QType != policy.TypeANY {
+		var err error
+		ans, err = r.Resolver.Lookup(ctx, in.Name, in.QType, policy.ResolveParams{EffectiveCD: in.CD})
+		if err != nil || ans == nil {
+			ans = &policy.TrueAnswer{Failed: true, RCode: policy.RCodeServFail}
+		}
+	}
+	return &Outcome{Final: policy.PostDefault(in, ans)}
+}
+
+// Apply returns env with the request's overrides applied: the node's own address state
+// (Self) and the published latency of its locations (Latency). Every harness calls it,
+// the reference one and the node's glue, so a case that changes the state of the node
+// changes it the same way everywhere. A request with no override gives env unchanged.
+func (r *Request) Apply(env policy.Env) policy.Env {
+	if o := r.Self; o != nil {
+		if o.ProxyBlocked != nil {
+			env.Self.ProxyBlocked = *o.ProxyBlocked
+		}
+		if o.ProxyDown != nil {
+			env.Self.ProxyDown = *o.ProxyDown
+		}
+		if o.PeerUsable != nil {
+			env.Self.PeerProxyUsable = *o.PeerUsable
+		}
+		if o.NoProxyIP {
+			env.Self.ProxyIP = netip.Addr{}
+		}
+		if o.NoPeerIP {
+			env.Self.PeerProxyIP = netip.Addr{}
+		}
+	}
+	if len(r.Latency) != 0 {
+		l := env.Locs.(fixtureLocs)
+		lat := map[uint16]uint32{}
+		for k, v := range l.latency {
+			lat[k] = v
+		}
+		for k, v := range r.Latency {
+			lat[k] = v
+		}
+		env.Locs = fixtureLocs{healthy: l.healthy, latency: lat}
+	}
+	return env
 }

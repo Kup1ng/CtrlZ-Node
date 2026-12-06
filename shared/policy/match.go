@@ -20,6 +20,7 @@ type decision struct {
 	widenable bool
 	hop       uint8
 	hopSet    bool
+	hopName   names.Name // the name the CNAME hop matched, valid when hopSet
 }
 
 // suffixHashes caches Hash64 of each suffix of one name under one key. A query

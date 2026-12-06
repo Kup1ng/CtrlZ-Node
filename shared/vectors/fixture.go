@@ -41,6 +41,10 @@ type CatalogJSON struct {
 	Categories []CategoryJSON    `json:"categories"`
 	SafeSearch map[string]string `json:"safe_search"`
 	YouTube    map[string]string `json:"youtube"`
+	// NoRedirect is the catalog_no_redirect_domain rows of the fixture (D42): a bare
+	// name is a domain-scope entry, "host:<name>" a host-scope one. The built-in .ir
+	// and .ایران rules need no row.
+	NoRedirect []string `json:"no_redirect"`
 }
 
 type FilterJSON struct {
@@ -112,6 +116,8 @@ type BlockRespJSON struct {
 	Mode string `json:"mode"` // zero, nxdomain, refused, custom, branded
 	V4   string `json:"v4"`
 	V6   string `json:"v6"`
+	// PageHash is the SHA-256 of the block page of a branded response, 64 hex digits.
+	PageHash string `json:"page_hash"`
 }
 
 type ECSJSON struct {
@@ -199,8 +205,11 @@ type Fixture struct {
 	TableBytes   map[uint32][]byte // by FilterWire; services and categories below
 	ServiceTable []byte
 	CatTable     []byte
-	Catalog      *policy.Catalog
-	Endpoints    map[string]*policy.EndpointView
+	// NoRedirectTable is the never-proxied table (kind 4) of catalog.no_redirect, always
+	// present: a fixture with no rows has the two top-level domains and nothing else.
+	NoRedirectTable []byte
+	Catalog         *policy.Catalog
+	Endpoints       map[string]*policy.EndpointView
 
 	ruleLabel map[[16]byte]string
 	svcLabel  map[uint32]string
@@ -336,6 +345,13 @@ func (oj *OptionsJSON) build() (blob.Options, error) {
 				return o, err
 			}
 			o.BlockV6 = a.As16()
+		}
+		if b.PageHash != "" {
+			h, err := hex.DecodeString(b.PageHash)
+			if err != nil || len(h) != len(o.BlockPageHash) {
+				return o, fmt.Errorf("block_response page_hash is not 64 hex digits")
+			}
+			copy(o.BlockPageHash[:], h)
 		}
 	}
 	if e := oj.ECS; e != nil {
@@ -479,6 +495,24 @@ func Compile(name string, f *FixtureFile) (*Fixture, error) {
 			return nil, err
 		}
 	}
+	// The never-proxied rows become the kind 4 table, so every evaluator case also runs the
+	// list as a node reads it (FromTable), not as a map.
+	var nrEntries []gtable.Entry
+	for _, row := range f.Catalog.NoRedirect {
+		text, host := strings.CutPrefix(row, "host:")
+		n, err := names.FromString(text)
+		if err != nil {
+			return nil, fmt.Errorf("fixture %s: no_redirect %q: %w", name, row, err)
+		}
+		nrEntries = append(nrEntries, gtable.Entry{Name: append([]byte(nil), n.Wire()...), Exact: host})
+	}
+	if fx.NoRedirectTable, err = (&gtable.Builder{Kind: gtable.KindNoRedirect, CatalogVersion: f.Catalog.Version, Key: key, Entries: nrEntries}).Build(); err != nil {
+		return nil, err
+	}
+	nrTbl, err := gtable.Open(fx.NoRedirectTable)
+	if err != nil {
+		return nil, err
+	}
 	rw := policy.Rewrite{SafeSearch: map[string]names.Name{}, YouTube: map[string]names.Name{}}
 	for _, p := range []struct {
 		src map[string]string
@@ -496,7 +530,7 @@ func Compile(name string, f *FixtureFile) (*Fixture, error) {
 			p.dst[string(a.Wire())] = b
 		}
 	}
-	fx.Catalog, err = policy.NewCatalog(svcTbl, filters, catTbl, rw)
+	fx.Catalog, err = policy.NewCatalog(svcTbl, filters, catTbl, nrTbl, rw)
 	if err != nil {
 		return nil, err
 	}
@@ -671,6 +705,8 @@ func (fx *Fixture) RefText(r policy.Ref) string {
 		return "exfiltration"
 	case policy.RefSystem:
 		return "system"
+	case policy.RefDegraded:
+		return "degraded"
 	}
 	return ""
 }

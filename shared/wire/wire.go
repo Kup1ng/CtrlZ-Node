@@ -44,6 +44,20 @@ const (
 	MaxEntrySize     = 16 << 20
 	MaxProfileBlob   = 64 << 20
 	MaxBlockPageBlob = 2 << 20
+	// MaxTableBlob is the size of one catalogue table a CatalogRef may name (p6-catalog 4).
+	// It is below gtable.MaxSize on purpose: a node holds every table of a version mapped
+	// at once, and the largest list (New Domains) is far under it.
+	MaxTableBlob = 512 << 20
+	// MaxCatalogRewrites bounds CatalogRef.rewrites: the Safe Search and YouTube host names,
+	// carried in the entry itself so the rewrite table needs no file.
+	MaxCatalogRewrites = 2000
+	// MaxCatalogTables and MaxCatalogRef are the caps of the node's own socket (the paths
+	// of one catalog message, one a table, and the marshalled reference): a reference past
+	// either would be judged good here and refused there, so the node would set the whole
+	// set aside with catalog_refused (N1C-r1-7). A version has a few dozen tables and its
+	// reference is far under 2 MiB, so neither cap touches a real one.
+	MaxCatalogTables = 1024
+	MaxCatalogRef    = 2 << 20
 	MaxEnvelope      = 4 << 20
 )
 
