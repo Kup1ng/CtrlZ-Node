@@ -347,3 +347,17 @@ func TestNodeShDownloadsStepTriesAllAndNamesWhatFailed(t *testing.T) {
 		}
 	}
 }
+
+// An address of the options with no canonical form (a leading zero) is refused by the check
+// itself, before node.sh makes the token directory or fetches a byte (O11N-r2-3). The container
+// scenario bad-addresses holds the same end to end; this holds the die in the block.
+func TestNodeShResolverCheckRefusesAnOwnAddressThatHasNoCanonicalForm(t *testing.T) {
+	for _, sh := range hostShells(t) {
+		script := strings.Replace(resolverScript(t, "", nil),
+			"DNS_BIND=192.0.2.1; DNS_ADV=192.0.2.1;", "DNS_BIND=10.0.0.05; DNS_ADV=10.0.0.05;", 1)
+		out, rc := runShell(t, sh, script, "")
+		if rc != 3 || !strings.Contains(out, "is not an address") || strings.Contains(out, "fine") {
+			t.Errorf("%s: exit %d, want a refusal with \"is not an address\"\n%s", filepath.Base(sh), rc, out)
+		}
+	}
+}

@@ -481,7 +481,8 @@ evil=1' '10.0.0.5 x' 'not-an-ip' ''; do
 	# A value that cannot be put in the one form is refused before the token directory is made and
 	# before any byte is fetched, as server.sh refuses it.
 	rm -f /var/log/stub/fetch.log
-	if printf %s "$TOKEN" | sh /tmp/ctrlz-node.sh --hub hub.example --pin "$PIN" --token-stdin --root "$ROOTSHA" \n		--dns-bind-ip 10.0.0.05 --proxy-bind-ip 10.0.0.6 >/tmp/out 2>&1; then fail 'a leading zero was accepted'; fi
+	if printf %s "$TOKEN" | sh /tmp/ctrlz-node.sh --hub hub.example --pin "$PIN" --token-stdin --root "$ROOTSHA" \
+		--dns-bind-ip 10.0.0.05 --proxy-bind-ip 10.0.0.6 >/tmp/out 2>&1; then fail 'a leading zero was accepted'; fi
 	grep -q 'is not an address' /tmp/out || fail "no early refusal: $(cat /tmp/out)"
 	[ ! -s /var/log/stub/fetch.log ] || fail 'something was fetched before the address was refused'
 	for bad in 10.0.0.1, ,10.0.0.1 10.0.0.1,,10.0.0.2 10.0.0.1,0.0.0.0; do
@@ -493,7 +494,8 @@ evil=1' '10.0.0.5 x' 'not-an-ip' ''; do
 	# D82: the third address is both options or neither, and never another role's address.
 	for bad in '--free-bind-ip 10.0.0.7' '--free-advertised-ip 203.0.113.7' '--free-bind-ip 10.0.0.5 --free-advertised-ip 203.0.113.7' '--free-bind-ip 10.0.0.7 --free-advertised-ip 203.0.113.6' '--free-bind-ip 10.0.0.7 --free-advertised-ip 203.0.113.7 --free-outgoing-ip 10.0.0.7'; do
 		# shellcheck disable=SC2086
-		if printf %s "$TOKEN" | sh /tmp/ctrlz-node.sh --hub hub.example --pin "$PIN" --token-stdin --root "$ROOTSHA" \n			--dns-bind-ip 10.0.0.5 --dns-advertised-ip 203.0.113.5 --proxy-bind-ip 10.0.0.6 --proxy-advertised-ip 203.0.113.6 $bad >/tmp/out 2>&1; then fail "free addresses accepted: $bad"; fi
+		if printf %s "$TOKEN" | sh /tmp/ctrlz-node.sh --hub hub.example --pin "$PIN" --token-stdin --root "$ROOTSHA" \
+			--dns-bind-ip 10.0.0.5 --dns-advertised-ip 203.0.113.5 --proxy-bind-ip 10.0.0.6 --proxy-advertised-ip 203.0.113.6 $bad >/tmp/out 2>&1; then fail "free addresses accepted: $bad"; fi
 	done
 	nothing_installed 'bad free addresses'
 	# And good ones, IPv6 among them, pass the check.
@@ -1295,7 +1297,8 @@ SNAP
 	: >/stubcfg/fail-apt-after
 	: >/var/log/stub/calls.log
 	if run_install >/tmp/out 2>&1; then fail 'the install passed with a failing apt'; fi
-	grep -qE '^(systemctl mask|snap)' /var/log/stub/calls.log && fail 'a download was turned off after a failed apply.sh'
+	# apply.sh masks the distribution Unbound before apt runs, so only the step's own forms count.
+	grep -qE '^(systemctl mask --now|snap)' /var/log/stub/calls.log && fail 'a download was turned off after a failed apply.sh'
 	rm -f /stubcfg/fail-apt-after
 	# A good install does, for the units the host has.
 	run_install >/tmp/out 2>&1 || {
