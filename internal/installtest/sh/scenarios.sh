@@ -475,8 +475,15 @@ evil=1' '10.0.0.5 x' 'not-an-ip' ''; do
 	for bad in 10.0.0.256 0.0.0.0 1.2.3 :: 1..2 256.1.1.1 ab.cd 224.0.0.1 ff02::1; do
 		if printf %s "$TOKEN" | sh /tmp/ctrlz-node.sh --hub hub.example --pin "$PIN" --token-stdin --root "$ROOTSHA" \
 			--dns-bind-ip "$bad" --proxy-bind-ip 10.0.0.6 >/tmp/out 2>&1; then fail "address accepted: $bad"; fi
-		grep -q 'not one the node can run with' /tmp/out || fail "no message for $bad: $(cat /tmp/out)"
+		# Refused at the resolver check (not an address) or by ctrlz-verify (not one it runs with).
+		grep -qE 'not one the node can run with|is not an address' /tmp/out || fail "no message for $bad: $(cat /tmp/out)"
 	done
+	# A value that cannot be put in the one form is refused before the token directory is made and
+	# before any byte is fetched, as server.sh refuses it.
+	rm -f /var/log/stub/fetch.log
+	if printf %s "$TOKEN" | sh /tmp/ctrlz-node.sh --hub hub.example --pin "$PIN" --token-stdin --root "$ROOTSHA" \n		--dns-bind-ip 10.0.0.05 --proxy-bind-ip 10.0.0.6 >/tmp/out 2>&1; then fail 'a leading zero was accepted'; fi
+	grep -q 'is not an address' /tmp/out || fail "no early refusal: $(cat /tmp/out)"
+	[ ! -s /var/log/stub/fetch.log ] || fail 'something was fetched before the address was refused'
 	for bad in 10.0.0.1, ,10.0.0.1 10.0.0.1,,10.0.0.2 10.0.0.1,0.0.0.0; do
 		if printf %s "$TOKEN" | sh /tmp/ctrlz-node.sh --hub hub.example --pin "$PIN" --token-stdin --root "$ROOTSHA" \
 			--dns-bind-ip 10.0.0.5 --proxy-bind-ip 10.0.0.6 --panel-addrs "$bad" >/tmp/out 2>&1; then fail "panel addrs accepted: $bad"; fi
@@ -1266,7 +1273,7 @@ CASES
 sc_host_downloads() {
 	setup_host
 	mkhub 3
-	for u in apt-daily.timer apt-daily.service apt-daily-upgrade.timer apt-daily-upgrade.service motd-news.timer motd-news.service esm-cache.service fwupd-refresh.service update-notifier-download.timer update-notifier-download.service; do
+	for u in apt-daily.timer apt-daily.service apt-daily-upgrade.timer apt-daily-upgrade.service motd-news.timer motd-news.service esm-cache.service apt-news.service update-notifier-motd.timer update-notifier-motd.service fwupd-refresh.service update-notifier-download.timer update-notifier-download.service; do
 		: >"/lib/systemd/system/$u"
 	done
 	rm -f /lib/systemd/system/fwupd-refresh.timer /etc/systemd/system/fwupd-refresh.timer
@@ -1283,13 +1290,20 @@ SNAP
 	run_install >/tmp/out 2>&1 && fail 'install ran with a wrong --root'
 	ROOTSHA=$ROOTSHA_GOOD
 	grep -qE '^(systemctl mask|snap)' /var/log/stub/calls.log 2>/dev/null && fail 'a download was turned off by a refused install'
+	# An install that passes the checks and whose apply.sh fails (apt ends in an error) turns
+	# nothing off either, and its exit code is not 0.
+	: >/stubcfg/fail-apt-after
+	: >/var/log/stub/calls.log
+	if run_install >/tmp/out 2>&1; then fail 'the install passed with a failing apt'; fi
+	grep -qE '^(systemctl mask|snap)' /var/log/stub/calls.log && fail 'a download was turned off after a failed apply.sh'
+	rm -f /stubcfg/fail-apt-after
 	# A good install does, for the units the host has.
 	run_install >/tmp/out 2>&1 || {
 		cat /tmp/out
 		fail 'install exited non-zero'
 	}
 	no_leak 'install with the downloads step'
-	for u in apt-daily.timer apt-daily.service apt-daily-upgrade.timer apt-daily-upgrade.service motd-news.timer motd-news.service esm-cache.service fwupd-refresh.service update-notifier-download.timer update-notifier-download.service; do
+	for u in apt-daily.timer apt-daily.service apt-daily-upgrade.timer apt-daily-upgrade.service motd-news.timer motd-news.service esm-cache.service apt-news.service update-notifier-motd.timer update-notifier-motd.service fwupd-refresh.service update-notifier-download.timer update-notifier-download.service; do
 		grep -qxF "systemctl mask --now $u" /var/log/stub/calls.log || fail "$u was not turned off"
 	done
 	grep -q 'mask --now fwupd-refresh.timer' /var/log/stub/calls.log && fail 'a unit the host does not have was masked'

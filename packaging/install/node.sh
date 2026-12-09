@@ -31,6 +31,9 @@
 # log; this script prints nothing it read.
 set -eu
 umask 077
+# No pathname expansion anywhere: the resolver files and the options are data, and a star in a
+# line must stay a character, not be matched against the root caller's working directory.
+set -f
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
@@ -260,16 +263,14 @@ canon() {
 # DNS address of another node of the fleet. The files are arguments and not paths in the
 # body, so that a test runs this very text on files of its own.
 #
-# An address of the options that cannot be put in the one form is not refused here: ctrlz-verify
-# addr refuses the same value below (netip.ParseAddr is as strict), before the token goes
-# anywhere. A --fleet-dns-ips entry and a nameserver line that cannot be put in the form are
-# refused, because a value two readers read differently is not compared.
+# An address of the options, a --fleet-dns-ips entry and a nameserver line that cannot be put in
+# the one form are all refused, because a value two readers read differently is not compared.
 check_resolver() {
 	_files=$*
 	_own=" "
 	for _a in "$DNS_BIND" "$DNS_ADV" "$PROXY_BIND" "$PROXY_ADV" "$FREE_BIND" "$FREE_ADV"; do
 		[ -n "$_a" ] || continue
-		canon "$_a" || continue
+		canon "$_a" || die 'an address of the options is not an address'
 		_own="$_own$CANON "
 	done
 	_fleet=" "
@@ -318,7 +319,7 @@ check_resolver /run/systemd/resolve/resolv.conf /etc/resolv.conf
 # postinst from enabling it again. The directories are arguments so that a test runs this
 # very text on a tree of its own.
 # >>> host downloads
-DOWNLOAD_UNITS="apt-daily.timer apt-daily.service apt-daily-upgrade.timer apt-daily-upgrade.service motd-news.timer motd-news.service esm-cache.service fwupd-refresh.timer fwupd-refresh.service update-notifier-download.timer update-notifier-download.service"
+DOWNLOAD_UNITS="apt-daily.timer apt-daily.service apt-daily-upgrade.timer apt-daily-upgrade.service motd-news.timer motd-news.service esm-cache.service apt-news.service update-notifier-motd.timer update-notifier-motd.service fwupd-refresh.timer fwupd-refresh.service update-notifier-download.timer update-notifier-download.service"
 
 stop_host_downloads() {
 	_failed=

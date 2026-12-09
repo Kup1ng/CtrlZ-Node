@@ -93,7 +93,8 @@ func resolverScript(t *testing.T, fleet string, extra []string, files ...string)
 	} else {
 		free = "FREE_BIND=; FREE_ADV=\n"
 	}
-	return "set -eu\ndie() { echo \"die: $*\" >&2; exit 3; }\n" +
+	// set -f is node.sh's own line near the top (pkgcheck holds that it is there).
+	return "set -eu\nset -f\ndie() { echo \"die: $*\" >&2; exit 3; }\n" +
 		"DNS_BIND=192.0.2.1; DNS_ADV=192.0.2.1; PROXY_BIND=192.0.2.2; PROXY_ADV=192.0.2.2\n" + free +
 		"FLEET='" + fleet + "'\n" + nodeBlock(t, "resolver check") + "\ncheck_resolver " + strings.Join(sl, " ") + "\necho fine\n"
 }
@@ -158,6 +159,34 @@ func TestNodeShRefusesAHostResolverThatNamesANodeInAnySpelling(t *testing.T) {
 			if rc != 3 || !strings.Contains(out, c.want) || strings.Contains(out, "fine") {
 				t.Errorf("%s: exit %d, want a refusal with %q\n%s", name, rc, c.want, out)
 			}
+		}
+	}
+}
+
+// node.sh runs with set -f, so a star in a nameserver line stays a star and is not matched
+// against the files of the root caller's working directory (O11N-r1-3). This test sets it as
+// node.sh does and runs in a directory that holds a file named like a good address.
+func TestNodeShResolverCheckDoesNotExpandGlobsInResolverLines(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join(realPackaging, "install", "node.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "\nset -f\n") {
+		t.Fatal("node.sh no longer sets -f")
+	}
+	for _, sh := range hostShells(t) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "9.9.9.9"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		conf := filepath.Join(dir, "resolv.conf")
+		if err := os.WriteFile(conf, []byte("nameserver *\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		script := "cd '" + filepath.ToSlash(dir) + "'\n" + resolverScript(t, "", nil, conf)
+		out, rc := runShell(t, sh, script, "")
+		if rc != 3 || !strings.Contains(out, "can compare") {
+			t.Errorf("%s: a star in a nameserver line was expanded: exit %d\n%s", filepath.Base(sh), rc, out)
 		}
 	}
 }
@@ -231,7 +260,7 @@ func runDownloads(t *testing.T, sh string, withSnap bool, failing []string, dirs
 
 var downloadUnits = []string{
 	"apt-daily.timer", "apt-daily.service", "apt-daily-upgrade.timer", "apt-daily-upgrade.service", "motd-news.timer",
-	"motd-news.service", "esm-cache.service", "fwupd-refresh.timer", "fwupd-refresh.service",
+	"motd-news.service", "esm-cache.service", "apt-news.service", "update-notifier-motd.timer", "update-notifier-motd.service", "fwupd-refresh.timer", "fwupd-refresh.service",
 	"update-notifier-download.timer", "update-notifier-download.service",
 }
 
