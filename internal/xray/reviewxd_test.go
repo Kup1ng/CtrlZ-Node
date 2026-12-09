@@ -160,7 +160,7 @@ func TestRebuildDoesNotRenderTheFragmentAHeldDebtKeepsOut(t *testing.T) {
 	tbl, _ := xrayschema.For("v26.11.9")
 	c := &cfgRec{hex: hexID(1), hash: "failed", Fragment: []byte(vless("198.51.100.8"))}
 	m.wanted[c.hex] = c
-	m.owe(c.hex, "good", "failed")
+	m.owe(c.hex, "good", "failed", c.acc)
 	rb := &rebuildReq{reason: rbBase}
 	_, ok, fatal := m.renderForRebuild(context.Background(), rb, "v26.11.9", tbl, "b", c, FirstPort)
 	if ok || fatal {
@@ -369,5 +369,75 @@ func TestThirdEndShowsARefusedEditRefusedWhenNothingRuns(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Tests of round 4 of the review of package XD.
+
+// XD r4-1: the fragment hash does not cover the accepted list, so the debt is against the hash
+// and the list together. The fragment that failed, with only its list changed since, is an
+// edit: the restore of the good fragment judges nothing on it (no last_good "crashed" for a
+// list that never ran), and reconcile does not hold it out.
+func TestListOnlyChangeOfTheFailedFragmentIsAnEditNotTheFailure(t *testing.T) {
+	for _, silentFirst := range []bool{false, true} {
+		name := "ctl answers"
+		if silentFirst {
+			name = "after a pass with no verdict"
+		}
+		t.Run(name, func(t *testing.T) {
+			r := owedRig(t)
+			c := r.m.wanted[hexID(1)]
+			if r.m.st.RestoreFailed[hexID(1)] != c.hash {
+				t.Fatal("the debt is not against the wanted hash: the case under test is not set up")
+			}
+			c.acc = accKey([]string{"streamSettings.newKey"}) // the admin narrows only the list
+			if r.m.debtHolds(hexID(1), c) {
+				t.Error("the debt holds out a fragment whose list is not the one that failed")
+			}
+			if silentFirst {
+				r.setTestAnswer(func() error { return &CtlError{Exit: xrayrun.CtlNotJudged, Text: "no answer"} })
+				r.m.retestRestored(t.Context())
+			}
+			r.setTestAnswer(nil)
+			r.m.retestRestored(t.Context())
+			if r.m.running(hexID(1)) == nil {
+				t.Fatal("the good fragment was not put back")
+			}
+			if r.m.waitsForAdmin(c) {
+				t.Errorf("the new list was stamped as judged: %+v", r.m.status[hexID(1)])
+			}
+		})
+	}
+}
+
+// XD r4-1: the same list still means the fragment that failed, so the restore stamps it and
+// the debt holds it out.
+func TestSameListOfTheFailedFragmentStaysJudgedAndHeld(t *testing.T) {
+	r := owedRig(t)
+	c := r.m.wanted[hexID(1)]
+	if !r.m.debtHolds(hexID(1), c) {
+		t.Error("the fragment that failed was not held")
+	}
+	if !r.m.judgedWanted(hexID(1), c, r.m.st.RestoreFailed[hexID(1)], r.m.failedAccOf(hexID(1), c)) {
+		t.Error("the fragment that failed is not judged")
+	}
+}
+
+// XD r4-1: a debt of an agent that did not keep the list learns it from the wanted config that
+// is the failed fragment, and leaves the list of any other config unrecorded.
+func TestLegacyDebtLearnsTheFailedList(t *testing.T) {
+	m := newRig(t, nil).m
+	m.loadState()
+	acc := accKey([]string{"streamSettings.oldKey"})
+	m.st.Restore["aa"], m.st.RestoreFailed["aa"] = "good", "wanted"
+	m.wanted["aa"] = &cfgRec{hex: "aa", hash: "wanted", acc: acc}
+	m.st.Restore["bb"], m.st.RestoreFailed["bb"] = "good", "failed"
+	m.wanted["bb"] = &cfgRec{hex: "bb", hash: "edit", acc: acc}
+	m.fillLegacyDebts()
+	if got, has := m.st.RestoreFailedAcc["aa"]; !has || got != acc {
+		t.Errorf("aa list %q (%v), want the wanted list", got, has)
+	}
+	if _, has := m.st.RestoreFailedAcc["bb"]; has {
+		t.Error("bb got the list of an edit, not of the fragment that failed")
 	}
 }

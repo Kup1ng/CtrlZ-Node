@@ -22,7 +22,7 @@ func owedRig(t *testing.T) *rig {
 	// A third end writes the debt with the hash that failed (owe); a bare Restore entry is the
 	// legacy shape that reconcile fills first (fillLegacyDebts), which a direct retestRestored
 	// call here would skip.
-	r.m.owe(hexID(1), rec.Hash, rec.Hash)
+	r.m.owe(hexID(1), rec.Hash, rec.Hash, accKey(rec.Accepted))
 	r.m.dropRunning(hexID(1))
 	return r
 }

@@ -60,6 +60,9 @@ type persisted struct {
 	// RestoreFailed is, for the same configs, the hash of the fragment that ended the process.
 	// An edit into another fragment ends the debt instead of being held out behind it.
 	RestoreFailed map[string]string `json:"restore_failed,omitempty"`
+	// RestoreFailedAcc is the accepted list (accKey) that fragment ran under: the fragment hash
+	// does not cover it, so an edit of the list alone is told from the fragment that failed.
+	RestoreFailedAcc map[string]string `json:"restore_failed_acc,omitempty"`
 	// BaseSig is the signature of the base (the blocked ranges) that the active slot's
 	// process was started with: the slots outlive the agent, so a change of the node
 	// addresses while the agent was down is found by comparing it at the next start.
@@ -176,6 +179,9 @@ func (m *Manager) loadState() {
 	}
 	if m.st.RestoreFailed == nil {
 		m.st.RestoreFailed = map[string]string{}
+	}
+	if m.st.RestoreFailedAcc == nil {
+		m.st.RestoreFailedAcc = map[string]string{}
 	}
 	if m.st.Gens == nil {
 		m.st.Gens = map[string]int{}
