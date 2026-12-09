@@ -378,6 +378,11 @@ func (m *Manager) renderForRebuild(ctx context.Context, rb *rebuildReq, version 
 	if m.st.Crashed[c.hex] == c.hash {
 		return runRec{}, false, false // nothing renders a marked hash (7.5 step 4)
 	}
+	if old == nil && m.debtHolds(c.hex, c) {
+		// The fragment that stopped the start waits behind the config's good one (reconcile,
+		// debtHolds): a rebuild must not run it ahead of the restore (XD r1-4).
+		return runRec{}, false, false
+	}
 	res := tbl.Check(c.Fragment, c.Accepted)
 	if !res.OK() {
 		m.refuse(c, old, issueText(res))
