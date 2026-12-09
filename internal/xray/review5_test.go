@@ -179,3 +179,40 @@ func TestOwedGoodFragmentIsNotOvertakenByTheEdit(t *testing.T) {
 		t.Error("the edit replaced the restored good fragment")
 	}
 }
+
+// O11N r4-3: the debt is against the fragment that failed. An admin who pastes another
+// fragment while the good one is owed a verdict gets that fragment judged and run; it is not
+// held out, and it is not reported against the good fragment's later verdict.
+func TestEditWhileARestoreIsOwedIsJudgedItself(t *testing.T) {
+	r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+	editedConfigRunning(t, r)
+	good, _ := r.good(hexID(1))
+	// The good fragment (.7) and the failed edit (.8) get no verdict; the next edit (.9) does.
+	r.ctl.mu.Lock()
+	r.ctl.onCall = func(c sock.CtlRun) error {
+		if c.Op == sock.OpTest && !bytes.Contains(c.Stdin, []byte("198.51.100.9")) {
+			return ctlNoVerdict["no answer"]
+		}
+		return nil
+	}
+	r.ctl.mu.Unlock()
+	for i := 0; i < 2; i++ {
+		time.Sleep(60 * time.Millisecond)
+		r.units.crashSeen("a", "exit-code", 23)
+	}
+	r.eventually("the good fragment is owed a test", func() bool {
+		return r.runningRec(hexID(1)) == nil && r.persisted().Restore[hexID(1)] == good.Hash
+	})
+	r.config(xc(1, 7, 1, vless("198.51.100.9")))
+	r.waitState(1, kApplied)
+	r.eventually("the third fragment runs and the debt is gone", func() bool {
+		x := r.runningRec(hexID(1))
+		return x != nil && x.Hash != good.Hash && len(r.persisted().Restore) == 0
+	})
+	// A ctl that answers for everything now must not bring the old good fragment back.
+	r.setTestAnswer(nil)
+	time.Sleep(400 * time.Millisecond)
+	if x := r.runningRec(hexID(1)); x == nil || x.Hash == good.Hash {
+		t.Error("the good fragment replaced the admin's edit")
+	}
+}

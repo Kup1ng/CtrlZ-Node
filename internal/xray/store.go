@@ -57,6 +57,9 @@ type persisted struct {
 	// judged, and the entry is kept in state.json so an agent restart does not forget it
 	// (B5 r1-1, r1-4).
 	Restore map[string]string `json:"restore,omitempty"`
+	// RestoreFailed is, for the same configs, the hash of the fragment that ended the process.
+	// An edit into another fragment ends the debt instead of being held out behind it.
+	RestoreFailed map[string]string `json:"restore_failed,omitempty"`
 	// BaseSig is the signature of the base (the blocked ranges) that the active slot's
 	// process was started with: the slots outlive the agent, so a change of the node
 	// addresses while the agent was down is found by comparing it at the next start.
@@ -170,6 +173,9 @@ func (m *Manager) loadState() {
 	}
 	if m.st.Restore == nil {
 		m.st.Restore = map[string]string{}
+	}
+	if m.st.RestoreFailed == nil {
+		m.st.RestoreFailed = map[string]string{}
 	}
 	if m.st.Gens == nil {
 		m.st.Gens = map[string]int{}

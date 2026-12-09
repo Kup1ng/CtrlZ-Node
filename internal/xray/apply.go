@@ -78,7 +78,7 @@ func (m *Manager) reconcile(ctx context.Context) {
 		if _, ok := m.wanted[id]; !ok && m.running(id) == nil {
 			delete(m.status, id)
 			delete(m.st.Crashed, id)
-			delete(m.st.Restore, id)
+			m.forgive(id)
 			m.deleteGood(id)
 		}
 	}
@@ -106,14 +106,14 @@ func (m *Manager) reconcile(ctx context.Context) {
 		if m.inSearch(id) {
 			continue
 		}
-		if _, owed := m.st.Restore[id]; owed {
+		if m.debtHolds(id, c) {
 			// The config's good fragment waits for a verdict of the binary, and the pass that
 			// asked has just been told there is none. The wanted fragment is the one that
-			// stopped the start twice, so it does not go in ahead of the good one: with a ctl
-			// that comes back in the middle of this pass the edit would be tested and run
-			// first, and the next pass would drop the debt as "put back by another path". Which
-			// of the two ran would depend on when the ctl answered. A pass that finds the ctl
-			// working restores the good fragment before this loop is reached (retestRestored).
+			// stopped the start, so it does not go in ahead of the good one: with a ctl that
+			// comes back in the middle of this pass it would be tested and run first, and the
+			// next pass would drop the debt as "put back by another path". A pass that finds
+			// the ctl working restores the good fragment before this loop is reached
+			// (retestRestored). An edit is not held: nothing has judged it.
 			continue
 		}
 		if r := m.running(id); r != nil && r.Hash == c.hash {
@@ -555,7 +555,7 @@ func (m *Manager) removeConfigKeeping(ctx context.Context, id string, keepGood b
 	delete(m.status, id)
 	delete(m.hl, id)
 	delete(m.nextPr, id)
-	delete(m.st.Restore, id)
+	m.forgive(id)
 	if !keepGood {
 		m.deleteGood(id)
 	}
@@ -826,7 +826,7 @@ func (m *Manager) putBack(ctx context.Context) bool {
 					// state.json: retestRestored puts it back after a verdict of the binary,
 					// also after a restart of the agent. Reconcile never applies a
 					// crash-marked hash, so it would not do it.
-					m.st.Restore[r.ID] = rr.Hash
+					m.owe(r.ID, rr.Hash, r.Hash)
 					m.setStatus(r.ID, kPending, why, wantedHash)
 				}
 				continue
@@ -951,7 +951,7 @@ func (m *Manager) onStartFail(ctx context.Context) {
 			continue
 		case restoreNoVerdict:
 			// Left out of the file until the binary has judged it (B5 r1-1, r1-4).
-			m.st.Restore[r.ID] = rr.Hash
+			m.owe(r.ID, rr.Hash, r.Hash)
 			m.setStatus(r.ID, kPending, "crashed", r.Hash)
 			continue
 		}
@@ -1001,6 +1001,40 @@ func (m *Manager) testRestored(ctx context.Context, r runRec, hash string) resto
 	return restoreRefused
 }
 
+// owe records that a config's good fragment waits for a verdict of the binary. failed is the
+// hash of the fragment that ended the process: the debt is only against that fragment, so an
+// edit into another one ends it (debtHolds) instead of being held out and then reported
+// against the good fragment's verdict (O11N r4-3).
+func (m *Manager) owe(id, good, failed string) {
+	if m.st.RestoreFailed == nil {
+		m.st.RestoreFailed = map[string]string{}
+	}
+	m.st.Restore[id] = good
+	m.st.RestoreFailed[id] = failed
+}
+
+// forgive drops the debt of a config, with the hash it was against.
+func (m *Manager) forgive(id string) {
+	delete(m.st.Restore, id)
+	delete(m.st.RestoreFailed, id)
+}
+
+// debtHolds reports whether the wanted fragment of id stays out because the config's good
+// fragment is owed a verdict. A wanted fragment other than the one that failed is an edit
+// made since: the debt is dropped and the edit is judged like any other. A debt written
+// before the failed hash was kept (state.json of an older agent) holds, as it always did.
+func (m *Manager) debtHolds(id string, c *cfgRec) bool {
+	if _, owed := m.st.Restore[id]; !owed {
+		return false
+	}
+	if failed := m.st.RestoreFailed[id]; failed != "" && failed != c.hash {
+		m.forgive(id)
+		_ = m.saveState()
+		return false
+	}
+	return true
+}
+
 // retestRestored asks again for the good fragments that wait for a verdict of the binary
 // (st.Restore). One that the binary accepts goes back into the slot file and the slot is
 // started again; one that it refuses is dropped with the text; a ctl that still gives no
@@ -1035,9 +1069,12 @@ func (m *Manager) retestRestored(ctx context.Context) {
 				// or running entry reaches it any more (B5 r2-1).
 				m.deleteGood(id)
 			}
-			delete(m.st.Restore, id)
+			m.forgive(id)
 			_ = m.saveState()
 			continue
+		}
+		if !m.debtHolds(id, c) {
+			continue // edited since: reconcile judges the edit, nothing is owed any more
 		}
 		port := m.freePort()
 		if port == 0 {
@@ -1045,7 +1082,7 @@ func (m *Manager) retestRestored(ctx context.Context) {
 		}
 		rr, refusal := m.restoreGood(runRec{ID: id, Gen: m.st.Gens[id] + 1, Port: port}, g)
 		if refusal != "" {
-			delete(m.st.Restore, id)
+			m.forgive(id)
 			m.dropRefusedGood(id, refusal)
 			m.setStatus(id, kRefused, refusal, c.hash)
 			_ = m.saveState()
@@ -1055,10 +1092,10 @@ func (m *Manager) retestRestored(ctx context.Context) {
 		case restoreNoVerdict:
 			return
 		case restoreRefused:
-			delete(m.st.Restore, id)
+			m.forgive(id)
 			_ = m.saveState()
 		case restoreOK:
-			delete(m.st.Restore, id)
+			m.forgive(id)
 			why := "crashed"
 			if s := m.status[id]; s != nil && s.hash == c.hash && s.kind == kRefused && s.err != "" {
 				why = s.err
