@@ -149,6 +149,10 @@ func (m *Manager) reconcile(ctx context.Context) {
 		}
 		m.between(ctx)
 		m.applyOne(ctx, c)
+		if _, owed := m.st.Restore[id]; owed && m.running(id) != nil {
+			// An edit that runs takes the place of the good fragment the debt was for.
+			m.forgive(id)
+		}
 	}
 	_ = m.saveState()
 	m.runRebuild(ctx)
@@ -1020,19 +1024,19 @@ func (m *Manager) forgive(id string) {
 }
 
 // debtHolds reports whether the wanted fragment of id stays out because the config's good
-// fragment is owed a verdict. A wanted fragment other than the one that failed is an edit
-// made since: the debt is dropped and the edit is judged like any other. A debt written
-// before the failed hash was kept (state.json of an older agent) holds, as it always did.
+// fragment is owed a verdict. Only the fragment that failed is held out: another wanted
+// fragment is an edit made since, and it is judged and run like any other. The debt itself
+// is not touched here. It ends only when the good fragment is back or refused by the binary
+// (retestRestored), the config is removed, or an edit runs in its place (reconcile): an edit
+// that is refused or crashes must still find the good fragment restored, or the location
+// stays dark although a good fragment is on disk (O11N r5-1). A debt written before the
+// failed hash was kept (state.json of an older agent) holds, as it always did.
 func (m *Manager) debtHolds(id string, c *cfgRec) bool {
 	if _, owed := m.st.Restore[id]; !owed {
 		return false
 	}
-	if failed := m.st.RestoreFailed[id]; failed != "" && failed != c.hash {
-		m.forgive(id)
-		_ = m.saveState()
-		return false
-	}
-	return true
+	failed := m.st.RestoreFailed[id]
+	return failed == "" || failed == c.hash
 }
 
 // retestRestored asks again for the good fragments that wait for a verdict of the binary
@@ -1062,8 +1066,8 @@ func (m *Manager) retestRestored(ctx context.Context) {
 		g, ok := m.readGood(id)
 		c := m.wanted[id]
 		if c == nil || !ok || g.Hash != hash || m.running(id) != nil {
-			// Removed, edited into another fragment that reconcile judges, or already put
-			// back by another path: nothing is owed any more.
+			// Removed, the good file changed or gone, or already put back by another path
+			// (an edit that runs counts): nothing is owed any more.
 			if c == nil {
 				// Removed: the good file holds the credentials, and after a restart no status
 				// or running entry reaches it any more (B5 r2-1).
@@ -1073,9 +1077,8 @@ func (m *Manager) retestRestored(ctx context.Context) {
 			_ = m.saveState()
 			continue
 		}
-		if !m.debtHolds(id, c) {
-			continue // edited since: reconcile judges the edit, nothing is owed any more
-		}
+		// An edit made since does not end the debt: the good fragment is put back first and
+		// reconcile then judges the edit against it, so a refused edit shows last_good.
 		port := m.freePort()
 		if port == 0 {
 			return // no port for it; reconcile's own add refuses the same way

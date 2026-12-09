@@ -216,3 +216,35 @@ func TestEditWhileARestoreIsOwedIsJudgedItself(t *testing.T) {
 		t.Error("the good fragment replaced the admin's edit")
 	}
 }
+
+// O11N r5-1: an edit made while a restore is owed must not end the debt. An edit that the
+// allow list refuses is judged against the good fragment once the ctl answers, so the
+// location shows last_good and keeps serving, instead of staying dark with a good file on
+// disk and nothing that restores it.
+func TestRefusedEditWhileARestoreIsOwedStillRestoresTheGoodFragment(t *testing.T) {
+	r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+	editedConfigRunning(t, r)
+	good, _ := r.good(hexID(1))
+	// The ctl gives no verdict at all until it is told to: neither for the good fragment
+	// nor for the failed edit.
+	r.setTestAnswer(func() error { return &CtlError{Exit: xrayrun.CtlNotJudged, Text: "no answer"} })
+	for i := 0; i < 2; i++ {
+		time.Sleep(60 * time.Millisecond)
+		r.units.crashSeen("a", "exit-code", 23)
+	}
+	r.eventually("the good fragment is owed a test", func() bool {
+		return r.runningRec(hexID(1)) == nil && r.persisted().Restore[hexID(1)] == good.Hash
+	})
+	// The schema refuses this one without asking the ctl, as a typo in a pasted edit would be.
+	r.config(xc(1, 7, 1, `{"outbounds":[{"protocol":"loopback","settings":{"inboundTag":"x"}}]}`))
+	r.waitState(1, kRefused)
+	if r.persisted().Restore[hexID(1)] != good.Hash {
+		t.Fatal("the edit ended the debt of the good fragment")
+	}
+	r.setTestAnswer(nil)
+	r.eventually("the good fragment runs and the edit is shown as refused with it", func() bool {
+		x := r.runningRec(hexID(1))
+		k, _ := r.stateOf(1)
+		return x != nil && x.Hash == good.Hash && k == kLastGood && len(r.persisted().Restore) == 0
+	})
+}
