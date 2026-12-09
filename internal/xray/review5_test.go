@@ -1,9 +1,11 @@
 package xray
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -134,5 +136,46 @@ func TestNoAllowListKeepsTheGoodFiles(t *testing.T) {
 	}
 	if s := r.m.status[rec.ID]; s == nil || s.kind != kRefused {
 		t.Errorf("status %+v, want refused", s)
+	}
+}
+
+// A good fragment that is owed a verdict is not overtaken by the edit that stopped the
+// start: the ctl judges the edit (it answers for it) but not the good fragment, as a ctl
+// that comes back in the middle of a pass would. The edit must stay out until the good
+// fragment has been tested and put back, whichever of the two the ctl answers first.
+func TestOwedGoodFragmentIsNotOvertakenByTheEdit(t *testing.T) {
+	r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+	editedConfigRunning(t, r)
+	good, _ := r.good(hexID(1))
+	// The good fragment goes to 198.51.100.7, the edit to 198.51.100.8.
+	var goodAnswers atomic.Bool
+	r.ctl.mu.Lock()
+	r.ctl.onCall = func(c sock.CtlRun) error {
+		if c.Op == sock.OpTest && bytes.Contains(c.Stdin, []byte("198.51.100.7")) && !goodAnswers.Load() {
+			return ctlNoVerdict["no answer"]
+		}
+		return nil
+	}
+	r.ctl.mu.Unlock()
+	for i := 0; i < 2; i++ {
+		time.Sleep(60 * time.Millisecond)
+		r.units.crashSeen("a", "exit-code", 23)
+	}
+	r.eventually("the good fragment is owed a test", func() bool {
+		return r.runningRec(hexID(1)) == nil && r.persisted().Restore[hexID(1)] == good.Hash
+	})
+	// Several retries pass, each asking the ctl about the edit as well if the loop let it.
+	time.Sleep(500 * time.Millisecond)
+	if x := r.runningRec(hexID(1)); x != nil {
+		t.Fatalf("a fragment runs while the good one is owed a verdict (good: %v)", x.Hash == good.Hash)
+	}
+	goodAnswers.Store(true)
+	r.eventually("the tested good fragment runs", func() bool {
+		x := r.runningRec(hexID(1))
+		return x != nil && x.Hash == good.Hash
+	})
+	time.Sleep(300 * time.Millisecond)
+	if x := r.runningRec(hexID(1)); x == nil || x.Hash != good.Hash {
+		t.Error("the edit replaced the restored good fragment")
 	}
 }

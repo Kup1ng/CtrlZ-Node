@@ -106,6 +106,16 @@ func (m *Manager) reconcile(ctx context.Context) {
 		if m.inSearch(id) {
 			continue
 		}
+		if _, owed := m.st.Restore[id]; owed {
+			// The config's good fragment waits for a verdict of the binary, and the pass that
+			// asked has just been told there is none. The wanted fragment is the one that
+			// stopped the start twice, so it does not go in ahead of the good one: with a ctl
+			// that comes back in the middle of this pass the edit would be tested and run
+			// first, and the next pass would drop the debt as "put back by another path". Which
+			// of the two ran would depend on when the ctl answered. A pass that finds the ctl
+			// working restores the good fragment before this loop is reached (retestRestored).
+			continue
+		}
 		if r := m.running(id); r != nil && r.Hash == c.hash {
 			if accKey(r.Accepted) != c.acc && !m.acceptNewList(r, c) {
 				// The admin changed the accepted list of the fragment that runs, and the
