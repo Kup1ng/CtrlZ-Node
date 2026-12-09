@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -172,4 +173,104 @@ func TestRebuildDoesNotRenderTheFragmentAHeldDebtKeepsOut(t *testing.T) {
 	if _, ok, _ := m.renderForRebuild(context.Background(), rb, "v26.11.9", tbl, "b", e, FirstPort); !ok {
 		t.Error("an edit that the debt does not hold was kept out of the rebuild")
 	}
+}
+
+// Tests of round 2 of the review of package XD.
+
+// editPendingThenThreeEnds leaves config 1 running an edit (.8) over its good fragment (.7),
+// with a newer edit (.9) wanted that the ctl gave no verdict for, and then ends the process
+// as many times as a third end needs. The ctl judges everything else.
+func editPendingThenThreeEnds(t *testing.T, r *rig, goodAnswer error) goodRec {
+	t.Helper()
+	editedConfigRunning(t, r)
+	good, _ := r.good(hexID(1))
+	var silent, asked atomic.Bool
+	silent.Store(true)
+	r.ctl.mu.Lock()
+	r.ctl.onCall = func(c sock.CtlRun) error {
+		if c.Op != sock.OpTest {
+			return nil
+		}
+		switch {
+		case bytes.Contains(c.Stdin, []byte("198.51.100.9")) && silent.Load():
+			asked.Store(true)
+			return &CtlError{Exit: xrayrun.CtlNotJudged, Text: "no answer"}
+		case bytes.Contains(c.Stdin, []byte("198.51.100.7")):
+			return goodAnswer
+		}
+		return nil
+	}
+	r.ctl.mu.Unlock()
+	r.config(xc(1, 7, 1, vless("198.51.100.9")))
+	r.eventually("the ctl was asked about the edit and gave no verdict", asked.Load)
+	// Three ends of a running process (not two failed starts, which another path handles).
+	for i := 0; i < 3; i++ {
+		time.Sleep(60 * time.Millisecond)
+		r.units.crashSeen(r.activeSlot(), "signal", 0)
+	}
+	// From here the ctl judges the edit too, so what is left is what reconcile does with it.
+	r.eventually("the third end was handled", func() bool {
+		x := r.runningRec(hexID(1))
+		return x == nil || x.Hash == good.Hash
+	})
+	silent.Store(false)
+	return good
+}
+
+// XD r2-2, r2-3: a third end puts the good fragment back and stamps nothing on an edit that
+// nothing judged, so reconcile then tries it. Stamped last_good, it was never tried.
+func TestThirdEndDoesNotStampAnUnjudgedEdit(t *testing.T) {
+	cases := map[string]error{
+		"good fragment passes":    nil,
+		"binary refuses the good": &CtlError{Exit: 23, Text: "failed to load config: old spelling"},
+	}
+	for name, goodAnswer := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+			good := editPendingThenThreeEnds(t, r, goodAnswer)
+			r.eventually("the edit runs and is applied", func() bool {
+				x := r.runningRec(hexID(1))
+				k, _ := r.stateOf(1)
+				return x != nil && x.Hash != good.Hash && k == kApplied
+			})
+		})
+	}
+}
+
+// refusedEditOverAnOwedDebt leaves config 1 owed a test of its good fragment, with the wanted
+// fragment an edit that was refused with a text of its own.
+func refusedEditOverAnOwedDebt(t *testing.T) *rig {
+	t.Helper()
+	r := owedRig(t)
+	c := r.m.wanted[hexID(1)]
+	r.m.setStatus(hexID(1), kRefused, "its own error", c.hash)
+	r.m.st.RestoreFailed[hexID(1)] = "another"
+	return r
+}
+
+// XD r2-1: a refusal of the good fragment does not replace the text of an edit that was
+// already refused, since that text is what the admin has to fix.
+func TestRefusalOfTheGoodFragmentKeepsTheTextOfARefusedEdit(t *testing.T) {
+	t.Run("binary", func(t *testing.T) {
+		r := refusedEditOverAnOwedDebt(t)
+		r.setTestAnswer(func() error { return &CtlError{Exit: 23, Text: "failed to load config: old spelling"} })
+		r.m.retestRestored(t.Context())
+		if s := r.m.status[hexID(1)]; s == nil || s.kind != kRefused || s.err != "its own error" {
+			t.Errorf("status %+v, want the edit's own refusal", s)
+		}
+	})
+	t.Run("table", func(t *testing.T) {
+		r := refusedEditOverAnOwedDebt(t)
+		g, _ := r.good(hexID(1))
+		g.Frag = []byte(bogusFrag())
+		g.Accepted = nil
+		b, _ := json.Marshal(g)
+		if err := os.WriteFile(r.m.goodPath(hexID(1)), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r.m.retestRestored(t.Context())
+		if s := r.m.status[hexID(1)]; s == nil || s.kind != kRefused || s.err != "its own error" {
+			t.Errorf("status %+v, want the edit's own refusal", s)
+		}
+	})
 }

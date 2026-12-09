@@ -807,11 +807,18 @@ func (m *Manager) putBack(ctx context.Context) bool {
 		}
 		changed = true
 		m.st.Crashed[r.ID] = r.Hash
+		// What comes out of the restore is stamped only on a judged wanted fragment: the one
+		// that ran and failed, or an edit that was already refused. An edit nothing has
+		// judged (it was pending when the end came) gets no status, or reconcile would take
+		// it for judged (waitsForAdmin) and never try it (XD r2-2, r2-3). Empty: no stamp.
 		wantedHash := r.Hash
 		if c := m.wanted[r.ID]; c != nil {
-			wantedHash = c.hash
+			wantedHash = ""
+			if m.judgedWanted(r.ID, c, r.Hash) {
+				wantedHash = c.hash
+			}
 		}
-		why := "crashed"
+		why := m.restoreWhy(r.ID, wantedHash)
 		if ok {
 			// The good fragment is judged again with its own accepted list: a table tightened
 			// since it was written leaves the config with no good fragment (B5 r3-7).
@@ -822,7 +829,9 @@ func (m *Manager) putBack(ctx context.Context) bool {
 				switch m.testRestored(ctx, rr, wantedHash) {
 				case restoreOK:
 					next = append(next, rr)
-					m.setStatus(r.ID, kLastGood, why, wantedHash)
+					if wantedHash != "" {
+						m.setStatus(r.ID, kLastGood, why, wantedHash)
+					}
 				case restoreNoVerdict:
 					// The ctl did not judge it, so the binary is not handed it: a good file
 					// can be older than the release now installed, and a fragment it refuses
@@ -832,14 +841,18 @@ func (m *Manager) putBack(ctx context.Context) bool {
 					// also after a restart of the agent. Reconcile never applies a
 					// crash-marked hash, so it would not do it.
 					m.owe(r.ID, rr.Hash, r.Hash)
-					m.setStatus(r.ID, kPending, why, wantedHash)
+					if wantedHash != "" {
+						m.setStatus(r.ID, kPending, why, wantedHash)
+					}
 				}
 				continue
 			}
 			why = refusal
 			m.dropRefusedGood(r.ID, refusal)
 		}
-		m.setStatus(r.ID, kRefused, why, wantedHash)
+		if wantedHash != "" && m.ownRefusal(r.ID, wantedHash) == "" {
+			m.setStatus(r.ID, kRefused, why, wantedHash)
+		}
 	}
 	if !changed {
 		return false
@@ -983,9 +996,12 @@ const (
 // again soon (B5 r2-4). An empty hash sets no status: the wanted fragment is an edit nothing
 // has judged, and the good fragment's refusal is not its verdict (XD r1-1).
 func (m *Manager) testRestored(ctx context.Context, r runRec, hash string) restoreVerdict {
+	// An edit that was already refused keeps its own text: the good fragment's refusal says
+	// nothing about it and would hide what the admin has to fix (XD r2-1).
+	stamp := hash != "" && m.ownRefusal(r.ID, hash) == ""
 	cfg, err := slotConfig(m.base(m.st.Slot), []runRec{r})
 	if err != nil {
-		if hash != "" {
+		if stamp {
 			m.setStatus(r.ID, kRefused, "the fragment could not be rendered", hash)
 		}
 		return restoreRefused
@@ -1005,7 +1021,7 @@ func (m *Manager) testRestored(ctx context.Context, r runRec, hash string) resto
 		// there is to restore from (B5 r2-2).
 		m.deleteGood(r.ID)
 	}
-	if hash != "" {
+	if stamp {
 		m.setStatus(r.ID, kRefused, errText(err, r.Frag), hash)
 	}
 	return restoreRefused
@@ -1056,6 +1072,26 @@ func (m *Manager) judgedWanted(id string, c *cfgRec, failed string) bool {
 	}
 	s := m.status[id]
 	return s != nil && s.hash == c.hash && s.kind == kRefused && s.retryAt.IsZero()
+}
+
+// ownRefusal is the text of an edit that was already refused (a verdict that stays until the
+// fragment changes), or "" when the status of the hash is anything else. A restore that
+// follows must not write the good fragment's text over it (XD r2-1).
+func (m *Manager) ownRefusal(id, hash string) string {
+	s := m.status[id]
+	if s == nil || s.hash != hash || s.kind != kRefused || !s.retryAt.IsZero() {
+		return ""
+	}
+	return s.err
+}
+
+// restoreWhy is the text a restored good fragment shows for the wanted hash: the edit's own
+// refusal when it has one, else that the fragment crashed.
+func (m *Manager) restoreWhy(id, hash string) string {
+	if e := m.ownRefusal(id, hash); e != "" {
+		return e
+	}
+	return "crashed"
 }
 
 // fillLegacyDebts gives a debt that an older agent wrote (restore without restore_failed) the
@@ -1136,7 +1172,7 @@ func (m *Manager) retestRestored(ctx context.Context) {
 		if refusal != "" {
 			m.forgive(id)
 			m.dropRefusedGood(id, refusal)
-			if judged {
+			if judged && m.ownRefusal(id, c.hash) == "" {
 				m.setStatus(id, kRefused, refusal, c.hash)
 			}
 			_ = m.saveState()
@@ -1156,10 +1192,7 @@ func (m *Manager) retestRestored(ctx context.Context) {
 			// The status of the wanted fragment becomes last_good only when it is judged: the
 			// fragment that failed, or an edit that was already refused (judgedWanted, O11N r6-1).
 			m.forgive(id)
-			why := "crashed"
-			if s := m.status[id]; s != nil && s.hash == c.hash && s.kind == kRefused && s.err != "" {
-				why = s.err
-			}
+			why := m.restoreWhy(id, c.hash)
 			m.st.Running = append(m.st.Running, rr)
 			m.st.Gens[id] = rr.Gen
 			if m.hl[id] == nil {

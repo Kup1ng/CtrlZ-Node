@@ -93,7 +93,7 @@ func TestRetestStopsAtTheFirstSilence(t *testing.T) {
 	for n := byte(1); n <= 3; n++ {
 		rec := r.runningRec(hexID(n))
 		m.writeGood(*rec)
-		m.st.Restore[hexID(n)] = rec.Hash
+		m.owe(hexID(n), rec.Hash, rec.Hash)
 		m.dropRunning(hexID(n))
 	}
 	var tests atomic.Int32
