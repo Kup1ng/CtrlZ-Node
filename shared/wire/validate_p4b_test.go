@@ -11,6 +11,7 @@ import (
 	peerv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/peer/v1"
 	policyv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/policy/v1"
 	signv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/sign/v1"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -109,7 +110,7 @@ func TestValidateNodeConfigP4b(t *testing.T) {
 	}
 	c.GrantWidth = hubv1.GrantWidth_GRANT_WIDTH_CARRIER
 	c.ProbeUrls = []string{"http://www.gstatic.com/generate_204", "http://cp.cloudflare.com/generate_204"}
-	c.XraySchemaVersion, c.XrayFetchVersion = "v26.11.9", "v26.11.9"
+	c.XraySchemaVersion = "v26.11.9"
 	c.BlockRootEpoch = make([]byte, 8)
 	c.XrayConfigs = []*hubv1.XrayConfig{goodXrayConfig(1), goodXrayConfig(2)}
 	c.XrayConfigs[0].AcceptedUnknown = []string{"outbounds[0].streamSettings.newKey", "outbounds[1].settings.vnext[0].x"}
@@ -137,8 +138,6 @@ func TestValidateNodeConfigP4b(t *testing.T) {
 			c.ProbeUrls = []string{"http://a.test/" + strings.Repeat("a", MaxProbeURLBytes)}
 		},
 		"schema version, no v":              func(c *hubv1.NodeConfig) { c.XraySchemaVersion = "26.11.9" },
-		"fetch version, suffix":             func(c *hubv1.NodeConfig) { c.XrayFetchVersion = "v26.11.9-rc1" },
-		"fetch version, path":               func(c *hubv1.NodeConfig) { c.XrayFetchVersion = "v1.2.3/../x" },
 		"epoch of 7 bytes":                  func(c *hubv1.NodeConfig) { c.BlockRootEpoch = make([]byte, 7) },
 		"65 configs":                        func(c *hubv1.NodeConfig) { c.XrayConfigs = many() },
 		"config id twice":                   func(c *hubv1.NodeConfig) { c.XrayConfigs = []*hubv1.XrayConfig{goodXrayConfig(1), goodXrayConfig(1)} },
@@ -432,5 +431,37 @@ func TestValidateHeartbeatEveryNodeFault(t *testing.T) {
 	}
 	if hubv1.NodeFault_NODE_FAULT_XRAY_STUCK != 5 {
 		t.Errorf("xray_stuck is %d; p6-ops 7.4 starts its faults at 6", hubv1.NodeFault_NODE_FAULT_XRAY_STUCK)
+	}
+}
+
+// O13b: number 18 of NodeConfig was xray_fetch_version and is reserved. A hub from before the release still sends it, and
+// the node must see it as an unknown field (which validation passes and the receiver drops) rather than a typed one, so
+// the number can never come back with another meaning without this test failing.
+func TestXrayFetchVersionNumberIsReservedAndArrivesUnknown(t *testing.T) {
+	md := (&hubv1.NodeConfig{}).ProtoReflect().Descriptor()
+	if !md.ReservedRanges().Has(18) {
+		t.Error("NodeConfig field number 18 is not reserved")
+	}
+	if !md.ReservedNames().Has("xray_fetch_version") {
+		t.Error("NodeConfig name xray_fetch_version is not reserved")
+	}
+	if md.Fields().ByNumber(18) != nil || md.Fields().ByName("xray_fetch_version") != nil {
+		t.Fatal("NodeConfig still has a field at 18 or named xray_fetch_version")
+	}
+	raw, err := proto.Marshal(goodNodeConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = protowire.AppendTag(raw, 18, protowire.BytesType)
+	raw = protowire.AppendString(raw, "v26.11.9")
+	var c hubv1.NodeConfig
+	if err := proto.Unmarshal(raw, &c); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateNodeConfig(&c); err != nil {
+		t.Fatalf("a config from an older hub with field 18: %v", err)
+	}
+	if !bytes.Contains(c.ProtoReflect().GetUnknown(), []byte("v26.11.9")) {
+		t.Fatal("field 18 is not kept as an unknown field")
 	}
 }

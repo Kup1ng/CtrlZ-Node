@@ -113,7 +113,6 @@ type snapshot struct {
 	version  uint64
 	probe    []string
 	addrs    []netip.Addr
-	fetch    string
 	configs  []*cfgRec
 	received time.Time
 }
@@ -278,7 +277,7 @@ func (m *Manager) Fragments() bool { return true }
 // Config takes each applied NodeConfig. It copies what it needs, returns at once and
 // is idempotent: the loop compares the snapshot with what it applied.
 func (m *Manager) Config(nc *hubv1.NodeConfig) {
-	s := &snapshot{version: nc.GetVersion(), fetch: nc.GetXrayFetchVersion(), received: m.opt.Now()}
+	s := &snapshot{version: nc.GetVersion(), received: m.opt.Now()}
 	s.probe = append(s.probe, nc.GetProbeUrls()...)
 	for _, b := range [][]byte{nc.GetDnsBindIp(), nc.GetDnsAdvertisedIp(), nc.GetProxyBindIp(), nc.GetProxyAdvertisedIp()} {
 		if a, ok := netip.AddrFromSlice(b); ok {

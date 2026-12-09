@@ -20,8 +20,8 @@ src_sum='h1:p2uoadP+ulClbJ9dn+QioF2SfBqRly6VoKJosHqwcRo='
 
 work=$(mktemp -d)
 base="https://github.com/XTLS/Xray-core/releases/download/$tag"
-curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$work/$asset" "$base/$asset"
-curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$work/$asset.dgst" "$base/$asset.dgst"
+curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-all-errors -o "$work/$asset" "$base/$asset"
+curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-all-errors -o "$work/$asset.dgst" "$base/$asset.dgst"
 echo "xray-check: fetched $asset ($(wc -c <"$work/$asset") bytes) and its .dgst"
 echo "$zip_sha256  $work/$asset" | sha256sum -c -
 if ! grep -qi "$zip_sha256" "$work/$asset.dgst"; then

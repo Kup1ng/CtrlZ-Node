@@ -327,3 +327,34 @@ func TestAnUnknownFieldNeverReachesAFileOrDNS(t *testing.T) {
 		t.Error("a loaded config still holds the key bytes")
 	}
 }
+
+// O13b: number 18 of NodeConfig was xray_fetch_version and is reserved. A hub from before the release still sends it, so it
+// reaches the node as an unknown field. The node neither acts on it (a bundle is fetched only for wanted_bundles) nor keeps
+// it: the stored config holds none of its bytes.
+func TestAnOldHubsXrayFetchVersionIsDroppedAtField18(t *testing.T) {
+	tag := []byte("v26.11.9")
+	raw, err := proto.Marshal(cfg(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = protowire.AppendTag(raw, 18, protowire.BytesType)
+	raw = protowire.AppendBytes(raw, tag)
+	c := &hubv1.NodeConfig{}
+	if err := proto.Unmarshal(raw, c); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(c.ProtoReflect().GetUnknown(), tag) {
+		t.Fatal("field 18 did not arrive as an unknown field: the number is not reserved")
+	}
+	dir := t.TempDir()
+	if err := nodecfg.New(dir, nil).Save(c); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "current"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(b, tag) {
+		t.Error("config/current holds the release of a removed field")
+	}
+}

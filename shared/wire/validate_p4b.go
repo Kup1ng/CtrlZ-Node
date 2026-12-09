@@ -152,10 +152,8 @@ func validateNodeConfigP4b(c *hubv1.NodeConfig) error {
 			return bad(reason.BadSection, w, "probe_url is not an http(s) URL with a plain host")
 		}
 	}
-	for _, v := range []string{c.XraySchemaVersion, c.XrayFetchVersion} {
-		if v != "" && !xrayschema.ValidReleaseTag(v) {
-			return bad(reason.BadSection, w, "an xray release tag is not v<major>.<minor>.<patch>")
-		}
+	if v := c.XraySchemaVersion; v != "" && !xrayschema.ValidReleaseTag(v) {
+		return bad(reason.BadSection, w, "an xray release tag is not v<major>.<minor>.<patch>")
 	}
 	if len(c.BlockRootEpoch) != 0 {
 		if err := lenIs(w, "block_root_epoch", c.BlockRootEpoch, 8); err != nil {

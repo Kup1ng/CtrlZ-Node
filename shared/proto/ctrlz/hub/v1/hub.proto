@@ -456,7 +456,11 @@ message NodeConfig {
   // P4b additions (p4b-proxy 3.4). Unspecified grant_width reads as exact.
   GrantWidth grant_width = 16;
   repeated string probe_urls = 17; // 0 to 2
-  string xray_fetch_version = 18;
+  // 18 was xray_fetch_version, the admin's one-release fetch order. wanted_bundles (24, p6-ops 7.1)
+  // carries it now, so the field is gone and its number reserved (O13b). A hub from before this
+  // release may still send it: a node reads it as an unknown field and ignores it.
+  reserved 18;
+  reserved "xray_fetch_version";
   bytes block_root_epoch = 19; // empty or 8 bytes
   // D82 (contract 5.2b): the node's third address, free Plain DNS only. Both
   // empty when the node has none, both set otherwise.
@@ -466,7 +470,7 @@ message NodeConfig {
   // for these two, which D82 took first, so they follow P7's number.
   // root_chain is the marshalled Envelopes of the newest 16 root versions from 2 up (p6-ops 4.2).
   repeated bytes root_chain = 23;
-  // wanted_bundles replaces xray_fetch_version (p6-ops 7.1); O13b reserves 18 afterwards.
+  // wanted_bundles replaced xray_fetch_version (p6-ops 7.1); its number 18 is reserved above.
   repeated WantedBundle wanted_bundles = 24;
 }
 

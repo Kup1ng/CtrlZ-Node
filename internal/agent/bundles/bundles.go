@@ -1,7 +1,7 @@
 // Package bundles is how the agent fetches the signed bundles the hub wants this node to hold
 // (p6-ops 7.1, 7.2): `geoip`, `dnsroot`, `node`, `xray`, `unbound` and `os_debs`. It replaces the
-// fetch of one Xray release by `xray_fetch_version` (D92) and generalises what bundledl does for
-// a node bundle.
+// fetch of one Xray release that P4b ordered through NodeConfig field 18 (D92; the field is
+// reserved since O13b) and generalises what bundledl does for a node bundle.
 //
 // The agent only downloads and verifies (R16). Nothing here installs a binary: the root-owned
 // `ctrlz-node upgrade ...` copies the files again and verifies them again before it trusts a

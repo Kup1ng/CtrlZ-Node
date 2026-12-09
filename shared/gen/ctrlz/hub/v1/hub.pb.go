@@ -3207,10 +3207,9 @@ type NodeConfig struct {
 	XraySchemaVersion string                 `protobuf:"bytes,14,opt,name=xray_schema_version,json=xraySchemaVersion,proto3" json:"xray_schema_version,omitempty"`
 	XrayConfigs       []*XrayConfig          `protobuf:"bytes,15,rep,name=xray_configs,json=xrayConfigs,proto3" json:"xray_configs,omitempty"`
 	// P4b additions (p4b-proxy 3.4). Unspecified grant_width reads as exact.
-	GrantWidth       GrantWidth `protobuf:"varint,16,opt,name=grant_width,json=grantWidth,proto3,enum=ctrlz.hub.v1.GrantWidth" json:"grant_width,omitempty"`
-	ProbeUrls        []string   `protobuf:"bytes,17,rep,name=probe_urls,json=probeUrls,proto3" json:"probe_urls,omitempty"` // 0 to 2
-	XrayFetchVersion string     `protobuf:"bytes,18,opt,name=xray_fetch_version,json=xrayFetchVersion,proto3" json:"xray_fetch_version,omitempty"`
-	BlockRootEpoch   []byte     `protobuf:"bytes,19,opt,name=block_root_epoch,json=blockRootEpoch,proto3" json:"block_root_epoch,omitempty"` // empty or 8 bytes
+	GrantWidth     GrantWidth `protobuf:"varint,16,opt,name=grant_width,json=grantWidth,proto3,enum=ctrlz.hub.v1.GrantWidth" json:"grant_width,omitempty"`
+	ProbeUrls      []string   `protobuf:"bytes,17,rep,name=probe_urls,json=probeUrls,proto3" json:"probe_urls,omitempty"`                  // 0 to 2
+	BlockRootEpoch []byte     `protobuf:"bytes,19,opt,name=block_root_epoch,json=blockRootEpoch,proto3" json:"block_root_epoch,omitempty"` // empty or 8 bytes
 	// D82 (contract 5.2b): the node's third address, free Plain DNS only. Both
 	// empty when the node has none, both set otherwise.
 	FreeBindIp       []byte `protobuf:"bytes,20,opt,name=free_bind_ip,json=freeBindIp,proto3" json:"free_bind_ip,omitempty"`
@@ -3219,7 +3218,7 @@ type NodeConfig struct {
 	// for these two, which D82 took first, so they follow P7's number.
 	// root_chain is the marshalled Envelopes of the newest 16 root versions from 2 up (p6-ops 4.2).
 	RootChain [][]byte `protobuf:"bytes,23,rep,name=root_chain,json=rootChain,proto3" json:"root_chain,omitempty"`
-	// wanted_bundles replaces xray_fetch_version (p6-ops 7.1); O13b reserves 18 afterwards.
+	// wanted_bundles replaced xray_fetch_version (p6-ops 7.1); its number 18 is reserved above.
 	WantedBundles []*WantedBundle `protobuf:"bytes,24,rep,name=wanted_bundles,json=wantedBundles,proto3" json:"wanted_bundles,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -3365,13 +3364,6 @@ func (x *NodeConfig) GetProbeUrls() []string {
 		return x.ProbeUrls
 	}
 	return nil
-}
-
-func (x *NodeConfig) GetXrayFetchVersion() string {
-	if x != nil {
-		return x.XrayFetchVersion
-	}
-	return ""
 }
 
 func (x *NodeConfig) GetBlockRootEpoch() []byte {
@@ -4379,7 +4371,7 @@ const file_ctrlz_hub_v1_hub_proto_rawDesc = "" +
 	"expires_at\x18\x04 \x01(\x03R\texpiresAt\"\x1e\n" +
 	"\n" +
 	"ServerTime\x12\x10\n" +
-	"\x03now\x18\x01 \x01(\x03R\x03now\"\xe0\a\n" +
+	"\x03now\x18\x01 \x01(\x03R\x03now\"\xcc\a\n" +
 	"\n" +
 	"NodeConfig\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\x04R\aversion\x12\x1e\n" +
@@ -4400,15 +4392,14 @@ const file_ctrlz_hub_v1_hub_proto_rawDesc = "" +
 	"\vgrant_width\x18\x10 \x01(\x0e2\x18.ctrlz.hub.v1.GrantWidthR\n" +
 	"grantWidth\x12\x1d\n" +
 	"\n" +
-	"probe_urls\x18\x11 \x03(\tR\tprobeUrls\x12,\n" +
-	"\x12xray_fetch_version\x18\x12 \x01(\tR\x10xrayFetchVersion\x12(\n" +
+	"probe_urls\x18\x11 \x03(\tR\tprobeUrls\x12(\n" +
 	"\x10block_root_epoch\x18\x13 \x01(\fR\x0eblockRootEpoch\x12 \n" +
 	"\ffree_bind_ip\x18\x14 \x01(\fR\n" +
 	"freeBindIp\x12,\n" +
 	"\x12free_advertised_ip\x18\x15 \x01(\fR\x10freeAdvertisedIp\x12\x1d\n" +
 	"\n" +
 	"root_chain\x18\x17 \x03(\fR\trootChain\x12A\n" +
-	"\x0ewanted_bundles\x18\x18 \x03(\v2\x1a.ctrlz.hub.v1.WantedBundleR\rwantedBundlesJ\x04\b\f\x10\rR\tproof_key\"\xad\x02\n" +
+	"\x0ewanted_bundles\x18\x18 \x03(\v2\x1a.ctrlz.hub.v1.WantedBundleR\rwantedBundlesJ\x04\b\f\x10\rJ\x04\b\x12\x10\x13R\tproof_keyR\x12xray_fetch_version\"\xad\x02\n" +
 	"\bUpstream\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\fR\x02id\x121\n" +
 	"\x04kind\x18\x02 \x01(\x0e2\x1d.ctrlz.common.v1.UpstreamKindR\x04kind\x12\x18\n" +
