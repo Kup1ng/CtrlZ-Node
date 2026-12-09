@@ -842,7 +842,13 @@ func (m *Manager) putBack(ctx context.Context) bool {
 					// crash-marked hash, so it would not do it.
 					m.owe(r.ID, rr.Hash, r.Hash)
 					if wantedHash != "" {
-						m.setStatus(r.ID, kPending, why, wantedHash)
+						// Nothing runs for the config now, so an edit that was already refused
+						// shows refused with its own text, not last_good; the others wait (XD r3-2).
+						if e := m.ownRefusal(r.ID, wantedHash); e != "" {
+							m.setStatus(r.ID, kRefused, e, wantedHash)
+						} else {
+							m.setStatus(r.ID, kPending, why, wantedHash)
+						}
 					}
 				}
 				continue
@@ -850,8 +856,10 @@ func (m *Manager) putBack(ctx context.Context) bool {
 			why = refusal
 			m.dropRefusedGood(r.ID, refusal)
 		}
-		if wantedHash != "" && m.ownRefusal(r.ID, wantedHash) == "" {
-			m.setStatus(r.ID, kRefused, why, wantedHash)
+		if wantedHash != "" {
+			// Nothing runs for the config: refused, with the edit's own text when it has one
+			// (also when it was stamped last_good while an older generation ran, XD r3-2).
+			m.setStatus(r.ID, kRefused, m.refusedWith(r.ID, wantedHash, why), wantedHash)
 		}
 	}
 	if !changed {
@@ -998,11 +1006,11 @@ const (
 func (m *Manager) testRestored(ctx context.Context, r runRec, hash string) restoreVerdict {
 	// An edit that was already refused keeps its own text: the good fragment's refusal says
 	// nothing about it and would hide what the admin has to fix (XD r2-1).
-	stamp := hash != "" && m.ownRefusal(r.ID, hash) == ""
+	stamp := hash != ""
 	cfg, err := slotConfig(m.base(m.st.Slot), []runRec{r})
 	if err != nil {
 		if stamp {
-			m.setStatus(r.ID, kRefused, "the fragment could not be rendered", hash)
+			m.setStatus(r.ID, kRefused, m.refusedWith(r.ID, hash, "the fragment could not be rendered"), hash)
 		}
 		return restoreRefused
 	}
@@ -1022,7 +1030,7 @@ func (m *Manager) testRestored(ctx context.Context, r runRec, hash string) resto
 		m.deleteGood(r.ID)
 	}
 	if stamp {
-		m.setStatus(r.ID, kRefused, errText(err, r.Frag), hash)
+		m.setStatus(r.ID, kRefused, m.refusedWith(r.ID, hash, errText(err, r.Frag)), hash)
 	}
 	return restoreRefused
 }
@@ -1070,19 +1078,45 @@ func (m *Manager) judgedWanted(id string, c *cfgRec, failed string) bool {
 	if failed != "" && failed == c.hash {
 		return true
 	}
+	return m.verdictOn(id, c) != nil
+}
+
+// verdictOn is the verdict that stands on the wanted fragment c: a status for this very
+// fragment that says refused or last_good and is not marked to be tried again. A verdict holds
+// for the fragment together with its accepted list, as waitsForAdmin reads it: one given under
+// an earlier list says nothing about the list the admin has set since, so it is not returned
+// (XD r3-1, r3-3). last_good counts as much as refused: refuse and trialCrashed stamp it on an
+// edit that was refused while an older generation ran, which is where a third end finds it
+// (XD r3-2).
+func (m *Manager) verdictOn(id string, c *cfgRec) *cfgStatus {
 	s := m.status[id]
-	return s != nil && s.hash == c.hash && s.kind == kRefused && s.retryAt.IsZero()
+	if s == nil || s.hash != c.hash || s.acc != c.acc || (s.kind != kRefused && s.kind != kLastGood) || !s.retryAt.IsZero() {
+		return nil
+	}
+	return s
 }
 
 // ownRefusal is the text of an edit that was already refused (a verdict that stays until the
-// fragment changes), or "" when the status of the hash is anything else. A restore that
-// follows must not write the good fragment's text over it (XD r2-1).
+// fragment or its accepted list changes), or "" when the wanted fragment has none. A restore
+// that follows must not write the good fragment's text over it (XD r2-1).
 func (m *Manager) ownRefusal(id, hash string) string {
-	s := m.status[id]
-	if s == nil || s.hash != hash || s.kind != kRefused || !s.retryAt.IsZero() {
+	c := m.wanted[id]
+	if c == nil || c.hash != hash {
 		return ""
 	}
-	return s.err
+	if s := m.verdictOn(id, c); s != nil {
+		return s.err
+	}
+	return ""
+}
+
+// refusedWith is the text a config that ends with nothing running shows for the wanted hash:
+// the edit's own refusal when it has one, else fallback (the good fragment's refusal).
+func (m *Manager) refusedWith(id, hash, fallback string) string {
+	if e := m.ownRefusal(id, hash); e != "" {
+		return e
+	}
+	return fallback
 }
 
 // restoreWhy is the text a restored good fragment shows for the wanted hash: the edit's own
@@ -1172,8 +1206,8 @@ func (m *Manager) retestRestored(ctx context.Context) {
 		if refusal != "" {
 			m.forgive(id)
 			m.dropRefusedGood(id, refusal)
-			if judged && m.ownRefusal(id, c.hash) == "" {
-				m.setStatus(id, kRefused, refusal, c.hash)
+			if judged {
+				m.setStatus(id, kRefused, m.refusedWith(id, c.hash, refusal), c.hash)
 			}
 			_ = m.saveState()
 			continue

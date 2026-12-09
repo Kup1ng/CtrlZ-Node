@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
 	"github.com/Kup1ng/CtrlZ-Node/internal/xrayrun"
+	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
 	"github.com/Kup1ng/CtrlZ-Shared/xrayschema"
 )
 
@@ -273,4 +275,99 @@ func TestRefusalOfTheGoodFragmentKeepsTheTextOfARefusedEdit(t *testing.T) {
 			t.Errorf("status %+v, want the edit's own refusal", s)
 		}
 	})
+}
+
+// Tests of round 3 of the review of package XD.
+
+// XD r3-1, r3-3: a verdict holds for the fragment together with its accepted list. An edit
+// refused under one list and then changed only in its list is not judged by the old refusal:
+// the restore of the good fragment stamps nothing on it and reconcile tries it.
+func TestAcceptedListChangeWhileARestoreIsOwedIsNotJudgedByTheOldRefusal(t *testing.T) {
+	for _, kind := range []hubv1.XrayConfigStateKind{kRefused, kLastGood} {
+		for _, silentFirst := range []bool{false, true} {
+			name := kind.String()
+			if silentFirst {
+				name += " after a pass with no verdict"
+			}
+			t.Run(name, func(t *testing.T) {
+				r := owedRig(t)
+				c := r.m.wanted[hexID(1)]
+				r.m.setStatus(hexID(1), kind, "unknown field", c.hash)
+				r.m.st.RestoreFailed[hexID(1)] = "another"
+				c.acc = accKey([]string{"streamSettings.newKey"}) // the admin's remedy
+				if silentFirst {
+					r.setTestAnswer(func() error { return &CtlError{Exit: xrayrun.CtlNotJudged, Text: "no answer"} })
+					r.m.retestRestored(t.Context())
+				}
+				r.setTestAnswer(nil)
+				r.m.retestRestored(t.Context())
+				if r.m.running(hexID(1)) == nil {
+					t.Fatal("the good fragment was not put back")
+				}
+				if r.m.waitsForAdmin(c) {
+					t.Errorf("the refusal given under the old accepted list stands on the new one: %+v", r.m.status[hexID(1)])
+				}
+			})
+		}
+	}
+}
+
+// XD r3-2: an edit refused while an older generation ran is stamped last_good. When a third
+// end then leaves the config with nothing running, it shows refused with the edit's own text,
+// not a last_good that is not in use.
+func TestThirdEndShowsARefusedEditRefusedWhenNothingRuns(t *testing.T) {
+	refuseEdit := func(c sock.CtlRun) error {
+		if bytes.Contains(c.Stdin, []byte("198.51.100.9")) {
+			return &CtlError{Exit: 23, Text: "unknown field in the edit"}
+		}
+		return nil
+	}
+	cases := map[string]func(c sock.CtlRun) error{
+		"binary refuses the good": func(c sock.CtlRun) error {
+			if bytes.Contains(c.Stdin, []byte("198.51.100.7")) {
+				return &CtlError{Exit: 23, Text: "failed to load config: old spelling"}
+			}
+			return refuseEdit(c)
+		},
+		"ctl gives no verdict, then refuses the good": nil,
+	}
+	for name, goodAnswer := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+			editedConfigRunning(t, r)
+			r.ctl.mu.Lock()
+			r.ctl.onCall = func(c sock.CtlRun) error {
+				if c.Op != sock.OpTest {
+					return nil
+				}
+				if goodAnswer == nil && bytes.Contains(c.Stdin, []byte("198.51.100.7")) {
+					return &CtlError{Exit: xrayrun.CtlNotJudged, Text: "no answer"}
+				}
+				if goodAnswer != nil {
+					return goodAnswer(c)
+				}
+				return refuseEdit(c)
+			}
+			r.ctl.mu.Unlock()
+			r.config(xc(1, 7, 1, vless("198.51.100.9")))
+			r.waitState(1, kLastGood)
+			for i := 0; i < 3; i++ {
+				time.Sleep(60 * time.Millisecond)
+				r.units.crashSeen(r.activeSlot(), "signal", 0)
+			}
+			r.eventually("nothing runs for the config", func() bool { return r.runningRec(hexID(1)) == nil })
+			r.waitState(1, kRefused)
+			if _, e := r.stateOf(1); !strings.Contains(e, "unknown field in the edit") {
+				t.Errorf("error %q, want the edit's own refusal", e)
+			}
+			if goodAnswer == nil {
+				// The ctl now judges the good fragment too, and refuses it.
+				r.setTestAnswer(func() error { return &CtlError{Exit: 23, Text: "failed to load config: old spelling"} })
+				r.eventually("the debt is gone", func() bool { return len(r.persisted().Restore) == 0 })
+				if k, e := r.stateOf(1); k != kRefused || !strings.Contains(e, "unknown field in the edit") {
+					t.Errorf("state %v error %q, want the edit's own refusal", k, e)
+				}
+			}
+		})
+	}
 }
