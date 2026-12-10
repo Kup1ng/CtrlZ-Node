@@ -1,0 +1,215 @@
+package dns
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"runtime"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/miekg/dns"
+
+	"github.com/Kup1ng/CtrlZ-Shared/names"
+
+	"github.com/Kup1ng/CtrlZ-Node/internal/dns/cookie"
+	"github.com/Kup1ng/CtrlZ-Node/internal/dns/limits"
+	"github.com/Kup1ng/CtrlZ-Node/internal/dns/listen"
+)
+
+// plainServer starts the Plain listeners (UDP and TCP) over the real handler on
+// loopback, the way the node runs them, with the default limits. It is the
+// smallest set that holds every layer a Plain query crosses: accept, the
+// connection limits, framing, the step-1 gate, the handler and the reply.
+func plainServer(tb testing.TB, w *world) listen.Ports {
+	tb.Helper()
+	jar, err := cookie.New()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	exm := limits.NewExemption()
+	exm.SetZones([]names.Name{names.MustString(testZone)})
+	set, err := limits.NewSet(limits.Default())
+	if err != nil {
+		tb.Fatal(err)
+	}
+	ports := allocPorts(tb)
+	srv, err := listen.Start(context.Background(), listen.Config{
+		Bind: netip.MustParseAddr("127.0.0.1"), Ports: ports, Handler: w.h, Limits: set, Exempt: exm, Cookies: jar,
+		Verify: w.h.Verify(), Transports: []listen.Transport{listen.UDP, listen.TCP},
+	})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(srv.Close)
+	return ports
+}
+
+// BenchmarkPlainTCPQuery is T-374's finding in a form that needs no server: one
+// Plain TCP query from a claim address, over connections that stay open, through
+// the real listener and handler. The profile of this benchmark is what told where
+// the 206 percent of a core went; run it with -cpuprofile and read it with go tool pprof.
+func BenchmarkPlainTCPQuery(b *testing.B) {
+	w := newWorld(b)
+	ports := plainServer(b, w)
+	addr := net.JoinHostPort("127.0.0.1", itoa(int(ports.DNS)))
+	q := mkq("www.example.com", dns.TypeA, qopt{})
+	wire, _ := q.Pack()
+	frame := append([]byte{byte(len(wire) >> 8), byte(len(wire))}, wire...)
+	b.ReportAllocs()
+	b.ResetTimer()
+	var wg sync.WaitGroup
+	conns := 4
+	per := b.N/conns + 1
+	for i := 0; i < conns; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := local("127.0.0."+itoa(int(epB))).Dial("tcp", addr)
+			if err != nil {
+				b.Error(err)
+				return
+			}
+			defer c.Close()
+			buf := make([]byte, 4096)
+			for n := 0; n < per; n++ {
+				_ = c.SetDeadline(time.Now().Add(4 * time.Second))
+				if _, err := c.Write(frame); err != nil {
+					b.Error(err)
+					return
+				}
+				if _, err := readN(c, buf[:2]); err != nil {
+					b.Error(err)
+					return
+				}
+				if _, err := readN(c, buf[:int(buf[0])<<8|int(buf[1])]); err != nil {
+					b.Error(err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func readN(c net.Conn, p []byte) (int, error) {
+	for n := 0; n < len(p); {
+		m, err := c.Read(p[n:])
+		if err != nil {
+			return n, err
+		}
+		n += m
+	}
+	return len(p), nil
+}
+
+// BenchmarkPlainTCPQueryNewConn is the same query on a new connection each time,
+// the shape of a client that does not keep its connection (and of a burst of
+// resolvers that each ask once), where the cost of a connection is paid per query.
+func BenchmarkPlainTCPQueryNewConn(b *testing.B) {
+	w := newWorld(b)
+	ports := plainServer(b, w)
+	addr := net.JoinHostPort("127.0.0.1", itoa(int(ports.DNS)))
+	q := mkq("www.example.com", dns.TypeA, qopt{})
+	wire, _ := q.Pack()
+	frame := append([]byte{byte(len(wire) >> 8), byte(len(wire))}, wire...)
+	b.ReportAllocs()
+	b.ResetTimer()
+	var wg sync.WaitGroup
+	workers := 4
+	per := b.N/workers + 1
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, 4096)
+			for n := 0; n < per; n++ {
+				c, err := net.DialTimeout("tcp", addr, 3*time.Second)
+				if err != nil {
+					b.Error(err)
+					return
+				}
+				_ = c.SetDeadline(time.Now().Add(4 * time.Second))
+				if _, err := c.Write(frame); err != nil {
+					b.Error(err)
+					return
+				}
+				if _, err := readN(c, buf[:2]); err != nil {
+					b.Error(err)
+					return
+				}
+				if _, err := readN(c, buf[:int(buf[0])<<8|int(buf[1])]); err != nil {
+					b.Error(err)
+					return
+				}
+				_ = c.Close()
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// The query path of an identified query served from the cache has a ceiling on what it
+// allocates. The server run of T-374 found the dns process using about 50 times the CPU
+// that 2000 queries a second should cost, and the profile of the path on a bench shows
+// an allocation-bound cost (the collector's assists and the zeroing of what is
+// allocated), so bytes and allocations per query are what the next change must not
+// raise. The numbers are the measured cost (33 allocations, 9.3 KiB, on 2026-12-10)
+// with a margin of a third; the 5 KiB of them that are the evaluator's name context
+// (shared/policy newName, twice a query) are the first thing a smaller number should
+// take back.
+func TestIdentifiedCacheHitAllocationCeiling(t *testing.T) {
+	const maxAllocs, maxBytes = 45, 12 << 10
+	w := newWorld(t)
+	req := &listen.Request{Msg: mkq("www.example.com", dns.TypeA, qopt{}), Transport: listen.DoT, Source: netip.MustParseAddrPort("127.0.0.1:5000"), Validated: true, SNI: rid(epB) + "." + testZone}
+	ctx := context.Background()
+	if r := w.h.ServeDNS(ctx, req); r.Msg == nil {
+		t.Fatal("no reply")
+	}
+	allocs := testing.AllocsPerRun(200, func() { w.h.ServeDNS(ctx, req) })
+	if allocs > maxAllocs {
+		t.Errorf("%.0f allocations a query, ceiling %d", allocs, maxAllocs)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	const n = 200
+	for i := 0; i < n; i++ {
+		w.h.ServeDNS(ctx, req)
+	}
+	runtime.ReadMemStats(&after)
+	if per := (after.TotalAlloc - before.TotalAlloc) / n; per > maxBytes {
+		t.Errorf("%d bytes allocated a query, ceiling %d", per, maxBytes)
+	}
+}
+
+// An identified query with RD=0 is no probe of the shared cache: the node does not
+// serve the cache alone for it, a miss is resolved as for RD=1, so the answer is the
+// same whether another tenant asked for the name before or not (the shared cache
+// is visible to a tenant by time alone, which an RD=1 query has too). The free path
+// refuses RD=0 outright (SC 5.2a point 2); this pins the identified one.
+func TestIdentifiedRD0IsNoCacheOracle(t *testing.T) {
+	w := newWorld(t)
+	ask := func(ep byte, rd bool) *dns.Msg {
+		m := mkq("rd0-oracle.example.com", dns.TypeA, qopt{})
+		m.RecursionDesired = rd
+		r := w.callMsg(qopt{t: listen.DoT, sni: rid(ep) + "." + testZone}, m)
+		if r.Msg == nil {
+			t.Fatal("no reply")
+		}
+		return r.Msg
+	}
+	// An Endpoint asks RD=0 for a name nobody has asked: it is resolved, not answered empty.
+	cold := ask(epB, false)
+	if w.back.hitCount("rd0-oracle.example.com", dns.TypeA) != 1 {
+		t.Fatal("an identified RD=0 miss was not resolved")
+	}
+	if len(cold.Answer) == 0 {
+		t.Fatalf("an identified RD=0 miss got an empty answer, which would tell a miss from a hit: %v", cold)
+	}
+	// The same Endpoint asks RD=1: a hit, with the answer the RD=0 query got.
+	warm := ask(epB, true)
+	if w.back.hitCount("rd0-oracle.example.com", dns.TypeA) != 1 || len(warm.Answer) != len(cold.Answer) {
+		t.Fatalf("the answers of a miss and a hit differ: %v / %v", cold, warm)
+	}
+}

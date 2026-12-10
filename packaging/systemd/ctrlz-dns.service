@@ -1,0 +1,60 @@
+# The DNS query path (p4-nodes 7.1). It binds the DNS ports and nothing else
+# needs privilege; it writes to disk only the sealed analytics spool files (the cookie secret
+# is never stored).
+[Unit]
+Description=Ctrl Z DNS node (query path)
+After=network-online.target ctrlz-agent.service
+Wants=network-online.target
+# No Requires= on the agent: with the agent down, dns keeps serving its last image
+# and takes the free path as off (7.1, 7.2). The agent also restarts this unit when
+# a NodeConfig changes the bind address, so start order is never relied on.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=ctrlz-dns
+# Group ctrlz is what reaches /run/ctrlz/agent.sock and the group-readable image.
+Group=ctrlz
+ExecStart=/usr/local/bin/ctrlz-node dns
+Restart=always
+RestartSec=2s
+LimitCORE=0
+LimitNOFILE=262144
+# Last to go under memory pressure (5.4): the proxy and the slots go first.
+OOMScoreAdjust=-500
+# A ceiling for the process and a soft limit below it for the Go collector, so that a
+# heap that grows (a large catalogue, many Endpoints, the 512 MiB answer cache and its
+# per-entry overhead) makes the collector work harder before the kernel kills the unit.
+# The pair is provisional (D31) until T-374 measures a node under load: the ceiling is
+# twice the proxy's, since dns holds the caches, and the soft limit leaves a gigabyte
+# for stacks, buffers and the mapped files that the collector does not count.
+MemoryMax=4G
+Environment=GOMEMLIMIT=3GiB
+# proxy.sock is served here (p4b-proxy 2.1, 5.1); the directory is made by tmpfiles.d. The
+# analytics spool (p5-analytics 4.4) is the other: dns adds sealed files to these two
+# directories and nowhere else; the agent owns them and the rest of the tree.
+ReadWritePaths=/run/ctrlz-link /var/lib/ctrlz/spool/log /var/lib/ctrlz/spool/cnt
+
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+UMask=0077
+# Output is the journal's, and the node writes no query name there (SC 5.2a).
+
+[Install]
+WantedBy=multi-user.target
