@@ -580,12 +580,14 @@ func (m *Manager) removeConfigKeeping(ctx context.Context, id string, keepGood b
 	// The address leaves the list before the handlers go (7.5): the ctl calls below take time, and until dns
 	// has the new list it would still route to a listener that is closing. step() publishes only after the
 	// whole reconcile, so the list named the removed config for a while after its port was closed.
+	// The older generations and the draining slot leave state first, so draining[] does not name them either.
+	old := m.takeOutOfOld(id)
 	m.publish()
 	if m.removeHandlers(ctx, m.st.Slot, m.version, rec) {
 		// The handler may still be live with its credential: a rebuild leaves it behind.
 		m.queueRebuild(rbAPI, "")
 	}
-	m.removeFromOld(ctx, id)
+	m.finishOld(ctx, old)
 	_ = m.saveState()
 }
 
@@ -610,45 +612,72 @@ func (m *Manager) onlyInOldSlots() []string {
 	return ids
 }
 
-// removeFromOld takes a config out of the older generations and the draining slot. A
-// stateful one cannot be taken out of a live process (`rmo` leaves its device or
-// session up), so the draining slot that holds it ends at once, as the removal of a
-// stateful config does (7.5 step 5).
-func (m *Manager) removeFromOld(ctx context.Context, id string) {
+// oldHold is what takeOutOfOld detached: the handlers still to remove from the older
+// generations and the draining slot, and whether the draining slot carried a stateful copy.
+type oldHold struct {
+	gens     []runRec // retired generations, in the active slot
+	drain    []runRec // stateless copies in the draining slot
+	stateful bool
+}
+
+// takeOutOfOld removes a config from the older generations and the draining slot in state
+// only, so that the next publish() no longer names its address in draining[]. The handlers
+// are removed afterwards by finishOld (7.5: the address leaves the list first, from every
+// slot, then the handlers go).
+func (m *Manager) takeOutOfOld(id string) (h oldHold) {
 	keep := m.st.Retired[:0]
 	for _, rt := range m.st.Retired {
 		if rt.Rec.ID == id {
-			m.removeHandlers(ctx, m.st.Slot, m.version, rt.Rec)
+			h.gens = append(h.gens, rt.Rec)
 			continue
 		}
 		keep = append(keep, rt)
 	}
 	m.st.Retired = keep
+	if d := m.st.Drain; d != nil {
+		keepD := d.Running[:0]
+		for _, dr := range d.Running {
+			if dr.ID == id {
+				if dr.Stateful {
+					h.stateful = true
+				} else {
+					h.drain = append(h.drain, dr)
+				}
+				continue
+			}
+			keepD = append(keepD, dr)
+		}
+		d.Running = keepD
+	}
+	return h
+}
+
+// finishOld removes the handlers takeOutOfOld detached. A stateful config cannot be taken
+// out of a live process (`rmo` leaves its device or session up), so the draining slot that
+// holds it ends at once, as the removal of a stateful config does (7.5 step 5).
+func (m *Manager) finishOld(ctx context.Context, h oldHold) {
+	for _, rec := range h.gens {
+		m.removeHandlers(ctx, m.st.Slot, m.version, rec)
+	}
 	d := m.st.Drain
 	if d == nil {
 		_ = m.saveState()
 		return
 	}
-	stateful := false
-	keepD := d.Running[:0]
-	for _, dr := range d.Running {
-		if dr.ID == id {
-			if dr.Stateful {
-				stateful = true
-			} else {
-				m.removeHandlers(ctx, d.Slot, d.Version, dr)
-			}
-			continue
-		}
-		keepD = append(keepD, dr)
+	for _, dr := range h.drain {
+		m.removeHandlers(ctx, d.Slot, d.Version, dr)
 	}
-	d.Running = keepD
-	if stateful {
+	if h.stateful {
 		m.endDrain(ctx)
 		return
 	}
 	_ = m.writeSlotFiles(d.Slot, d.Version, d.Running)
 	_ = m.saveState()
+}
+
+// removeFromOld takes a config out of the older generations and the draining slot.
+func (m *Manager) removeFromOld(ctx context.Context, id string) {
+	m.finishOld(ctx, m.takeOutOfOld(id))
 }
 
 // ---- supervision, 7.5 step 4 ---------------------------------------------------
