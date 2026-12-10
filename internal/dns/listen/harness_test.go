@@ -192,7 +192,7 @@ func (o *observed) closedOtherThan(t Transport, ok ...CloseReason) int {
 
 // fixture is one running server and what a test needs to reach it.
 type fixture struct {
-	t     *testing.T
+	t     testing.TB
 	srv   *Server
 	cfg   Config
 	bind  netip.Addr
@@ -235,7 +235,10 @@ func withVerify(v VerifyHandler) fixOpt     { return func(f *fixture) { f.cfg.Ve
 func withForceRetry() fixOpt                { return func(f *fixture) { f.cfg.ForceRetry = true } }
 func withHandler(h Handler) fixOpt          { return func(f *fixture) { f.cfg.Handler = h } }
 
-func newFixture(t *testing.T, opts ...fixOpt) *fixture {
+// withJar runs the server on a cookie jar of the test's own, to age a cookie.
+func withJar(j *cookie.Jar) fixOpt { return func(f *fixture) { f.jar, f.cfg.Cookies = j, j } }
+
+func newFixture(t testing.TB, opts ...fixOpt) *fixture {
 	t.Helper()
 	cert, pool := testCert(t)
 	f := &fixture{t: t, pool: pool, stub: NewStub(), obs: newObserved(), bind: netip.MustParseAddr("127.0.0.1")}
@@ -365,6 +368,63 @@ func (f *fixture) mustDial(t Transport) qclient {
 func ask(c qclient, name string, qt uint16) (*dns.Msg, error) { return c.exchange(mkq(name, qt)) }
 
 // ---- UDP
+
+// serverCookie asks the UDP listener, with an exempt query, for a server cookie for
+// this source and returns the whole COOKIE value (client and server, hex). An exempt
+// query is counted by no limit, so a test can fetch a cookie without touching any
+// bucket it is about to measure.
+func (f *fixture) serverCookie(client string) string {
+	f.t.Helper()
+	m := exemptQueries()[0]
+	setCookie(m, client)
+	r, _, err := (&dns.Client{Net: "udp", Timeout: 2 * time.Second}).Exchange(m, f.addr(UDP))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if o := r.IsEdns0(); o != nil {
+		for _, x := range o.Option {
+			if c, ok := x.(*dns.EDNS0_COOKIE); ok && len(c.Cookie) == 48 {
+				return c.Cookie
+			}
+		}
+	}
+	f.t.Fatalf("no server cookie in the reply to a client cookie: %v", r)
+	return ""
+}
+
+// setCookie puts a COOKIE option (hex, client part first) into q, replacing one it has.
+func setCookie(q *dns.Msg, value string) {
+	o := q.IsEdns0()
+	if o == nil {
+		q.SetEdns0(1232, false)
+		o = q.IsEdns0()
+	}
+	kept := o.Option[:0:0]
+	for _, x := range o.Option {
+		if _, ok := x.(*dns.EDNS0_COOKIE); !ok {
+			kept = append(kept, x)
+		}
+	}
+	o.Option = append(kept, &dns.EDNS0_COOKIE{Code: dns.EDNS0COOKIE, Cookie: value})
+}
+
+// cookieClient sends the same COOKIE option on every query, as a resolver that keeps
+// the cookie of its last reply does.
+type cookieClient struct {
+	qclient
+	value string
+}
+
+func (c *cookieClient) exchange(m *dns.Msg) (*dns.Msg, error) {
+	setCookie(m, c.value)
+	return c.qclient.exchange(m)
+}
+
+// cookied wraps a UDP client so that every query carries a server cookie the node made
+// for this source a moment ago.
+func (f *fixture) cookied(c qclient) qclient {
+	return &cookieClient{qclient: c, value: f.serverCookie("0102030405060708")}
+}
 
 type udpClient struct {
 	addr    string

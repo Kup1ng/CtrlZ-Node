@@ -56,10 +56,16 @@ func (c *core) exempt(m *dns.Msg) bool {
 // what a stopped query gets. An exempt query is never given to a limit, so no
 // limit can count, drop, truncate or change the answer of it.
 func (c *core) gate(exempt bool, src netip.Addr) limits.Answer {
+	return c.gateProof(exempt, src, false)
+}
+
+// gateProof is gate for a query whose source the node may have proof of (a valid
+// server cookie on Plain UDP), which meets the limits of its own class (7.5).
+func (c *core) gateProof(exempt bool, src netip.Addr, proven bool) limits.Answer {
 	if exempt {
 		return limits.AnswerNone
 	}
-	ans := c.cfg.Limits.Query(c.t, src)
+	ans := c.cfg.Limits.QueryProof(c.t, src, proven)
 	if ans != limits.AnswerNone && c.cfg.Observer.Stopped != nil {
 		c.cfg.Observer.Stopped(c.t)
 	}
@@ -122,14 +128,34 @@ func (c *core) answerCookie(reply *dns.Msg, p cookie.Parsed, src netip.Addr) {
 	}
 }
 
-// parseCookie reads the cookie of a Plain DNS query and says whether it proves
-// the source (a server cookie this node made for this address).
-func (c *core) parseCookie(m *dns.Msg, src netip.Addr) (cookie.Parsed, bool) {
+// clientCookie reads the cookie option of a query without checking its server cookie,
+// for the reply to carry a fresh one. It is the path of TCP, where the handshake proves
+// the source and a check would cost HMACs for nothing.
+func (c *core) clientCookie(m *dns.Msg) cookie.Parsed {
 	if c.cfg.Cookies == nil {
-		return cookie.Parsed{}, false
+		return cookie.Parsed{}
 	}
-	p := cookie.Parse(m)
-	return p, p.Present && len(p.Server) > 0 && c.cfg.Cookies.Verify(p.Client, p.Server, src)
+	return cookie.Parse(m)
+}
+
+// parseCookie reads the cookie of a Plain DNS query. validated says the source is
+// proven by a server cookie this node made for this address in the last hour (the
+// flag of L14 and 7.6). fresh says the cookie is also recent (cookie.ProofMaxAge),
+// and only a fresh one opens the larger buckets of the query limits (7.5): a
+// cookie replayed from earlier in the hour proves no more than a guess. The hour-long
+// validated flag is also what the free path and the grant table read (Request.Validated),
+// so a replayed cookie still takes the validated shares and the response-limit exemption
+// there, bounded by the step-1 limit of the unproven bucket.
+func (c *core) parseCookie(m *dns.Msg, src netip.Addr) (p cookie.Parsed, validated, fresh bool) {
+	if c.cfg.Cookies == nil {
+		return cookie.Parsed{}, false, false
+	}
+	p = cookie.Parse(m)
+	if !p.Present || len(p.Server) == 0 {
+		return p, false, false
+	}
+	validated, fresh = c.cfg.Cookies.Check(p.Client, p.Server, src)
+	return p, validated, fresh
 }
 
 func (c *core) closed(why CloseReason) {

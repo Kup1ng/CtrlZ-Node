@@ -97,7 +97,18 @@ func (h *Handler) identify(req *listen.Request, set *Settings, sv *Serving, now 
 		return ident{st: sv.endpoint(ep), client: host.Client, rid: host.RID, ridHash: identity.RIDHash(host.RID)}
 	}
 
-	// Plain DNS: the longest claim prefix that holds the source.
+	// Plain DNS. The address of a node of the pair table never has an identity, whatever
+	// claim holds it: the hop guard of SC 5.2a (b) runs for a source with no identity, so
+	// a tenant whose claim spans a node's address (a /24 the node shares, or a /64 of one
+	// hosting provider) would otherwise turn that node's own queries into its traffic and
+	// open the hop the guard closes. Only that address loses the claim; the rest of its
+	// prefix identifies as before, so one node address added inside a claim does not take
+	// the tenant's other devices to REFUSED on every node. A lookup of this map costs what
+	// the prefix lookup below does.
+	if sv.nodeIPs[req.Source.Addr().Unmap()] {
+		return ident{}
+	}
+	// The longest claim prefix that holds the source.
 	ce, ok := sv.prefixes.lookup(req.Source.Addr())
 	if !ok {
 		return ident{}

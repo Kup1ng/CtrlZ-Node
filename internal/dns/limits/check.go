@@ -25,6 +25,9 @@ func CheckRegistry(r Registry) []string {
 	}
 	have := map[Transport]map[string]bool{}
 	for _, e := range r {
+		if e.Proof != ProofAny && (len(e.Transports) != 1 || e.Transports[0] != UDP) {
+			add("%s: only a Plain UDP limit has a proof class, no other transport has a source to prove", e.Name)
+		}
 		for _, t := range e.Transports {
 			if t == TCP && (e.Key.HasSource() || len(e.Key.Extra) > 0) {
 				add("%s: a limit on TCP 53 has a source or another field in its key (L13 (4))", e.Name)
@@ -55,6 +58,27 @@ func CheckRegistry(r Registry) []string {
 			if e.Key.HasSource() {
 				have[t][fmt.Sprintf("%s/%d", e.Acts, e.Key.V6Bits)] = true
 			}
+		}
+	}
+	// A UDP source limit of one proof class needs the same key in the other class, or
+	// a proven source (or an unproven one) would meet no limit at all.
+	for _, e := range r {
+		if e.Proof == ProofAny || len(e.Transports) != 1 || e.Transports[0] != UDP {
+			continue
+		}
+		other := ProofNone
+		if e.Proof == ProofNone {
+			other = ProofValid
+		}
+		found := false
+		for _, o := range r {
+			if o.Proof == other && o.Acts == e.Acts && o.Key.Kind == e.Key.Kind && o.Key.V4Bits == e.Key.V4Bits && o.Key.V6Bits == e.Key.V6Bits &&
+				len(o.Transports) == 1 && o.Transports[0] == UDP {
+				found = true
+			}
+		}
+		if !found {
+			add("%s: no UDP limit with the same key for the other proof class", e.Name)
 		}
 	}
 	for _, t := range Encrypted() {

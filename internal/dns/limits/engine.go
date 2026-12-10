@@ -95,6 +95,17 @@ func (s *Set) emit(k EventKind, tb *table) {
 // query passes. A limit acts on this query only: it never closes, resets or
 // holds a connection (L13 (2)).
 func (s *Set) Query(t Transport, src netip.Addr) Answer {
+	return s.QueryProof(t, src, false)
+}
+
+// QueryProof is Query for a caller that knows whether the node has proof of the
+// source (a fresh server cookie it made for this address, on Plain UDP). A query is
+// given only to the entries of its own class: an entry of ProofNone never counts a
+// proven query and an entry of ProofValid never counts an unproven one, so a
+// source that proves itself leaves the small bucket for the large one and a
+// spoofed source, or one that replays a stale cookie, only ever fills the small one. Entries that set no class
+// count both.
+func (s *Set) QueryProof(t Transport, src netip.Addr, proven bool) Answer {
 	if !t.Valid() {
 		return AnswerNone
 	}
@@ -102,7 +113,7 @@ func (s *Set) Query(t Transport, src netip.Addr) Answer {
 	var buf [8]*table
 	taken := buf[:0]
 	for _, tb := range s.queries[t] {
-		if !tb.applies(src) {
+		if !tb.applies(src) || !tb.e.Proof.counts(proven) {
 			continue
 		}
 		s.emit(EventQuery, tb)
@@ -121,6 +132,17 @@ func (s *Set) Query(t Transport, src netip.Addr) Answer {
 		}
 	}
 	return AnswerNone
+}
+
+// counts says whether an entry of class p counts a query whose source is proven or not.
+func (p Proof) counts(proven bool) bool {
+	switch p {
+	case ProofNone:
+		return !proven
+	case ProofValid:
+		return proven
+	}
+	return true
 }
 
 // Conn is the claim of one open connection on the connection limits. It must be

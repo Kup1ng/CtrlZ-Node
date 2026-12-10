@@ -78,9 +78,12 @@ type FreePath interface {
 // Settings are the parts of NodeConfig the query path reads. Build one with
 // NewSettings and hand it to Handler.SetSettings.
 type Settings struct {
-	zones  []names.Name
-	panel  []names.Name
-	selfIP netip.Addr
+	zones []names.Name
+	// roleNames are role.verify.<zone> of each zone, built once: the role check runs for
+	// every Plain query and must not build them again.
+	roleNames []string
+	panel     []names.Name
+	selfIP    netip.Addr
 	// freeIP is this node's own FREE_IP as clients reach it (free_advertised_ip), the
 	// address the role TXT of the free listener names. Invalid when the node has none.
 	freeIP   netip.Addr
@@ -98,6 +101,9 @@ func NewSettings(zones, panelHostnames []names.Name, selfIP netip.Addr, isolated
 		zones: append([]names.Name(nil), zones...), panel: append([]names.Name(nil), panelHostnames...),
 		selfIP: selfIP, isolated: isolated,
 		matcher: sysnames.NewMatcher(panelHostnames), origins: map[string]bool{},
+	}
+	for i := range zones {
+		s.roleNames = append(s.roleNames, roleLabel+".verify."+NameText(zones[i]))
 	}
 	for i := range panelHostnames {
 		s.origins["https://"+NameText(panelHostnames[i])] = true

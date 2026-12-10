@@ -58,12 +58,41 @@ type Key struct {
 // alone or together with other fields.
 func (k Key) HasSource() bool { return k.Kind == KeySource }
 
+// Proof says which queries an entry counts, by whether the node has proof of the
+// source of the query. Only Plain UDP has such a proof (a server cookie this node
+// made for the address, RFC 7873 and 9018), because there a source address can be
+// forged; a stream or QUIC query has finished a handshake and so always has it.
+//
+// The split exists because the two kinds of query cost the node different risks.
+// An unproven UDP source is the one a reflection flood spoofs, so its bucket is
+// small and its answer is TC=1. A proven source (a server cookie the node made for
+// the address in the last cookie.ProofMaxAge) cannot be forged by a host that has
+// not seen a reply to that address lately, so the limit for it only guards the
+// node's CPU and is far larger. A cookie seen on the path can be replayed for those
+// minutes, which is why the window is short and the proven buckets stay at ten times
+// the unproven ones and no more: with one bucket for both, a
+// resolver that did everything right (it holds a valid cookie) was cut at 500
+// queries a second and answered TC=1 (the server run of T-374, 2026-12).
+type Proof uint8
+
+const (
+	// ProofAny counts every query of the transport, proven or not.
+	ProofAny Proof = iota
+	// ProofNone counts only the queries whose source is not proven.
+	ProofNone
+	// ProofValid counts only the queries whose source is proven.
+	ProofValid
+)
+
 // Entry is one limit of step 1.
 type Entry struct {
 	Name       string
 	Acts       Acts
 	Transports []Transport
 	Key        Key
+	// Proof is the kind of query a query entry counts; the zero value counts all of
+	// them. Only entries on UDP set it (CheckRegistry).
+	Proof Proof
 	// Rate is events a second, Burst the bucket depth; both zero when the
 	// entry only counts open connections. For ActsQuery the event is a query,
 	// for ActsConnection a new validated connection.
@@ -103,6 +132,9 @@ func (r Registry) Validate() error {
 		}
 		if e.Rate == 0 && e.Count == 0 {
 			return fmt.Errorf("limits: %s: neither a rate nor a count", e.Name)
+		}
+		if e.Proof > ProofValid || (e.Proof != ProofAny && e.Acts != ActsQuery) {
+			return fmt.Errorf("limits: %s: a proof class belongs to a query limit", e.Name)
 		}
 		if e.Acts == ActsQuery && (e.Count != 0 || e.Answer == AnswerNone) {
 			return fmt.Errorf("limits: %s: a query limit has a rate and an answer, no count", e.Name)
@@ -166,9 +198,17 @@ const (
 	udpPrefixRate     = 1000 // Plain UDP, per /24 or /56
 	// udpPrefixBurst is not in 7.5, which gives the rate only; twice the rate,
 	// the ratio the per-address limit has.
-	udpPrefixBurst  = 2000
-	tcpOpen         = 20000 // Plain TCP, node-wide
-	tcpNewPerSecond = 2000
+	udpPrefixBurst = 2000
+	// The proven-source buckets (D31, provisional until T-374 measures a node): ten
+	// times the unproven ones, so a router that forwards for a whole site (the server
+	// run cut one at 500 q/s) is served, and a /24 of such sites still sits far below
+	// what the node holds (20,000 q/s each, 11.6).
+	udpProvenAddrRate    = 1000
+	udpProvenAddrBurst   = 2000
+	udpProvenPrefixRate  = 10000
+	udpProvenPrefixBurst = 20000
+	tcpOpen              = 20000 // Plain TCP, node-wide
+	tcpNewPerSecond      = 2000
 	// tcpNewBurst is not in 7.5 either; twice the rate.
 	tcpNewBurst = 4000
 
@@ -193,12 +233,23 @@ func Default() Registry {
 	r := Registry{
 		// Plain UDP. The key holds the source, so a stopped query gets TC=1
 		// with no records and its TCP retry meets no per-source limit (L13 (4)).
-		{Name: "udp-query-addr", Acts: ActsQuery, Transports: []Transport{UDP},
+		{Name: "udp-query-addr", Acts: ActsQuery, Transports: []Transport{UDP}, Proof: ProofNone,
 			Key:  Key{Kind: KeySource, V4Bits: 32, V6Bits: 128},
 			Rate: udpAddrRate, Burst: udpAddrBurst, Answer: AnswerTC},
-		{Name: "udp-query-prefix", Acts: ActsQuery, Transports: []Transport{UDP},
+		{Name: "udp-query-prefix", Acts: ActsQuery, Transports: []Transport{UDP}, Proof: ProofNone,
 			Key:  Key{Kind: KeySource, V4Bits: 24, V6Bits: 56},
 			Rate: udpPrefixRate, Burst: udpPrefixBurst, Answer: AnswerTC},
+		// The same two keys for a source the node has proof of (a server cookie it made
+		// for that address, made in the last two minutes): a spoofer that has not seen a
+		// reply to that address cannot reach these buckets, so they guard the node's CPU.
+		// A stop is still TC=1, which sends the resolver to TCP, where no per-source
+		// limit meets it (L13 (4)).
+		{Name: "udp-query-addr-proven", Acts: ActsQuery, Transports: []Transport{UDP}, Proof: ProofValid,
+			Key:  Key{Kind: KeySource, V4Bits: 32, V6Bits: 128},
+			Rate: udpProvenAddrRate, Burst: udpProvenAddrBurst, Answer: AnswerTC},
+		{Name: "udp-query-prefix-proven", Acts: ActsQuery, Transports: []Transport{UDP}, Proof: ProofValid,
+			Key:  Key{Kind: KeySource, V4Bits: 24, V6Bits: 56},
+			Rate: udpProvenPrefixRate, Burst: udpProvenPrefixBurst, Answer: AnswerTC},
 		// Plain TCP: no key with a source, node-wide only. A load that fills
 		// these is overload (SC 8a.1 invariant 8), not a per-source limit.
 		{Name: "tcp-conn-open", Acts: ActsConnection, Transports: []Transport{TCP},

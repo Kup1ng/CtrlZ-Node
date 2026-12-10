@@ -232,7 +232,10 @@ func (g *Grants) decideForward(f *peerv1.GrantForward, sender [16]byte, short bo
 		return false
 	}
 	var claim [16]byte
-	if ce, ok := sv.prefixes.lookup(src); ok && ce.EndpointID == st.id && rec.LegacyDns &&
+	// A node address has no identity here either (identify, SC 5.2a (b)): a claim that
+	// spans it must not make a forwarded source count as authorized, or a misbehaving
+	// peer could pass 4b through it where a query from the same address would not.
+	if ce, ok := sv.prefixes.lookup(src); ok && !sv.nodeIPs[src] && ce.EndpointID == st.id && rec.LegacyDns &&
 		!h.rev.acts(policyv1.RevocationKind_REVOCATION_KIND_CLAIM, ce.ID, applied, now) {
 		claim = ce.ID
 	}

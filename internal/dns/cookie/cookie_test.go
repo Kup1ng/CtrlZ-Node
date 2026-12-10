@@ -201,3 +201,34 @@ func TestStaleWipeTimerDoesNothing(t *testing.T) {
 		t.Fatal("a stale timer wiped the current previous secret")
 	}
 }
+
+// A cookie proves the source for the query limits only while it is fresh: one seen
+// on the path can be replayed for the hour of its validity, so the larger buckets
+// are for the cookie a resolver got in its latest reply (ProofMaxAge). The same cookie
+// still counts as valid for the hour, which is what L14 and 7.6 read.
+func TestCheckSaysFresh(t *testing.T) {
+	j, _ := New()
+	base := time.Unix(1_800_000_000, 0)
+	at := func(d time.Duration) { j.now = func() time.Time { return base.Add(d) } }
+	at(0)
+	sc := j.Make(client, src)
+	for _, c := range []struct {
+		age          time.Duration
+		valid, fresh bool
+	}{
+		{0, true, true},
+		{ProofMaxAge, true, true},
+		{ProofMaxAge + time.Second, true, false},
+		{59 * time.Minute, true, false},
+		{61 * time.Minute, false, false},
+	} {
+		at(c.age)
+		if v, f := j.Check(client, sc, src); v != c.valid || f != c.fresh {
+			t.Errorf("age %v: valid %v fresh %v, want %v %v", c.age, v, f, c.valid, c.fresh)
+		}
+	}
+	at(0)
+	if v, f := j.Check(client, sc, other); v || f {
+		t.Error("a cookie made for one address checked for another")
+	}
+}

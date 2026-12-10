@@ -275,3 +275,36 @@ func TestTransientBlobErrorIsNotCached(t *testing.T) {
 		t.Fatal("a missing blob was recompiled")
 	}
 }
+
+// A claim that holds the address of a node of the pair table keeps identifying every
+// other address of its prefix, and the node's own address has no identity, so the hop
+// guard of SC 5.2a (b) still drops that node's queries instead of serving them as the
+// tenant's. Two tenants: A claims a /24 around the node, B has its ordinary claim.
+func TestClaimAroundANodeAddressLosesOnlyThatAddress(t *testing.T) {
+	w := newWorldTuned(t, func(in *image.Input, put func(string, []byte, [32]byte)) {
+		for id, rec := range in.Endpoints {
+			if id[0] == epA {
+				in.Claims[[16]byte(bytes.Repeat([]byte{0x99}, 16))] = &policyv1.ClaimRecord{
+					ClaimId: bytes.Repeat([]byte{0x99}, 16), EndpointId: rec.EndpointId, Prefix: prefix("8.8.8.0/24"),
+				}
+			}
+		}
+	})
+	// The node's query is dropped as a hop, not answered as tenant A.
+	r := w.call(qopt{t: listen.TCP, src: selfDNSIP}, "www.example.com", dns.TypeA)
+	if !r.Drop {
+		t.Fatalf("a query from a node address got %+v, want the silent drop of the hop guard", r.Msg)
+	}
+	// Another address of the same claim is still A's.
+	id := w.h.identify(&listen.Request{Transport: listen.TCP, Source: netip.MustParseAddrPort("8.8.8.77:5000")}, w.h.set.Load(), w.h.srv.Load(), time.Now())
+	if id.st == nil || id.claim == nil || id.claim.EndpointID[0] != epA {
+		t.Fatalf("the rest of the claim stopped identifying: %+v", id)
+	}
+	// B's ordinary claim is untouched, and so is A's own.
+	for _, ep := range []byte{epA, epB} {
+		id := w.h.identify(&listen.Request{Transport: listen.TCP, Source: netip.MustParseAddrPort("127.0.0." + itoa(int(ep)) + ":5000")}, w.h.set.Load(), w.h.srv.Load(), time.Now())
+		if id.st == nil || id.claim == nil || id.claim.EndpointID[0] != ep {
+			t.Fatalf("the ordinary claim of Endpoint %d does not identify: %+v", ep, id)
+		}
+	}
+}

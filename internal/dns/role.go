@@ -15,9 +15,14 @@ const roleLabel = "role"
 
 // isRoleName reports whether qn is role.verify.<zone> for one of the live zones.
 func (s *Settings) isRoleName(qn names.Name) bool {
+	// Only a name that ends in "verify." plus a zone can match, and the first label is
+	// short, so a query of any other length is turned away before its text is built.
+	if len(s.roleNames) == 0 || qn.Labels() < 3 || len(qn.Label(0)) != len(roleLabel) {
+		return false
+	}
 	q := NameText(qn)
-	for _, z := range s.zones {
-		if q == roleLabel+".verify."+NameText(z) {
+	for _, r := range s.roleNames {
+		if q == r {
 			return true
 		}
 	}

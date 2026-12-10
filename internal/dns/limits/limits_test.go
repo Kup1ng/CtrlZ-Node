@@ -52,19 +52,21 @@ func TestDefaultRegistryNumbers(t *testing.T) {
 		burst int
 		count int
 	}{
-		"udp-query-addr":      {100, 200, 0},
-		"udp-query-prefix":    {1000, 2000, 0},
-		"tcp-conn-open":       {0, 0, 20000},
-		"tcp-conn-new":        {2000, 4000, 0},
-		"enc-conn-open-src":   {0, 0, 64},
-		"enc-conn-open-v6-56": {0, 0, 256},
-		"enc-conn-open-v6-48": {0, 0, 1024},
-		"enc-conn-open-v6-32": {0, 0, 4096},
-		"enc-conn-new-src":    {10, 40, 0},
-		"enc-conn-new-v6-56":  {40, 160, 0},
-		"enc-query-src":       {100, 200, 0},
-		"enc-query-v6-32":     {6400, 12800, 0},
-		"enc-conn-open-node":  {0, 0, 50000},
+		"udp-query-addr":          {100, 200, 0},
+		"udp-query-prefix":        {1000, 2000, 0},
+		"udp-query-addr-proven":   {1000, 2000, 0},
+		"udp-query-prefix-proven": {10000, 20000, 0},
+		"tcp-conn-open":           {0, 0, 20000},
+		"tcp-conn-new":            {2000, 4000, 0},
+		"enc-conn-open-src":       {0, 0, 64},
+		"enc-conn-open-v6-56":     {0, 0, 256},
+		"enc-conn-open-v6-48":     {0, 0, 1024},
+		"enc-conn-open-v6-32":     {0, 0, 4096},
+		"enc-conn-new-src":        {10, 40, 0},
+		"enc-conn-new-v6-56":      {40, 160, 0},
+		"enc-query-src":           {100, 200, 0},
+		"enc-query-v6-32":         {6400, 12800, 0},
+		"enc-conn-open-node":      {0, 0, 50000},
 	}
 	got := map[string]Entry{}
 	for _, e := range Default() {
@@ -407,6 +409,25 @@ func TestRegistryWalkFindsMutants(t *testing.T) {
 			}
 			return out
 		},
+		"a proven UDP limit with no unproven partner": func(r Registry) Registry {
+			var out Registry
+			for _, e := range r {
+				if e.Name == "udp-query-addr" {
+					continue
+				}
+				out = append(out, e)
+			}
+			return out
+		},
+		"a proof class on an encrypted limit": func(r Registry) Registry {
+			r = r.Clone()
+			for i := range r {
+				if r[i].Name == "enc-query-src" {
+					r[i].Proof = ProofValid
+				}
+			}
+			return r
+		},
 		"an encrypted stop that drops": func(r Registry) Registry {
 			r = r.Clone()
 			for i := range r {
@@ -683,4 +704,58 @@ func TestPendingAddsToOpenCount(t *testing.T) {
 	c2.Release()
 	p1.End()
 	p2.End()
+}
+
+// A source with a valid cookie is counted by the proven buckets alone, and one
+// without by the small ones alone. The server run of T-374 cut a source that held a
+// valid cookie at 500 queries a second because one bucket counted both; this fails
+// when they are merged again.
+func TestProvenSourceHasItsOwnBucket(t *testing.T) {
+	s, clk := mustSet(t, Default())
+	proven, stranger := addr("192.0.2.1"), addr("198.51.100.7")
+
+	// 600 queries in one second from a proven source: far past the small bucket's
+	// burst of 200 and its rate of 100, inside the proven burst of 2000.
+	for i := 0; i < 600; i++ {
+		if got := s.QueryProof(UDP, proven, true); got != AnswerNone {
+			t.Fatalf("proven query %d stopped with %v", i, got)
+		}
+		clk.advance(1.0 / 600)
+	}
+	// The same source with no proof meets only the small bucket, which the proven
+	// queries never touched: its full burst of 200 is still there.
+	for i := 0; i < 200; i++ {
+		if got := s.QueryProof(UDP, proven, false); got != AnswerNone {
+			t.Fatalf("unproven query %d stopped: the proven ones spent its tokens (%v)", i, got)
+		}
+	}
+	if got := s.QueryProof(UDP, proven, false); got != AnswerTC {
+		t.Fatalf("an unproven query past its burst got %v, want TC", got)
+	}
+	// Query is the unproven form.
+	if got := s.Query(UDP, stranger); got != AnswerNone {
+		t.Fatalf("a first unproven query got %v", got)
+	}
+	// A proven source is still limited: past its burst in no time at all it is TC=1.
+	var stopped bool
+	for i := 0; i < 2500; i++ {
+		if s.QueryProof(UDP, addr("203.0.113.9"), true) == AnswerTC {
+			stopped = true
+			break
+		}
+	}
+	if !stopped {
+		t.Fatal("a proven source met no limit")
+	}
+}
+
+func TestRegistryValidateRefusesABadProofClass(t *testing.T) {
+	e := Entry{Name: "c", Acts: ActsConnection, Transports: []Transport{DoT}, Key: Key{Kind: KeySource, V4Bits: 32, V6Bits: 64}, Count: 1, Proof: ProofValid}
+	if err := (Registry{e}).Validate(); err == nil {
+		t.Fatal("a connection limit with a proof class passed Validate")
+	}
+	e.Acts, e.Count, e.Rate, e.Burst, e.Answer, e.Proof = ActsQuery, 0, 1, 1, AnswerRefused, 9
+	if err := (Registry{e}).Validate(); err == nil {
+		t.Fatal("an unknown proof class passed Validate")
+	}
 }
