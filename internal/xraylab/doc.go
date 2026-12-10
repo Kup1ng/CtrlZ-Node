@@ -20,4 +20,17 @@
 //
 // What it does not cover is named by the tests that need it: the uid of the process, nftables and the
 // guard, MemoryMax, the socket count of the kernel, and a host reboot. Those stay for the test servers.
+//
+// Where the rig differs from the host and the unit (a pass here does not prove these):
+//
+//   - The ctl socket has no peer-credential check (Check is nil); production uses sock.UsersCheck.
+//   - RestartSec is 200 ms where packaging/systemd/ctrlz-xray@.service says 2 s, and the manager's tick is
+//     50 ms where production runs 1 s. The window a restart leaves for the manager to see is 4 ticks here and
+//     2 in production, so the lab is looser than the host about catching an end; the 10 s bound of the
+//     SIGKILL test has room for the 2 s wait.
+//   - NRestarts is never reset by a stop or a start of the unit by a user, as systemd does.
+//   - The unit's TemporaryFileSystem and BindReadOnlyPaths view of /etc/ctrlz, and LimitNOFILE=262144, are
+//     absent: the process sees the real temporary directory and the runner's limits.
+//   - The launcher starts the binary as a child and does not exec it, so the pid the unit reports is the
+//     child's, and a wrapper script that execs the real binary shares its pid.
 package xraylab

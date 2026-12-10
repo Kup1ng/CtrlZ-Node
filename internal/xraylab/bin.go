@@ -54,6 +54,12 @@ func Binary(t testing.TB) string {
 	if !strings.HasPrefix(first, "Xray ") {
 		t.Fatalf("the binary of %s does not say it is Xray: %q", EnvBin, first)
 	}
+	// Release names the allow list the manager is given and the directory the binary is installed under, so a
+	// binary of another release would be judged by the wrong table. The scripts hold the same pin: a bump
+	// that misses this constant stops here and not in a confusing refusal later.
+	if want := strings.TrimPrefix(Release, "v"); !strings.Contains(first, " "+want+" ") && !strings.HasSuffix(first, " "+want) {
+		t.Fatalf("the binary of %s is not the pinned release %s: %q", EnvBin, Release, first)
+	}
 	t.Logf("xray lab binary: %s", first)
 	return abs
 }

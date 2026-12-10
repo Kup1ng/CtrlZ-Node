@@ -59,18 +59,28 @@ func TestLabSigkillRecoversFromTheSlotFile(t *testing.T) {
 	}
 
 	pid := lab.Sup.PID("a")
+	killedAt := time.Now()
 	if pid == 0 || lab.Sup.Kill("a") != pid {
 		t.Fatalf("the slot's process was not killed: %d", pid)
 	}
 	waitRestarted(lab, "a", pid)
 
-	if st, _ := lab.State(1); st.Kind != applied || st.Sha != xraylab.SHA(c1) {
+	// One end marks nothing: the state is the same and carries no error text (a crash mark would set it).
+	if st, _ := lab.State(1); st.Kind != applied || st.Sha != xraylab.SHA(c1) || st.Err != "" {
 		t.Fatalf("one end of the process changed the config's state: %+v", st)
 	}
 	if got := lab.Socks(1); got != socks1 {
 		t.Fatalf("the config moved from %s to %s across a restart of Xray", socks1, got)
 	}
 	lab.Eventually("the restarted process carries c1 again", func() bool { return xraylab.Reach(socks1, "after-kill") })
+	// 15.6: up again within 10 s from the same file. The lab waits 200 ms before a restart where the unit
+	// waits 2 s (doc.go), so the bound here has room to spare and a slow bind still fails it.
+	if d := time.Since(killedAt); d > 10*time.Second {
+		t.Fatalf("Xray took %s to carry the config again after a SIGKILL, want under 10 s", d)
+	}
+	if st, _ := lab.State(1); st.Kind != applied || st.Err != "" {
+		t.Fatalf("the state after the restart: %+v", st)
+	}
 	if !e1.SawHost("after-kill.lab") {
 		t.Fatal("the restarted process did not route c1 to its exit")
 	}
@@ -113,26 +123,33 @@ func TestLabThirdEndPutsTheLastGoodFragmentBack(t *testing.T) {
 		t.Fatal("F2 does not reach its exit before the kills")
 	}
 
+	// A kill that finds no process (the unit is between the stop and the start of a put-back) waits for the
+	// next one instead of failing: the put-back runs a real `run -test` first, which a loaded runner takes
+	// longer than a few ticks to finish.
 	kill := func() {
 		t.Helper()
-		pid := lab.Sup.Kill("a")
-		if pid == 0 {
-			t.Fatal("no process to kill")
-		}
+		var pid int
+		lab.Eventually("a process of slot a to kill", func() bool { pid = lab.Sup.Kill("a"); return pid != 0 })
 		waitRestarted(lab, "a", pid)
 		// The manager counts one end a tick: give it a few, so that two kills are never one end.
 		time.Sleep(6 * xraylab.LabTiming().Tick)
-	}
-	kill()
-	if st, _ := lab.State(1); st.Kind != applied || st.Sha != xraylab.SHA(f2) {
-		t.Fatalf("one end put the config back: %+v", st)
 	}
 	back := func() bool {
 		st, ok := lab.State(1)
 		return ok && st.Kind == lastGood
 	}
+	kill()
+	if st, _ := lab.State(1); st.Kind != applied || st.Sha != xraylab.SHA(f2) {
+		t.Fatalf("one end put the config back: %+v", st)
+	}
+	kill()
+	// From the third end on, the put-back is under way or done: wait for it before another kill can land in
+	// its window or on the process it starts (a kill then is an end of its own).
 	for i := 0; i < 6 && !back(); i++ {
 		kill()
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && !back(); {
+			time.Sleep(25 * time.Millisecond)
+		}
 	}
 	lab.Eventually("the config is back on its last good fragment", back)
 	// The sha of a running config is the running fragment's: F1 is back in the process, F2 is the wanted one that failed.
@@ -282,9 +299,9 @@ func exeOf(pid int) string {
 // Blue/green upgrade of the binary (7.7): a copy of the pinned binary is the new release, installed in its
 // own directory and named by xray.candidate. The manager tests every config with it, starts the idle slot
 // from the new path, probes, switches, and drains the old slot, which then stops. Then two releases that do
-// not come up are tried: one whose `run -test` refuses (it is a script that exits 23) and one that passes
-// the test and dies at start. Each ends blocked, the process of the good release is never touched, and the
-// config goes on serving.
+// not come up are tried: one that passes the test and dies at start, and one whose `run -test` refuses (a
+// script that exits 23 for it and runs the real binary otherwise). Each ends blocked, the process of the
+// good release is never touched, and the config goes on serving.
 func TestLabBlueGreenUpgradeAndRollback(t *testing.T) {
 	lab := xraylab.New(t, nil)
 	e1 := xraylab.NewExit(t, "exit1")
@@ -328,12 +345,22 @@ func TestLabBlueGreenUpgradeAndRollback(t *testing.T) {
 		t.Fatal("the new slot's process changed while the old one drained")
 	}
 
-	blocked := func(version string) {
+	// Both releases are real enough to start: the one the manager has to give up on must have been tried.
+	// blocked waits for the upgrade to end blocked and then judges what is left of it: the idle slot was
+	// started (a count that did not grow means the upgrade was stopped before the step this case is about),
+	// the old release's process was never touched, and the idle slot is stopped again.
+	blocked := func(version, run string) {
 		t.Helper()
+		starts := lab.Sup.Starts("a")
+		lab.Allow(xraylab.Release, v2, version)
+		lab.Candidate(version, run)
 		lab.Eventually("the upgrade to "+version+" is blocked", func() bool {
 			u := lab.Heartbeat().GetXrayUpgrade()
 			return u != nil && u.GetVersion() == version && u.GetBlocked() && !u.GetOk()
 		})
+		if lab.Sup.Starts("a") <= starts {
+			t.Fatalf("%s: the idle slot was never started (starts %d), so the refusal this case is about was not reached", version, starts)
+		}
 		if hb := lab.Heartbeat(); hb.GetXrayVersion() != v2 {
 			t.Fatalf("a blocked upgrade changed the version to %s", hb.GetXrayVersion())
 		}
@@ -346,17 +373,19 @@ func TestLabBlueGreenUpgradeAndRollback(t *testing.T) {
 		}
 	}
 
-	// A release whose `run -test` refuses every config.
-	const v3 = "v26.11.11"
-	lab.InstallScript(v3, "echo refused >&2\nexit 23\n")
-	lab.Allow(xraylab.Release, v2, v3)
-	lab.Candidate(v3, "run-2")
-	blocked(v3)
-
-	// A release that passes the test and then dies at start: the new slot never greets.
+	// A release that passes the test and then dies at start: the new slot never greets, and the config is
+	// not refused for it (the fragment was judged fit by this very release).
 	const v4 = "v26.11.12"
 	lab.InstallScript(v4, "if [ \"$1\" = run ] && [ \"$2\" = -test ]; then exec "+lab.Bin+" \"$@\"; fi\necho start refused >&2\nexit 1\n")
-	lab.Allow(xraylab.Release, v2, v3, v4)
-	lab.Candidate(v4, "run-3")
-	blocked(v4)
+	blocked(v4, "run-2")
+	if st, _ := lab.State(1); st.Kind != applied || st.Err != "" {
+		t.Fatalf("a release that did not start left the config in %+v", st)
+	}
+
+	// A release whose `run -test` refuses every config but which runs one: the new slot starts with no
+	// config, finds fewer healthy ones than the old slot and is stopped (7.7 step 5). Only the test is
+	// refused, so the process that starts is the real binary.
+	const v3 = "v26.11.11"
+	lab.InstallScript(v3, "if [ \"$1\" = run ] && [ \"$2\" = -test ]; then echo refused >&2; exit 23; fi\nexec "+lab.Bin+" \"$@\"\n")
+	blocked(v3, "run-3")
 }
