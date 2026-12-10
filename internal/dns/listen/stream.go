@@ -471,7 +471,10 @@ func (s *streamServer) dispatch(sc *sconn, q *quiet, id uint64, m *dns.Msg, src 
 	var ck cookieOpt
 	validated := true // a finished TCP or TLS handshake
 	if s.t == TCP {
-		ck, _, _ = s.parseCookie(m, src.Addr())
+		// Only the client cookie is read: a TCP source is proven by its handshake, so the
+		// server cookie is never checked (that costs one or two HMACs a query for a result
+		// nothing uses).
+		ck = s.clientCookie(m)
 	}
 	go func() {
 		var rep Reply

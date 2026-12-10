@@ -44,8 +44,9 @@ const (
 	// address, and for the whole hour of the validity window above. A resolver that
 	// keeps cookies echoes the one from its latest reply, which is seconds old, so a
 	// short window costs it nothing, and a replayer has to stay on the path. The hour
-	// still decides the validated flag of the query (L14, 7.6): that flag only
-	// refreshes a claim and never opens a larger bucket.
+	// still decides the validated flag of the query (Request.Validated: L14, 7.6, the
+	// claim's activity, and also the free path's shares and response-limit exemption and
+	// the grant table). Only the step-1 buckets of 7.5 use this shorter window.
 	ProofMaxAge = 2 * time.Minute
 )
 

@@ -42,7 +42,7 @@ type pnode struct {
 
 // newPNode is newProxyWorld for either node of the pair (0 is the primary, 1 the
 // fallback). Its own address is the node's address in storetest.Table.
-func newPNode(t testing.TB, node int) *pnode {
+func newPNode(t testing.TB, node int, tune ...func(*image.Input)) *pnode {
 	t.Helper()
 	p := &pnode{t: t, self: [16]byte(storetest.NodeID(node)), rec: &agentRec{}}
 	p.w = newWorldTuned(t, func(in *image.Input, put func(string, []byte, [32]byte)) {
@@ -64,6 +64,9 @@ func newPNode(t testing.TB, node int) *pnode {
 			addEndpoint(in, r)
 		}
 		in.Member.Pairs[0].LocationBitmap = []byte{0x60}
+		for _, f := range tune {
+			f(in)
+		}
 	})
 	ip := netip.AddrFrom4([4]byte(storetest.Table(3, 0).Nodes[node].DnsIp))
 	p.w.h.cfg.Self = func() sharedpolicy.SelfAddrs { return sharedpolicy.SelfAddrs{DNSIP: ip, ProxyIP: ip} }
@@ -722,5 +725,36 @@ func BenchmarkGrantsJudgePass(b *testing.B) {
 		if n := p.g.Table().Sweep(p.g.judger()); n != 0 {
 			b.Fatalf("the judge ended %d holders of live Endpoints", n)
 		}
+	}
+}
+
+// A forwarded grant whose source is the address of a node of the pair table gets no help
+// from a claim that spans that address: the node address has no identity (SC 5.2a (b)),
+// so it cannot pass Require Authorized IPs through the tenant's claim. Another address of
+// the same claim still can, and a tenant that does not require authorized IPs is not
+// touched by the rule.
+func TestGrantsForwardFromANodeAddressDoesNotUseTheClaim(t *testing.T) {
+	p := newPNode(t, 0, func(in *image.Input) {
+		in.Endpoints[eid(epP2)].RequireAuthorizedIps = true
+		cid := bytes.Repeat([]byte{0x77}, 16)
+		in.Claims[[16]byte(cid)] = &policyv1.ClaimRecord{ClaimId: cid, EndpointId: bytes.Repeat([]byte{epP2}, 16), Prefix: prefix("8.8.8.0/24")}
+	})
+	peer := [16]byte(storetest.NodeID(1))
+	fwd := func(ep byte, loc uint32, src string) []byte {
+		f := &peerv1.GrantForward{GrantId: bytes.Repeat([]byte{9}, 16), EndpointId: bytes.Repeat([]byte{ep}, 16),
+			SourcePrefix: append(netip.MustParseAddr(src).AsSlice(), 32), NameWire: wn("pub.example.com"), Location: loc, GrantKind: 1,
+			ExpiresAt: p.w.now().Add(time.Hour).Unix(), SenderConfigSeq: 7}
+		b, _ := proto.Marshal(f)
+		return b
+	}
+	if p.g.acceptForward(fwd(epP2, 6, selfDNSIP), peer) {
+		t.Fatal("a forward from a node address passed Require Authorized IPs through a claim")
+	}
+	if !p.g.acceptForward(fwd(epP2, 6, "8.8.8.77"), peer) {
+		t.Fatal("setup: another address of the claim must still pass 4b")
+	}
+	// Tenant P1 requires nothing, so its forward from the node address is judged as before.
+	if !p.g.acceptForward(fwd(epP1, 5, selfDNSIP), peer) {
+		t.Fatal("a tenant with no Require Authorized IPs lost a forward from a node address")
 	}
 }

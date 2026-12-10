@@ -128,11 +128,24 @@ func (c *core) answerCookie(reply *dns.Msg, p cookie.Parsed, src netip.Addr) {
 	}
 }
 
+// clientCookie reads the cookie option of a query without checking its server cookie,
+// for the reply to carry a fresh one. It is the path of TCP, where the handshake proves
+// the source and a check would cost HMACs for nothing.
+func (c *core) clientCookie(m *dns.Msg) cookie.Parsed {
+	if c.cfg.Cookies == nil {
+		return cookie.Parsed{}
+	}
+	return cookie.Parse(m)
+}
+
 // parseCookie reads the cookie of a Plain DNS query. validated says the source is
 // proven by a server cookie this node made for this address in the last hour (the
 // flag of L14 and 7.6). fresh says the cookie is also recent (cookie.ProofMaxAge),
 // and only a fresh one opens the larger buckets of the query limits (7.5): a
-// cookie replayed from earlier in the hour proves no more than a guess.
+// cookie replayed from earlier in the hour proves no more than a guess. The hour-long
+// validated flag is also what the free path and the grant table read (Request.Validated),
+// so a replayed cookie still takes the validated shares and the response-limit exemption
+// there, bounded by the step-1 limit of the unproven bucket.
 func (c *core) parseCookie(m *dns.Msg, src netip.Addr) (p cookie.Parsed, validated, fresh bool) {
 	if c.cfg.Cookies == nil {
 		return cookie.Parsed{}, false, false
