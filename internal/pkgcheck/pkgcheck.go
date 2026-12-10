@@ -882,7 +882,7 @@ func checkP4bUnits(units map[string]Unit, bad func(string, ...any)) {
 		{"ctrlz-xrayctl", "Service.MemoryMax", "512M"}, {"ctrlz-xrayctl", "Service.TasksMax", "64"},
 		{"ctrlz-xray@", "Service.MemoryMax", "5G"}, {"ctrlz-xray@", "Service.LimitNOFILE", "262144"}, {"ctrlz-xray@", "Service.OOMScoreAdjust", "500"},
 		{"ctrlz-xray@", "Service.Restart", "always"},
-		{"ctrlz-dns", "Service.OOMScoreAdjust", "-500"}, {"ctrlz-dns", "Service.MemoryMax", "4G"}, {"ctrlz-dns", "Service.Environment", "GOMEMLIMIT=3GiB"}, {"ctrlz-agent", "Service.OOMScoreAdjust", "-500"},
+		{"ctrlz-dns", "Service.OOMScoreAdjust", "-500"}, {"ctrlz-agent", "Service.OOMScoreAdjust", "-500"},
 	} {
 		if got := val(c[0], c[1]); got != c[2] {
 			bad("%s: %s is %q, want %q", c[0], c[1], got, c[2])

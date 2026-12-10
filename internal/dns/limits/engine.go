@@ -99,11 +99,11 @@ func (s *Set) Query(t Transport, src netip.Addr) Answer {
 }
 
 // QueryProof is Query for a caller that knows whether the node has proof of the
-// source (a server cookie it made for this address, on Plain UDP). A query is
+// source (a fresh server cookie it made for this address, on Plain UDP). A query is
 // given only to the entries of its own class: an entry of ProofNone never counts a
 // proven query and an entry of ProofValid never counts an unproven one, so a
 // source that proves itself leaves the small bucket for the large one and a
-// spoofed source can only ever fill the small one. Entries that set no class
+// spoofed source, or one that replays a stale cookie, only ever fills the small one. Entries that set no class
 // count both.
 func (s *Set) QueryProof(t Transport, src netip.Addr, proven bool) Answer {
 	if !t.Valid() {

@@ -471,7 +471,7 @@ func (s *streamServer) dispatch(sc *sconn, q *quiet, id uint64, m *dns.Msg, src 
 	var ck cookieOpt
 	validated := true // a finished TCP or TLS handshake
 	if s.t == TCP {
-		ck, _ = s.parseCookie(m, src.Addr())
+		ck, _, _ = s.parseCookie(m, src.Addr())
 	}
 	go func() {
 		var rep Reply

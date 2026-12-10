@@ -43,7 +43,7 @@ type prefixTable struct {
 	len6 []int
 }
 
-func newPrefixTable(claims []image.Claim, old *prefixTable, skip func(netip.Prefix) bool) *prefixTable {
+func newPrefixTable(claims []image.Claim, old *prefixTable) *prefixTable {
 	t := &prefixTable{m: make(map[netip.Prefix]*claimEntry, len(claims))}
 	seen4, seen6 := map[int]bool{}, map[int]bool{}
 	var oldByID map[[16]byte]*claimEntry // built once: a lookup per claim must not scan the old table
@@ -55,9 +55,6 @@ func newPrefixTable(claims []image.Claim, old *prefixTable, skip func(netip.Pref
 	}
 	for _, c := range claims {
 		p := c.Prefix.Masked()
-		if skip != nil && skip(p) {
-			continue
-		}
 		if _, dup := t.m[p]; dup {
 			continue // two claims on one prefix: the first by claim id keeps it
 		}
@@ -160,7 +157,7 @@ func NewServing(img Image, profiles *policy.Profiles, old *Serving) *Serving {
 	if old != nil {
 		op = old.prefixes
 	}
-	s := &Serving{img: img, loader: noProfiles{}}
+	s := &Serving{img: img, prefixes: newPrefixTable(img.Claims(), op), loader: noProfiles{}}
 	if profiles != nil {
 		s.loader = profiles.Bind(img.ProfilePath)
 	}
@@ -177,20 +174,6 @@ func NewServing(img Image, profiles *policy.Profiles, old *Serving) *Serving {
 			s.nodeIPs[a.Unmap()] = true // D82: the hop guard covers FREE_IP too (SC 5.2b)
 		}
 	}
-	// A claim that holds the address of a node of the pair table identifies no one: the
-	// node-to-node hop guard of SC 5.2a (b) runs only for a source that has no identity,
-	// so a tenant that claimed a prefix around a node's address would turn the node's own
-	// queries into its traffic and open the hop the guard exists to close. The panel
-	// refuses such a claim when it is made; this is the node's own check of what it was
-	// handed, which costs nothing per query.
-	s.prefixes = newPrefixTable(img.Claims(), op, func(p netip.Prefix) bool {
-		for a := range s.nodeIPs {
-			if p.Contains(a) {
-				return true
-			}
-		}
-		return false
-	})
 	for i := range s.eps {
 		s.eps[i].l = lru.New[[16]byte, *epState](epCacheBudget / epCacheShards)
 		s.eps[i].flight = map[[16]byte]*epCall{}

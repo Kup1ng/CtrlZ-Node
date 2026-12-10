@@ -114,12 +114,12 @@ func (s *udpServer) packet(b []byte, from netip.AddrPort) {
 		s.dropped()
 		return
 	}
-	ck, validated := s.parseCookie(m, src)
+	ck, validated, fresh := s.parseCookie(m, src)
 	// Whatever a limit answers, a query it stopped is not served (p4n-W6-r2-9):
 	// TC=1 sends the client to TCP, where no limit keyed on a source meets it, and
 	// any other answer (an entry with no source in its key may be REFUSED) is sent
 	// as it is.
-	switch s.gateProof(exempt, src, validated) {
+	switch s.gateProof(exempt, src, fresh) {
 	case limits.AnswerNone:
 	case limits.AnswerTC:
 		s.send(Truncated(m), m, from, ck)

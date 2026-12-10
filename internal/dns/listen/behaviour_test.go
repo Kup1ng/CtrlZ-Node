@@ -179,6 +179,12 @@ func walkEntry(t *testing.T, e limits.Entry, tr Transport, bind string) {
 
 func walkQueryEntry(t *testing.T, f *fixture, e limits.Entry, tr Transport, mu *sync.Mutex, given map[string]int) {
 	c := f.mustDial(tr)
+	if tr == UDP && e.Proof == limits.ProofValid {
+		// An entry for proven sources is given only the queries of a source the node
+		// has a fresh server cookie of, so this client sends one on every query. The
+		// cookie is fetched with an exempt query, which no limit counts.
+		c = f.cookied(c)
+	}
 	f.stub.Reset()
 	// One exempt query first, so the connection exists and its settings are
 	// known to the client before the burst (an HTTP/2 client that has not seen

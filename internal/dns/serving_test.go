@@ -33,7 +33,7 @@ func TestPrefixTableLongestMatch(t *testing.T) {
 	tb := newPrefixTable([]image.Claim{
 		claim(1, "198.51.100.0/24"), claim(2, "198.51.100.64/26"), claim(3, "198.51.100.77/32"),
 		claim(4, "2001:db8::/32"), claim(5, "2001:db8:1::/48"),
-	}, nil, nil)
+	}, nil)
 	for addr, want := range map[string]byte{
 		"198.51.100.5": 1, "198.51.100.70": 2, "198.51.100.77": 3, "198.51.100.200": 1,
 		"::ffff:198.51.100.77": 3, "2001:db8:2::1": 4, "2001:db8:1::9": 5,
@@ -49,7 +49,7 @@ func TestPrefixTableLongestMatch(t *testing.T) {
 		}
 	}
 	// Two claims on one prefix: the first by claim id keeps it.
-	tb = newPrefixTable([]image.Claim{claim(1, "192.0.2.0/24"), {ID: [16]byte{2}, EndpointID: [16]byte{9}, Prefix: netip.MustParsePrefix("192.0.2.0/24")}}, nil, nil)
+	tb = newPrefixTable([]image.Claim{claim(1, "192.0.2.0/24"), {ID: [16]byte{2}, EndpointID: [16]byte{9}, Prefix: netip.MustParsePrefix("192.0.2.0/24")}}, nil)
 	if e, _ := tb.lookup(netip.MustParseAddr("192.0.2.1")); e.ID[0] != 1 {
 		t.Fatal("duplicate prefix")
 	}
@@ -276,11 +276,11 @@ func TestTransientBlobErrorIsNotCached(t *testing.T) {
 	}
 }
 
-// A claim that holds the address of a node of the pair table is not served, so the
-// hop guard of SC 5.2a (b) still drops that node's queries; another tenant's claim in
-// the same image is untouched. Two tenants: A claims a /24 around the node, B has its
-// ordinary claim.
-func TestClaimAroundANodeAddressIdentifiesNobody(t *testing.T) {
+// A claim that holds the address of a node of the pair table keeps identifying every
+// other address of its prefix, and the node's own address has no identity, so the hop
+// guard of SC 5.2a (b) still drops that node's queries instead of serving them as the
+// tenant's. Two tenants: A claims a /24 around the node, B has its ordinary claim.
+func TestClaimAroundANodeAddressLosesOnlyThatAddress(t *testing.T) {
 	w := newWorldTuned(t, func(in *image.Input, put func(string, []byte, [32]byte)) {
 		for id, rec := range in.Endpoints {
 			if id[0] == epA {
@@ -290,21 +290,21 @@ func TestClaimAroundANodeAddressIdentifiesNobody(t *testing.T) {
 			}
 		}
 	})
-	sv := w.h.srv.Load()
-	if _, ok := sv.prefixes.lookup(netip.MustParseAddr(selfDNSIP)); ok {
-		t.Fatal("a claim around a node address identifies that node")
-	}
-	if _, ok := sv.prefixes.lookup(netip.MustParseAddr("8.8.8.77")); ok {
-		t.Fatal("the dropped claim still holds its other addresses")
-	}
-	for _, ep := range []byte{epA, epB} {
-		if _, ok := sv.prefixes.lookup(netip.MustParseAddr("127.0.0." + itoa(int(ep)))); !ok {
-			t.Fatalf("the ordinary claim of Endpoint %d was dropped with it", ep)
-		}
-	}
-	// The node's own query is dropped as a hop, not answered as tenant A.
+	// The node's query is dropped as a hop, not answered as tenant A.
 	r := w.call(qopt{t: listen.TCP, src: selfDNSIP}, "www.example.com", dns.TypeA)
 	if !r.Drop {
 		t.Fatalf("a query from a node address got %+v, want the silent drop of the hop guard", r.Msg)
+	}
+	// Another address of the same claim is still A's.
+	id := w.h.identify(&listen.Request{Transport: listen.TCP, Source: netip.MustParseAddrPort("8.8.8.77:5000")}, w.h.set.Load(), w.h.srv.Load(), time.Now())
+	if id.st == nil || id.claim == nil || id.claim.EndpointID[0] != epA {
+		t.Fatalf("the rest of the claim stopped identifying: %+v", id)
+	}
+	// B's ordinary claim is untouched, and so is A's own.
+	for _, ep := range []byte{epA, epB} {
+		id := w.h.identify(&listen.Request{Transport: listen.TCP, Source: netip.MustParseAddrPort("127.0.0." + itoa(int(ep)) + ":5000")}, w.h.set.Load(), w.h.srv.Load(), time.Now())
+		if id.st == nil || id.claim == nil || id.claim.EndpointID[0] != ep {
+			t.Fatalf("the ordinary claim of Endpoint %d does not identify: %+v", ep, id)
+		}
 	}
 }

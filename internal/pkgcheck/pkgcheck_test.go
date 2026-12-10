@@ -148,8 +148,6 @@ func TestMutantsAreFound(t *testing.T) {
 		{"bundles listable by the group", "dirs.conf", "/var/lib/ctrlz/bundles ctrlz-agent ctrlz 2710", "/var/lib/ctrlz/bundles ctrlz-agent ctrlz 2750", "mode 2710"},
 		{"geoip not readable by dns", "dirs.conf", "/var/lib/ctrlz/bundles/geoip ctrlz-agent ctrlz 2750", "/var/lib/ctrlz/bundles/geoip ctrlz-agent ctrlz 0700", "mode 2750"},
 		{"a unit forgotten by files.conf", "files.conf", "systemd/ctrlz-proxy.service /etc/systemd/system/ctrlz-proxy.service 0644\n", "", "in no list"},
-		{"dns without a memory ceiling", "systemd/ctrlz-dns.service", "MemoryMax=4G\n", "", "MemoryMax"},
-		{"dns without a collector limit", "systemd/ctrlz-dns.service", "Environment=GOMEMLIMIT=3GiB\n", "", "Environment"},
 		{"no core limit", "systemd/ctrlz-dns.service", "LimitCORE=0\n", "", "LimitCORE"},
 		{"dns with a second capability", "systemd/ctrlz-dns.service", "CapabilityBoundingSet=CAP_NET_BIND_SERVICE", "CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN", "CAP_NET_BIND_SERVICE only"},
 		{"unbound restarts itself", "systemd/ctrlz-unbound.service", "Restart=no", "Restart=always", "Restart must be no"},

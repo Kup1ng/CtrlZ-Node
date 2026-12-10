@@ -128,14 +128,21 @@ func (c *core) answerCookie(reply *dns.Msg, p cookie.Parsed, src netip.Addr) {
 	}
 }
 
-// parseCookie reads the cookie of a Plain DNS query and says whether it proves
-// the source (a server cookie this node made for this address).
-func (c *core) parseCookie(m *dns.Msg, src netip.Addr) (cookie.Parsed, bool) {
+// parseCookie reads the cookie of a Plain DNS query. validated says the source is
+// proven by a server cookie this node made for this address in the last hour (the
+// flag of L14 and 7.6). fresh says the cookie is also recent (cookie.ProofMaxAge),
+// and only a fresh one opens the larger buckets of the query limits (7.5): a
+// cookie replayed from earlier in the hour proves no more than a guess.
+func (c *core) parseCookie(m *dns.Msg, src netip.Addr) (p cookie.Parsed, validated, fresh bool) {
 	if c.cfg.Cookies == nil {
-		return cookie.Parsed{}, false
+		return cookie.Parsed{}, false, false
 	}
-	p := cookie.Parse(m)
-	return p, p.Present && len(p.Server) > 0 && c.cfg.Cookies.Verify(p.Client, p.Server, src)
+	p = cookie.Parse(m)
+	if !p.Present || len(p.Server) == 0 {
+		return p, false, false
+	}
+	validated, fresh = c.cfg.Cookies.Check(p.Client, p.Server, src)
+	return p, validated, fresh
 }
 
 func (c *core) closed(why CloseReason) {

@@ -37,6 +37,16 @@ const (
 	// cookie up to one hour old, or five minutes from the future.
 	maxAge  = time.Hour
 	maxSkew = 5 * time.Minute
+
+	// ProofMaxAge is how old a server cookie may be and still count as proof of the
+	// source for the query limits (7.5). Plain DNS carries the cookie in clear, so
+	// one query seen on the path hands its server cookie to anyone who can spoof that
+	// address, and for the whole hour of the validity window above. A resolver that
+	// keeps cookies echoes the one from its latest reply, which is seconds old, so a
+	// short window costs it nothing, and a replayer has to stay on the path. The hour
+	// still decides the validated flag of the query (L14, 7.6): that flag only
+	// refreshes a claim and never opens a larger bucket.
+	ProofMaxAge = 2 * time.Minute
 )
 
 // Jar makes and checks server cookies under a secret held in memory.
@@ -60,8 +70,12 @@ type Jar struct {
 }
 
 // New makes a Jar with a fresh random secret.
-func New() (*Jar, error) {
-	j := &Jar{now: time.Now, prevKeep: maxAge + maxSkew}
+func New() (*Jar, error) { return NewWithClock(time.Now) }
+
+// NewWithClock is New with the clock the cookies are stamped and checked by, so a
+// test can age a cookie without sleeping.
+func NewWithClock(now func() time.Time) (*Jar, error) {
+	j := &Jar{now: now, prevKeep: maxAge + maxSkew}
 	if _, err := rand.Read(j.cur[:]); err != nil {
 		return nil, err
 	}
@@ -131,21 +145,31 @@ func (j *Jar) Make(client []byte, src netip.Addr) []byte {
 // Verify reports whether server is a server cookie this node made for client
 // and src, under the current or the previous secret, inside the window.
 func (j *Jar) Verify(client, server []byte, src netip.Addr) bool {
+	valid, _ := j.Check(client, server, src)
+	return valid
+}
+
+// Check is Verify that also says whether the cookie is fresh, made at most
+// ProofMaxAge ago (fresh implies valid). It computes the hash once, so the query
+// path pays for one check whichever of the two it needs.
+func (j *Jar) Check(client, server []byte, src netip.Addr) (valid, fresh bool) {
 	if len(server) != serverLen || server[0] != version {
-		return false
+		return false, false
 	}
 	ts := binary.BigEndian.Uint32(server[4:8])
 	issued := time.Unix(int64(ts), 0)
 	now := j.now()
 	if now.Sub(issued) > maxAge || issued.Sub(now) > maxSkew {
-		return false
+		return false, false
 	}
 	j.mu.RLock()
-	defer j.mu.RUnlock()
-	if hmac.Equal(server[8:], mac(&j.cur, client, ts, src)) {
-		return true
+	ok := hmac.Equal(server[8:], mac(&j.cur, client, ts, src)) ||
+		(j.have && hmac.Equal(server[8:], mac(&j.prev, client, ts, src)))
+	j.mu.RUnlock()
+	if !ok {
+		return false, false
 	}
-	return j.have && hmac.Equal(server[8:], mac(&j.prev, client, ts, src))
+	return true, now.Sub(issued) <= ProofMaxAge
 }
 
 // Parsed is the COOKIE option of a query.

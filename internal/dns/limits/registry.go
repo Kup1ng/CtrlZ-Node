@@ -65,8 +65,12 @@ func (k Key) HasSource() bool { return k.Kind == KeySource }
 //
 // The split exists because the two kinds of query cost the node different risks.
 // An unproven UDP source is the one a reflection flood spoofs, so its bucket is
-// small and its answer is TC=1. A proven source cannot be forged, so the limit for
-// it only guards the node's CPU and is far larger: with one bucket for both, a
+// small and its answer is TC=1. A proven source (a server cookie the node made for
+// the address in the last cookie.ProofMaxAge) cannot be forged by a host that has
+// not seen a reply to that address lately, so the limit for it only guards the
+// node's CPU and is far larger. A cookie seen on the path can be replayed for those
+// minutes, which is why the window is short and the proven buckets stay at ten times
+// the unproven ones and no more: with one bucket for both, a
 // resolver that did everything right (it holds a valid cookie) was cut at 500
 // queries a second and answered TC=1 (the server run of T-374, 2026-12).
 type Proof uint8
@@ -236,9 +240,10 @@ func Default() Registry {
 			Key:  Key{Kind: KeySource, V4Bits: 24, V6Bits: 56},
 			Rate: udpPrefixRate, Burst: udpPrefixBurst, Answer: AnswerTC},
 		// The same two keys for a source the node has proof of (a server cookie it made
-		// for that address): a spoofer cannot reach these buckets, so they only guard
-		// the node's CPU. A stop is still TC=1, which sends the resolver to TCP, where
-		// no per-source limit meets it (L13 (4)).
+		// for that address, made in the last two minutes): a spoofer that has not seen a
+		// reply to that address cannot reach these buckets, so they guard the node's CPU.
+		// A stop is still TC=1, which sends the resolver to TCP, where no per-source
+		// limit meets it (L13 (4)).
 		{Name: "udp-query-addr-proven", Acts: ActsQuery, Transports: []Transport{UDP}, Proof: ProofValid,
 			Key:  Key{Kind: KeySource, V4Bits: 32, V6Bits: 128},
 			Rate: udpProvenAddrRate, Burst: udpProvenAddrBurst, Answer: AnswerTC},

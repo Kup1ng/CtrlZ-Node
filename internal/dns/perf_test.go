@@ -183,12 +183,16 @@ func TestIdentifiedCacheHitAllocationCeiling(t *testing.T) {
 	}
 }
 
-// An identified query with RD=0 is no probe of the shared cache: the node does not
-// serve the cache alone for it, a miss is resolved as for RD=1, so the answer is the
-// same whether another tenant asked for the name before or not (the shared cache
-// is visible to a tenant by time alone, which an RD=1 query has too). The free path
-// refuses RD=0 outright (SC 5.2a point 2); this pins the identified one.
-func TestIdentifiedRD0IsNoCacheOracle(t *testing.T) {
+// An identified query with RD=0 adds no probe of the shared cache beyond what RD=1 has:
+// the node does not serve the cache alone for it, a miss is resolved as for RD=1, so
+// RD=0 never answers empty where RD=1 would answer. This is all the test pins. It does
+// not say that the cache is invisible to a tenant: a hit carries the remaining TTL of
+// the stored answer, the key has no tenant (internal/cache), and tenants on one route
+// and ECS share an entry, so a tenant can read from the TTL when someone on the node last
+// resolved a name, with RD=0 or RD=1 alike. That property of a shared cache is an open
+// question for the owner (PERF-r1-8), not something this test asserts away. The free
+// path refuses RD=0 outright (SC 5.2a point 2); this pins the identified one.
+func TestIdentifiedRD0AddsNoProbeBeyondRD1(t *testing.T) {
 	w := newWorld(t)
 	ask := func(ep byte, rd bool) *dns.Msg {
 		m := mkq("rd0-oracle.example.com", dns.TypeA, qopt{})
@@ -207,9 +211,55 @@ func TestIdentifiedRD0IsNoCacheOracle(t *testing.T) {
 	if len(cold.Answer) == 0 {
 		t.Fatalf("an identified RD=0 miss got an empty answer, which would tell a miss from a hit: %v", cold)
 	}
-	// The same Endpoint asks RD=1: a hit, with the answer the RD=0 query got.
+	// The same Endpoint asks RD=1: a hit, with the answer the RD=0 query got (the same
+	// records; the TTL of a hit is lower by its age, which is the property named above).
 	warm := ask(epB, true)
 	if w.back.hitCount("rd0-oracle.example.com", dns.TypeA) != 1 || len(warm.Answer) != len(cold.Answer) {
 		t.Fatalf("the answers of a miss and a hit differ: %v / %v", cold, warm)
 	}
+}
+
+// allocCeiling measures what one call of fn allocates and fails above the ceilings.
+func allocCeiling(t *testing.T, name string, maxAllocs float64, maxBytes uint64, fn func()) {
+	t.Helper()
+	fn()
+	allocs := testing.AllocsPerRun(200, fn)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	const n = 200
+	for i := 0; i < n; i++ {
+		fn()
+	}
+	runtime.ReadMemStats(&after)
+	per := (after.TotalAlloc - before.TotalAlloc) / n
+	t.Logf("%s: %.0f allocations, %d bytes a query", name, allocs, per)
+	if allocs > maxAllocs {
+		t.Errorf("%s: %.0f allocations a query, ceiling %.0f", name, allocs, maxAllocs)
+	}
+	if per > maxBytes {
+		t.Errorf("%s: %d bytes allocated a query, ceiling %d", name, per, maxBytes)
+	}
+}
+
+// The Plain paths the DoT ceiling above does not cover, which are the ones the T-374 load
+// used: an identified Plain UDP query served from the cache, and a Plain query from a
+// source that has no identity, which is REFUSED at the identity step (on DNS_IP the free
+// path is not open to it).
+// Both have a ceiling on what they allocate, as the DoT hit has (PERF-r1-7).
+func TestPlainQueryAllocationCeilings(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+	claim := netip.AddrPortFrom(netip.MustParseAddr("127.0.0."+itoa(int(epB))), 5000)
+	hit := &listen.Request{Msg: mkq("www.example.com", dns.TypeA, qopt{edns: true}), Transport: listen.UDP, Source: claim, Validated: true}
+	if r := w.h.ServeDNS(ctx, hit); r.Msg == nil || len(r.Msg.Answer) == 0 {
+		t.Fatalf("an identified Plain UDP query got no answer: %+v", r)
+	}
+	// Measured on 2026-12-10: 35 allocations, 9.7 KiB; the ceiling is a third above.
+	allocCeiling(t, "identified Plain UDP hit", 46, 13<<10, func() { w.h.ServeDNS(ctx, hit) })
+	stranger := &listen.Request{Msg: mkq("www.example.com", dns.TypeA, qopt{edns: true}), Transport: listen.UDP, Source: netip.MustParseAddrPort("203.0.113.9:5000")}
+	if r := w.h.ServeDNS(ctx, stranger); r.Msg == nil || r.Msg.Rcode != dns.RcodeRefused {
+		t.Fatalf("a Plain query from a stranger is not REFUSED: %+v", r)
+	}
+	// Measured: 10 allocations, 672 bytes.
+	allocCeiling(t, "Plain query from a stranger", 14, 900, func() { w.h.ServeDNS(ctx, stranger) })
 }

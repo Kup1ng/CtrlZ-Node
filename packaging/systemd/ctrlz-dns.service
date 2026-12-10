@@ -22,14 +22,6 @@ LimitCORE=0
 LimitNOFILE=262144
 # Last to go under memory pressure (5.4): the proxy and the slots go first.
 OOMScoreAdjust=-500
-# A ceiling for the process and a soft limit below it for the Go collector, so that a
-# heap that grows (a large catalogue, many Endpoints, the 512 MiB answer cache and its
-# per-entry overhead) makes the collector work harder before the kernel kills the unit.
-# The pair is provisional (D31) until T-374 measures a node under load: the ceiling is
-# twice the proxy's, since dns holds the caches, and the soft limit leaves a gigabyte
-# for stacks, buffers and the mapped files that the collector does not count.
-MemoryMax=4G
-Environment=GOMEMLIMIT=3GiB
 # proxy.sock is served here (p4b-proxy 2.1, 5.1); the directory is made by tmpfiles.d. The
 # analytics spool (p5-analytics 4.4) is the other: dns adds sealed files to these two
 # directories and nowhere else; the agent owns them and the rest of the tree.

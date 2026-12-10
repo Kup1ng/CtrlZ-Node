@@ -3,16 +3,21 @@ package listen
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
 
+	"github.com/Kup1ng/CtrlZ-Node/internal/dns/cookie"
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/limits"
 )
 
@@ -634,37 +639,11 @@ func nopReader(b []byte) io.ReadCloser { return io.NopCloser(bytes.NewReader(b))
 // so the test also fails when the small bucket is made large for everyone.
 func TestUDPValidCookieHasItsOwnLimit(t *testing.T) {
 	f := newFixture(t)
-	cl := &dns.Client{Net: "udp", Timeout: time.Second}
-	mk := func(ck string) *dns.Msg {
-		m := mkq("www.example.org.", dns.TypeA)
-		m.SetEdns0(1232, false)
-		if ck != "" {
-			m.IsEdns0().Option = append(m.IsEdns0().Option, &dns.EDNS0_COOKIE{Code: dns.EDNS0COOKIE, Cookie: ck})
-		}
-		return m
-	}
-	// The first query, with a client cookie only, is answered with a server cookie.
-	r, _, err := cl.Exchange(mk("0102030405060708"), f.addr(UDP))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ck string
-	for _, o := range r.IsEdns0().Option {
-		if c, ok := o.(*dns.EDNS0_COOKIE); ok {
-			ck = c.Cookie
-		}
-	}
-	if len(ck) != 48 {
-		t.Fatalf("no server cookie in the first reply: %q", ck)
-	}
-	conn, err := cl.Dial(f.addr(UDP))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
+	ck := f.serverCookie("0102030405060708")
+	conn, cl := udpConn(t, f)
 	proven := 0
 	for i := 0; i < 400; i++ {
-		r, _, err := cl.ExchangeWithConn(mk(ck), conn)
+		r, _, err := cl.ExchangeWithConn(cookieQuery(ck), conn)
 		if err != nil {
 			t.Fatalf("proven query %d: %v", i, err)
 		}
@@ -674,17 +653,113 @@ func TestUDPValidCookieHasItsOwnLimit(t *testing.T) {
 		proven++
 	}
 	// The same address with no cookie: 400 queries in a moment pass the burst of 200.
-	cut := 0
-	for i := 0; i < 400; i++ {
-		r, _, err := cl.ExchangeWithConn(mk(""), conn)
+	if cut := cutOf(t, cl, conn, 400, ""); cut < 100 {
+		t.Fatalf("only %d of 400 unproven queries were cut (proven %d): the small bucket is gone", cut, proven)
+	}
+}
+
+// Only a server cookie the node made for the source, a moment ago, opens the proven
+// buckets. Each case sends 400 queries at once from one address with a cookie that is
+// well formed and current but not the node's (a random hash), one the node made for
+// another address, and the node's own cookie from ten minutes ago, which is inside the
+// hour of L14 and outside cookie.ProofMaxAge. Every one must meet the small bucket: a
+// regression to "any server cookie proves the source" or "a cookie of the hour proves
+// it" would let a spoofed flood reach buckets ten times larger and get full-size
+// replies (PERF-r1-3, PERF-r1-6).
+func TestUDPCookieThatIsNotProofStaysInSmallBucket(t *testing.T) {
+	const client = "0102030405060708"
+	// aged builds a fixture on a jar whose clock a case can move.
+	aged := func(t *testing.T) (*fixture, *cookie.Jar, *atomic.Int64) {
+		var offset atomic.Int64
+		jar, err := cookie.NewWithClock(func() time.Time { return time.Now().Add(time.Duration(offset.Load())) })
 		if err != nil {
-			t.Fatalf("unproven query %d: %v", i, err)
+			t.Fatal(err)
+		}
+		return newFixture(t, withJar(jar)), jar, &offset
+	}
+	run := func(name string, value func(t *testing.T, f *fixture, jar *cookie.Jar, offset *atomic.Int64) string) {
+		t.Run(name, func(t *testing.T) {
+			f, jar, offset := aged(t)
+			ck := value(t, f, jar, offset)
+			conn, cl := udpConn(t, f)
+			if cut := cutOf(t, cl, conn, 400, ck); cut < 100 {
+				t.Fatalf("only %d of 400 queries were cut: this cookie reached the proven buckets", cut)
+			}
+		})
+	}
+	run("random hash", func(*testing.T, *fixture, *cookie.Jar, *atomic.Int64) string {
+		sc := make([]byte, 16)
+		_, _ = rand.Read(sc)
+		sc[0] = 1 // the version and the time of now, so that only the hash can refuse it
+		binary.BigEndian.PutUint32(sc[4:8], uint32(time.Now().Unix()))
+		return client + hex.EncodeToString(sc)
+	})
+	run("made for another address", func(t *testing.T, _ *fixture, jar *cookie.Jar, _ *atomic.Int64) string {
+		return client + hex.EncodeToString(jar.Make(mustHex(t, client), netip.MustParseAddr("127.0.0.2")))
+	})
+	run("ten minutes old", func(t *testing.T, f *fixture, _ *cookie.Jar, offset *atomic.Int64) string {
+		old := f.serverCookie(client)
+		offset.Store(int64(10 * time.Minute))
+		return old
+	})
+	// That cookie is still valid for L14 and 7.6: the query is answered in full and
+	// the handler is told the source is validated, so a claim stays fresh.
+	t.Run("ten minutes old still validates", func(t *testing.T) {
+		f, _, offset := aged(t)
+		old := f.serverCookie(client)
+		offset.Store(int64(10 * time.Minute))
+		conn, cl := udpConn(t, f)
+		f.stub.Reset()
+		r, _, err := cl.ExchangeWithConn(cookieQuery(old), conn)
+		if err != nil || r.Truncated {
+			t.Fatalf("%v %v", r, err)
+		}
+		if rq := f.stub.Requests(); len(rq) != 1 || !rq[0].Validated {
+			t.Fatalf("a cookie of the hour did not validate the source: %+v", rq)
+		}
+	})
+}
+
+func mustHex(t *testing.T, s string) []byte {
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// udpConn opens one UDP socket to the listener, so every query comes from one source.
+func udpConn(t *testing.T, f *fixture) (*dns.Conn, *dns.Client) {
+	cl := &dns.Client{Net: "udp", Timeout: time.Second}
+	conn, err := cl.Dial(f.addr(UDP))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn, cl
+}
+
+// cookieQuery is an ordinary A query with the COOKIE option value ck (none when empty).
+func cookieQuery(ck string) *dns.Msg {
+	m := mkq("www.example.org.", dns.TypeA)
+	m.SetEdns0(1232, false)
+	if ck != "" {
+		setCookie(m, ck)
+	}
+	return m
+}
+
+// cutOf sends n queries with the cookie ck and counts the ones answered TC=1.
+func cutOf(t *testing.T, cl *dns.Client, conn *dns.Conn, n int, ck string) int {
+	cut := 0
+	for i := 0; i < n; i++ {
+		r, _, err := cl.ExchangeWithConn(cookieQuery(ck), conn)
+		if err != nil {
+			t.Fatalf("query %d: %v", i, err)
 		}
 		if r.Truncated {
 			cut++
 		}
 	}
-	if cut < 100 {
-		t.Fatalf("only %d of 400 unproven queries were cut (proven %d): the small bucket is gone", cut, proven)
-	}
+	return cut
 }
