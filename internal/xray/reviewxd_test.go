@@ -623,3 +623,52 @@ func TestReconcileKeepsPendingOfACrashMarkedDebt(t *testing.T) {
 		t.Errorf("status %v after reconcile, want pending", k)
 	}
 }
+
+// Tests of round 3 of the review of package XD.
+
+// XD-r3-1: a pending status on a crash-marked hash is kept only while a restore verdict is owed.
+// With no debt nothing renders the hash and nothing would ever judge it, so reconcile shows the
+// crash like it does for any other status on a marked hash.
+func TestReconcileRestampsPendingOfACrashMarkedHashWithNoDebt(t *testing.T) {
+	r, c := editedConfigStopped(t)
+	m := r.m
+	id := hexID(1)
+	m.st.Crashed[id] = c.hash
+	m.setStatus(id, kPending, "", c.hash)
+	m.reconcile(t.Context())
+	if s := m.status[id]; s == nil || s.kind != kLastGood || s.err != "crashed" {
+		t.Errorf("status %+v with no debt, want last_good crashed", s)
+	}
+	// The pending kept while a debt is owed is TestReconcileKeepsPendingOfACrashMarkedDebt.
+}
+
+// XD-r3-2: a rebuild that fails for good refuses the configs that wait for it, but not one whose
+// fragment is crash-marked or whose good fragment is owed a verdict: that one keeps its own
+// pending (the crash) and waits for retestRestored.
+func TestRebuildFailureLeavesAMarkedOrOwedConfigAlone(t *testing.T) {
+	r, c := editedConfigStopped(t)
+	m := r.m
+	id := hexID(1)
+	fail := func() {
+		m.queueRebuild(rbBase, "")
+		rb := m.rb
+		rb.tries = 2
+		m.rbFail(rb, "ctl")
+	}
+	m.st.Crashed[id] = c.hash
+	m.owe(id, "good", c.hash, c.acc)
+	m.setStatus(id, kPending, "", c.hash)
+	fail()
+	if s := m.status[id]; s == nil || s.kind != kPending || !s.retryAt.IsZero() {
+		t.Errorf("a marked and owed config was refused by the rebuild: %+v", s)
+	}
+	// A config with no mark and no debt still gets the node's text.
+	delete(m.st.Crashed, id)
+	m.forgive(id)
+	m.setStatus(id, kPending, "", c.hash)
+	m.dropRebuild()
+	fail()
+	if s := m.status[id]; s == nil || s.kind == kPending || s.retryAt.IsZero() {
+		t.Errorf("a plain pending config was not refused: %+v", s)
+	}
+}

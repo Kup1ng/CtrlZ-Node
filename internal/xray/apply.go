@@ -98,8 +98,12 @@ func (m *Manager) reconcile(ctx context.Context) {
 				// nothing renders a marked hash) must not keep showing an earlier applied (XD r1-1).
 				// A pending status is the verdict owed by the binary (putBack stamps it while the good
 				// fragment waits); restamping it refused would show an edit as refused before anything
-				// judged it (XD r2-1).
-				if s := m.status[id]; s == nil || s.hash != c.hash || s.acc != c.acc || (s.kind != kRefused && s.kind != kLastGood && s.kind != kPending) {
+				// judged it (XD r2-1). It is kept only while a restore verdict is owed for this
+				// config: nothing renders a marked hash, so once the debt is gone (forgiven by
+				// retestRestored, or a rebuild stamped pending on a marked hash) no path would turn
+				// it into a verdict and the admin would never be told it crashed (XD r3-1).
+				_, owed := m.st.Restore[id]
+				if s := m.status[id]; s == nil || s.hash != c.hash || s.acc != c.acc || (s.kind != kRefused && s.kind != kLastGood && !(s.kind == kPending && owed)) {
 					kind := kRefused
 					if m.running(id) != nil {
 						kind = kLastGood
