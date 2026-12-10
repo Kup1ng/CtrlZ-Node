@@ -76,13 +76,26 @@ func TestForgedAndOldGrantsOnPort80ReachNoExitThroughTheRealProxy(t *testing.T) 
 	}
 
 	// One name in the target and another in Host (15.2: absolute-form with another
-	// host), and a CONNECT: refused before dns is asked. The same request with the two
-	// names alike is the control.
+	// host), and a CONNECT. The allowed name pub.example.com, which has a live Grant, is
+	// the target of each, so that only the proxy's own check can refuse it: were that
+	// check gone, the proxy would judge pub.example.com, find the Grant and dial the exit.
+	// dns must also count nothing new, which shows the refusal came before it was asked.
 	opensOnHTTP(t, a80, exit, "pub.example.com")
-	connect := []byte("CONNECT www.bank.example:443 HTTP/1.1\r\nHost: pub.example.com\r\n\r\n")
-	refusedWith(t, a80, exit, connect, "pub.example.com", "CONNECT")
-	mismatch := []byte("GET http://www.bank.example/ HTTP/1.1\r\nHost: pub.example.com\r\n\r\n")
-	refusedWith(t, a80, exit, mismatch, "pub.example.com", "a target that names another host than Host")
+	verdicts := func() uint64 {
+		return g.count("lookup_none") + g.count("never_proxied") + g.count("unsafe")
+	}
+	seen := verdicts()
+	for label, req := range map[string]string{
+		"CONNECT to the allowed name":                  "CONNECT pub.example.com:443 HTTP/1.1\r\nHost: pub.example.com\r\n\r\n",
+		"allowed target, Host of a name with no Grant": "GET http://pub.example.com/ HTTP/1.1\r\nHost: other.example.net\r\n\r\n",
+		"allowed target, Host of a listed name":        "GET http://pub.example.com/ HTTP/1.1\r\nHost: www.bank.example\r\n\r\n",
+		"listed target, Host of the allowed name":      "GET http://www.bank.example/ HTTP/1.1\r\nHost: pub.example.com\r\n\r\n",
+	} {
+		refusedWith(t, a80, exit, []byte(req), "pub.example.com", label)
+	}
+	if verdicts() != seen {
+		t.Fatal("dns was asked about a request the proxy must refuse before asking (15.2)")
+	}
 	alike := []byte("GET http://pub.example.com/ HTTP/1.1\r\nHost: pub.example.com\r\n\r\n")
 	connectsToExit(t, a80, alike, "an absolute-form target that agrees with Host").Close()
 
@@ -119,8 +132,11 @@ func stillOpen(c net.Conn) bool {
 	return ok && ne.Timeout()
 }
 
-// ended waits until the proxy has closed a held connection and its leg to the exit.
-func ended(t *testing.T, c net.Conn, exit *fakeExit, legsClosedBefore int64, why string) {
+// ended waits until the proxy has closed a held connection and its leg to the exit. The
+// held connection is the only one still live when it is called, so the leg check is that
+// every leg ever dialled is closed: counting closes from a snapshot would let the late
+// close of an earlier leg stand for the held one.
+func ended(t *testing.T, c net.Conn, exit *fakeExit, why string) {
 	t.Helper()
 	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
 	var b [1]byte
@@ -131,7 +147,7 @@ func ended(t *testing.T, c net.Conn, exit *fakeExit, legsClosedBefore int64, why
 	if ne, ok := err.(net.Error); ok && ne.Timeout() {
 		t.Fatalf("%s: the held connection was still open after 5 s", why)
 	}
-	for deadline := time.Now().Add(5 * time.Second); exit.closed.Load() <= legsClosedBefore; time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(5 * time.Second); exit.closed.Load() < exit.dials.Load(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("%s: the leg to the exit was left open", why)
 		}
@@ -188,10 +204,9 @@ func TestAGrantDoesNotOutliveACutLinkOrARestartedDNSPastTheList(t *testing.T) {
 	// connection, and what the old Grant may do is nothing.
 	r.cutLink()
 	cur.Store(listed)
-	legs := exit.closed.Load()
 	r.restoreLink()
 	r.waitServing()
-	ended(t, held, exit, legs, "the name joined the list while the link was cut")
+	ended(t, held, exit, "the name joined the list while the link was cut")
 	dials, got := exit.dials.Load(), exit.bytes.Load()
 	before := g.count("never_proxied") + g.count("lookup_none")
 	closedWithNoByte(t, r.addr("443"), exit, name, "old Grant, list changed during the cut")
@@ -228,10 +243,9 @@ func TestAGrantDoesNotOutliveACutLinkOrARestartedDNSPastTheList(t *testing.T) {
 	// D: the name joins the list, then dns restarts. The new dns reads the open list of
 	// the proxy and ends the connection whose name is listed, before the proxy listens.
 	cur.Store(listed)
-	legs = exit.closed.Load()
 	r.restartDNS()
 	r.waitServing()
-	ended(t, held, exit, legs, "dns restarted with the name on the list")
+	ended(t, held, exit, "dns restarted with the name on the list")
 	dials, got = exit.dials.Load(), exit.bytes.Load()
 	closedWithNoByte(t, r.addr("443"), exit, name, "dns restarted with the name on the list")
 	closedOnHTTP(t, r.addr("80"), exit, name, "dns restarted with the name on the list")
@@ -294,7 +308,9 @@ func TestIranianAndForeignNamesDialTheRightInboundThroughTheRealProxy(t *testing
 			if c.geo == nil {
 				w.h.cfg.Geo = nil
 			}
-			ask(t, w, g, c.name)
+			if c.socks != "" {
+				ask(t, w, g, c.name)
+			}
 			addr := r.addr(port)
 			first := e2eClientHello(t, c.name)
 			if port == "80" {
@@ -302,7 +318,15 @@ func TestIranianAndForeignNamesDialTheRightInboundThroughTheRealProxy(t *testing
 			}
 			label := c.label + " on port " + port
 			if c.socks == "" {
+				// A real query for this name is refused at Put, so no Grant would exist and
+				// the connection would close for lack of one. Plant the Grant instead, so
+				// that only the verdict's address checks can stop it, and see them do it.
+				g.plant(t, c.name, epP1, 5)
+				unsafe := g.count("unsafe")
 				refusedWith(t, addr, exit, first, c.name, label)
+				if g.count("unsafe") <= unsafe {
+					t.Errorf("%s: the verdict did not stop an Iranian address beside a private one as unsafe", label)
+				}
 				continue
 			}
 			mark := exit.mark()
