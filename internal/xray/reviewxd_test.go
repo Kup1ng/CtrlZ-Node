@@ -99,6 +99,7 @@ func legacyDebt(t *testing.T, r *rig) {
 		t.Fatal("state.json holds no restore")
 	}
 	delete(raw, "restore_failed")
+	delete(raw, "restore_start") // the flag is as new as restore_failed
 	b, _ = json.Marshal(raw)
 	if err := os.WriteFile(p, b, 0o600); err != nil {
 		t.Fatal(err)
@@ -143,8 +144,8 @@ func TestLegacyDebtTakesTheFailedHashFromTheCrashMark(t *testing.T) {
 	if got := m.st.RestoreFailed["aa"]; got != "marked" {
 		t.Errorf("aa failed %q, want the crash mark", got)
 	}
-	if got := m.st.RestoreFailed["bb"]; got != "wanted" {
-		t.Errorf("bb failed %q, want the wanted hash", got)
+	if got := m.st.RestoreFailed["bb"]; got != unknownFailed {
+		t.Errorf("bb failed %q, want the sentinel: no mark names a fragment (XD r1-3, r1-6)", got)
 	}
 	if _, ok := m.st.RestoreFailed["cc"]; ok {
 		t.Error("a debt of a config that is not wanted got a failed hash")
@@ -418,7 +419,7 @@ func TestSameListOfTheFailedFragmentStaysJudgedAndHeld(t *testing.T) {
 	if !r.m.debtHolds(hexID(1), c) {
 		t.Error("the fragment that failed was not held")
 	}
-	if !r.m.judgedWanted(hexID(1), c, r.m.st.RestoreFailed[hexID(1)], r.m.failedAccOf(hexID(1), c)) {
+	if !r.m.judgedWanted(hexID(1), c, r.m.st.RestoreFailed[hexID(1)], r.m.failedAccOf(hexID(1), c), true) {
 		t.Error("the fragment that failed is not judged")
 	}
 }
@@ -440,4 +441,147 @@ func TestLegacyDebtLearnsTheFailedList(t *testing.T) {
 	if _, has := m.st.RestoreFailedAcc["bb"]; has {
 		t.Error("bb got the list of an edit, not of the fragment that failed")
 	}
+}
+
+// Tests of round 2 of the review of package XD (round 1 of the findings that follow).
+
+// editedConfigStopped leaves config 1 running its edit (.8) with .7 as its good file, the agent
+// stopped, so a test drives the manager's own steps one at a time.
+func editedConfigStopped(t *testing.T) (*rig, *cfgRec) {
+	t.Helper()
+	r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+	editedConfigRunning(t, r)
+	r.stop()
+	c := r.m.wanted[hexID(1)]
+	if c == nil || r.m.running(hexID(1)) == nil {
+		t.Fatal("the edit does not run")
+	}
+	return r, c
+}
+
+// XD-r1-1: a third end that meets a list-only edit (the wanted fragment is the running one, the
+// accepted list is another) stamps nothing, but the mark is by hash, so nothing renders the
+// fragment any more. Reconcile must show the crash, not keep the earlier applied.
+func TestThirdEndWithAListOnlyEditPendingDoesNotStayApplied(t *testing.T) {
+	r, c := editedConfigStopped(t)
+	m := r.m
+	if s := m.status[hexID(1)]; s == nil || s.kind != kApplied {
+		t.Fatalf("setup: the edit is not applied: %+v", s)
+	}
+	c.acc = accKey([]string{"streamSettings.newKey"}) // only the list changed
+	if !m.putBack(t.Context()) {
+		t.Fatal("the third end changed nothing")
+	}
+	m.reconcile(t.Context())
+	s := m.status[hexID(1)]
+	if s == nil || s.kind != kLastGood || s.err != "crashed" || s.acc != c.acc {
+		t.Errorf("status after a third end over a list-only edit: %+v", s)
+	}
+}
+
+// startFailOver makes the first of two failed starts already counted and runs the second.
+func startFailOver(t *testing.T, m *Manager) {
+	t.Helper()
+	m.startFails = []time.Time{m.opt.Now()}
+	m.onStartFail(t.Context())
+}
+
+// XD-r1-2, r1-5: a failed start judges no fragment. The good fragment's refusal (by the binary,
+// or by the table) is not a verdict on the wanted one, also when only its accepted list was
+// changed since it started: nothing may be stamped, and reconcile must try it.
+func TestStartFailRefusalOfTheGoodFragmentStampsNoUnjudgedEdit(t *testing.T) {
+	cases := map[string]func(r *rig){
+		"binary refuses the good": func(r *rig) {
+			r.setTestAnswer(func() error { return &CtlError{Exit: 23, Text: "failed to load config: old spelling"} })
+		},
+		"table refuses the good": func(r *rig) {
+			g, _ := r.good(hexID(1))
+			g.Frag = []byte(bogusFrag())
+			g.Accepted = nil
+			b, _ := json.Marshal(g)
+			if err := os.WriteFile(r.m.goodPath(hexID(1)), b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			r, c := editedConfigStopped(t)
+			setup(r)
+			c.acc = accKey([]string{"streamSettings.newKey"})
+			startFailOver(t, r.m)
+			if r.m.running(hexID(1)) != nil {
+				t.Fatal("a refused good fragment runs")
+			}
+			if r.m.waitsForAdmin(c) {
+				t.Errorf("the good fragment's refusal froze the wanted one: %+v", r.m.status[hexID(1)])
+			}
+		})
+	}
+}
+
+// XD-r1-2: an edit that already stands refused keeps its own text over the good fragment's.
+func TestStartFailKeepsTheTextOfARefusedEdit(t *testing.T) {
+	r, c := editedConfigStopped(t)
+	r.m.setStatus(hexID(1), kRefused, "its own error", c.hash)
+	r.setTestAnswer(func() error { return &CtlError{Exit: 23, Text: "failed to load config: old spelling"} })
+	startFailOver(t, r.m)
+	if s := r.m.status[hexID(1)]; s == nil || s.kind != kRefused || s.err != "its own error" {
+		t.Errorf("status %+v, want the edit's own refusal", s)
+	}
+}
+
+// XD-r1-4: the debt of a failed start holds the fragment that ran out until the good one is
+// back, but judges nothing. When the ctl answers, the good fragment runs and the edit is then
+// tried and runs, the same as when the ctl had answered at once; it is not stamped last_good
+// "crashed" and frozen.
+func TestStartFailDebtDoesNotFreezeTheRunningEditWhenTheCtlAnswers(t *testing.T) {
+	r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+	good := owedWithSilentCtl(t, r)
+	if !r.persisted().RestoreStart[hexID(1)] {
+		t.Error("the debt of a failed start is not marked as such in state.json")
+	}
+	r.setTestAnswer(nil)
+	r.eventually("the edit runs and the debt is gone", func() bool {
+		x := r.runningRec(hexID(1))
+		k, _ := r.stateOf(1)
+		return x != nil && x.Hash != good.Hash && k == kApplied && len(r.persisted().Restore) == 0
+	})
+}
+
+// XD-r1-3, r1-6: a debt of an older agent with no crash mark names no failed fragment, whatever
+// is wanted: that agent did not hold the wanted fragment, so it may be an edit that was pending.
+func TestLegacyDebtWithNoMarkJudgesAndHoldsNothing(t *testing.T) {
+	m := newRig(t, nil).m
+	m.loadState()
+	m.st.Restore["aa"] = "good"
+	c := &cfgRec{hex: "aa", hash: "edit", acc: accKey(nil)}
+	m.wanted["aa"] = c
+	m.fillLegacyDebts()
+	failed := m.st.RestoreFailed["aa"]
+	if failed == "" || failed == c.hash {
+		t.Fatalf("failed %q: it names the wanted fragment or none", failed)
+	}
+	if m.debtHolds("aa", c) {
+		t.Error("the wanted fragment is held out")
+	}
+	if m.judgedWanted("aa", c, failed, m.failedAccOf("aa", c), true) {
+		t.Error("the wanted fragment counts as judged")
+	}
+}
+
+// XD-r1-3, r1-6 end to end: after the upgrade the ctl answers, the good fragment is put back and
+// the wanted edit is tried and runs.
+func TestLegacyDebtWithNoMarkLeavesThePendingEditToBeTried(t *testing.T) {
+	r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+	good := owedWithSilentCtl(t, r)
+	legacyDebt(t, r)
+	r.config(xc(1, 7, 1, vless("198.51.100.8")))
+	r.waitState(1, kPending)
+	r.setTestAnswer(nil)
+	r.eventually("the edit runs and the debt is gone", func() bool {
+		x := r.runningRec(hexID(1))
+		k, _ := r.stateOf(1)
+		return x != nil && x.Hash != good.Hash && k == kApplied && len(r.persisted().Restore) == 0
+	})
 }

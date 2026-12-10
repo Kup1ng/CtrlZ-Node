@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -149,10 +150,21 @@ func TestOwedGoodFragmentIsNotOvertakenByTheEdit(t *testing.T) {
 	good, _ := r.good(hexID(1))
 	// The good fragment goes to 198.51.100.7, the edit to 198.51.100.8.
 	var goodAnswers atomic.Bool
+	var seenMu sync.Mutex
+	var order []string // the fragments the ctl was asked about once it answers for the good one
 	r.ctl.mu.Lock()
 	r.ctl.onCall = func(c sock.CtlRun) error {
-		if c.Op == sock.OpTest && bytes.Contains(c.Stdin, []byte("198.51.100.7")) && !goodAnswers.Load() {
+		if c.Op != sock.OpTest {
+			return nil
+		}
+		isGood := bytes.Contains(c.Stdin, []byte("198.51.100.7"))
+		if isGood && !goodAnswers.Load() {
 			return ctlNoVerdict["no answer"]
+		}
+		if goodAnswers.Load() {
+			seenMu.Lock()
+			order = append(order, map[bool]string{true: "good", false: "edit"}[isGood])
+			seenMu.Unlock()
 		}
 		return nil
 	}
@@ -174,9 +186,17 @@ func TestOwedGoodFragmentIsNotOvertakenByTheEdit(t *testing.T) {
 		x := r.runningRec(hexID(1))
 		return x != nil && x.Hash == good.Hash
 	})
-	time.Sleep(300 * time.Millisecond)
-	if x := r.runningRec(hexID(1)); x == nil || x.Hash != good.Hash {
-		t.Error("the edit replaced the restored good fragment")
+	// The edit is no longer held once the good fragment is back, and it is then tried like any
+	// edit (a failed start judged it no more than any other config): it runs, after the good
+	// fragment was asked about and put back, never ahead of it (XD r1-4).
+	r.eventually("the edit runs after the good fragment", func() bool {
+		x := r.runningRec(hexID(1))
+		return x != nil && x.Hash != good.Hash
+	})
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	if len(order) == 0 || order[0] != "good" {
+		t.Errorf("the ctl was asked in the order %v, want the good fragment first", order)
 	}
 }
 

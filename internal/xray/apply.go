@@ -93,7 +93,10 @@ func (m *Manager) reconcile(ctx context.Context) {
 		if mark := m.st.Crashed[id]; mark != "" {
 			if mark == c.hash {
 				// Nothing renders a marked hash (7.5 step 4); the admin sees why.
-				if s := m.status[id]; s == nil || s.hash != c.hash {
+				// Restamped unless the status already is a verdict for this fragment under this
+				// list: the mark is by hash alone, so an edit of the list only (never tried, since
+				// nothing renders a marked hash) must not keep showing an earlier applied (XD r1-1).
+				if s := m.status[id]; s == nil || s.hash != c.hash || s.acc != c.acc || (s.kind != kRefused && s.kind != kLastGood) {
 					kind := kRefused
 					if m.running(id) != nil {
 						kind = kLastGood
@@ -814,7 +817,7 @@ func (m *Manager) putBack(ctx context.Context) bool {
 		wantedHash := r.Hash
 		if c := m.wanted[r.ID]; c != nil {
 			wantedHash = ""
-			if m.judgedWanted(r.ID, c, r.Hash, accKey(r.Accepted)) {
+			if m.judgedWanted(r.ID, c, r.Hash, accKey(r.Accepted), true) {
 				wantedHash = c.hash
 			}
 		}
@@ -868,6 +871,8 @@ func (m *Manager) putBack(ctx context.Context) bool {
 	m.st.Running = next
 	m.st.Retired = nil
 	m.rewriteAndRestart(ctx)
+	// A wanted fragment that got no status (nothing judged it) is tried by the next reconcile.
+	m.queueReconcile()
 	return true
 }
 
@@ -966,25 +971,44 @@ func (m *Manager) onStartFail(ctx context.Context) {
 		if !ok {
 			continue
 		}
+		// A failed start ends the process for the whole slot and marks no config (7.5), so it
+		// judged no fragment: neither the one that ran nor an edit wanted since. The good
+		// fragment's refusal is stamped only on a wanted fragment that already stands refused
+		// or last_good under its list, with that fragment's own text; any other is left
+		// without a status and reconcile tries it (XD r1-2, r1-5).
+		stamp := ""
+		if c := m.wanted[r.ID]; c != nil && m.verdictOn(r.ID, c) != nil {
+			stamp = c.hash
+		}
 		rr, refusal := m.restoreGood(r, g)
 		if refusal != "" {
 			m.dropRefusedGood(r.ID, refusal)
-			m.setStatus(r.ID, kRefused, refusal, r.Hash)
+			if stamp != "" {
+				m.setStatus(r.ID, kRefused, m.refusedWith(r.ID, stamp, refusal), stamp)
+			}
 			continue
 		}
-		switch m.testRestored(ctx, rr, r.Hash) {
+		switch m.testRestored(ctx, rr, stamp) {
 		case restoreRefused:
 			continue
 		case restoreNoVerdict:
-			// Left out of the file until the binary has judged it (B5 r1-1, r1-4).
-			m.owe(r.ID, rr.Hash, r.Hash, accKey(r.Accepted))
-			m.setStatus(r.ID, kPending, "crashed", r.Hash)
+			// Left out of the file until the binary has judged it (B5 r1-1, r1-4). The debt
+			// holds the fragment that ran out of the slot but judges nothing (XD r1-4).
+			m.oweAfterStart(r.ID, rr.Hash, r.Hash, accKey(r.Accepted))
+			if stamp != "" {
+				m.setStatus(r.ID, kRefused, m.refusedWith(r.ID, stamp, "crashed"), stamp)
+			} else {
+				m.setStatus(r.ID, kPending, "crashed", r.Hash)
+			}
 			continue
 		}
 		next = append(next, rr)
 	}
 	m.st.Running = next
 	m.rewriteAndRestart(ctx)
+	// A config left out with no status (a failed start judges none) is tried by the next
+	// reconcile; nothing else would wake the loop for it (XD r1-2, r1-5).
+	m.queueReconcile()
 }
 
 // restoreVerdict is what the -test of a restored fragment said.
@@ -1057,6 +1081,20 @@ func (m *Manager) forgive(id string) {
 	delete(m.st.Restore, id)
 	delete(m.st.RestoreFailed, id)
 	delete(m.st.RestoreFailedAcc, id)
+	delete(m.st.RestoreStart, id)
+}
+
+// oweAfterStart is owe for a debt that a failed start wrote. Such a debt holds the fragment
+// that ran out of the slot until the good one is back (an edit tried first would be run, or
+// found no good fragment, depending on when the ctl answers), but the start judged no config:
+// when the good fragment is back, reconcile tries that fragment instead of stamping it
+// last_good "crashed" and freezing it (XD r1-4).
+func (m *Manager) oweAfterStart(id, good, failed, failedAcc string) {
+	m.owe(id, good, failed, failedAcc)
+	if m.st.RestoreStart == nil {
+		m.st.RestoreStart = map[string]bool{}
+	}
+	m.st.RestoreStart[id] = true
 }
 
 // failedAccOf is the accepted list the failed fragment of the debt of id ran under. A debt
@@ -1093,10 +1131,11 @@ func (m *Manager) debtHolds(id string, c *cfgRec) bool {
 // failed (hash) under failedAcc (accepted list) has been judged: it is that fragment, with the
 // same list (the hash does not cover it, XD r4-1), or an edit that was already refused
 // (a refusal is a verdict). Only a judged fragment may take a status that comes out of the
-// restore of the good one. An edit nothing has judged gets none: a status for its hash would
+// restore of the good one. failedJudged is false for a debt of a failed start, which judged no
+// fragment (XD r1-4). An edit nothing has judged gets none: a status for its hash would
 // make reconcile treat it as judged (waitsForAdmin) and never try it (O11N r6-1, XD r1-1).
-func (m *Manager) judgedWanted(id string, c *cfgRec, failed, failedAcc string) bool {
-	if failed != "" && failed == c.hash && failedAcc == c.acc {
+func (m *Manager) judgedWanted(id string, c *cfgRec, failed, failedAcc string, failedJudged bool) bool {
+	if failedJudged && failed != "" && failed == c.hash && failedAcc == c.acc {
 		return true
 	}
 	return m.verdictOn(id, c) != nil
@@ -1149,11 +1188,14 @@ func (m *Manager) restoreWhy(id, hash string) string {
 	return "crashed"
 }
 
+// unknownFailed is the failed hash of a legacy debt that names none. It matches no fragment.
+const unknownFailed = "unknown"
+
 // fillLegacyDebts gives a debt that an older agent wrote (restore without restore_failed) the
 // hash of the fragment that failed, so a later edit is judged and not held or stamped as if
-// it had failed. The crash mark names it when there is one; otherwise the fragment wanted
-// when the agent first runs is the best estimate, since the older agent held every wanted
-// fragment and so none newer than the debt could have run (XD r1-2, r1-5).
+// it had failed. The crash mark names it when there is one; otherwise none is known and the
+// debt is against no fragment (unknownFailed): the older agent did not hold the wanted
+// fragment, so what is wanted may be an edit nothing has judged (XD r1-3, r1-6).
 func (m *Manager) fillLegacyDebts() {
 	for id := range m.st.Restore {
 		if m.st.RestoreFailed[id] != "" {
@@ -1162,12 +1204,14 @@ func (m *Manager) fillLegacyDebts() {
 		}
 		failed := m.st.Crashed[id]
 		if failed == "" {
-			if c := m.wanted[id]; c != nil {
-				failed = c.hash
+			if m.wanted[id] == nil {
+				continue // not wanted: retestRestored forgives it
 			}
-		}
-		if failed == "" {
-			continue // not wanted: retestRestored forgives it
+			// No mark: the agent that wrote the debt did not hold the wanted fragment (it had
+			// no debtHolds), so an edit may have been wanted and untried when it stopped. No
+			// fragment is known to have failed: the sentinel matches no hash, so nothing is
+			// held and nothing is judged, and reconcile tries what is wanted (XD r1-3, r1-6).
+			failed = unknownFailed
 		}
 		if m.st.RestoreFailed == nil {
 			m.st.RestoreFailed = map[string]string{}
@@ -1178,8 +1222,8 @@ func (m *Manager) fillLegacyDebts() {
 }
 
 // fillLegacyAcc gives a debt that has a failed hash but no recorded list the list of the wanted
-// config, when that config is the fragment that failed: the older agent held every wanted
-// fragment, so none under another list could have run (XD r4-1).
+// config, when that config is the fragment that failed (the crash mark names it). The mark is by
+// hash, so the list it ran under is the best that is known (XD r4-1).
 func (m *Manager) fillLegacyAcc(id string) {
 	if _, has := m.st.RestoreFailedAcc[id]; has {
 		return
@@ -1242,7 +1286,7 @@ func (m *Manager) retestRestored(ctx context.Context) {
 		// Read before the debt goes. The good fragment's refusal is a status for the wanted
 		// fragment only when that one is judged; an edit made while the debt was owed is not,
 		// and is left for reconcile to try (XD r1-1).
-		judged := m.judgedWanted(id, c, m.st.RestoreFailed[id], m.failedAccOf(id, c))
+		judged := m.judgedWanted(id, c, m.st.RestoreFailed[id], m.failedAccOf(id, c), !m.st.RestoreStart[id])
 		if refusal != "" {
 			m.forgive(id)
 			m.dropRefusedGood(id, refusal)
