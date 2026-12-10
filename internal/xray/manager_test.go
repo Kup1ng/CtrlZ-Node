@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -102,7 +103,12 @@ func TestRemovedConfigLeavesEveryFile(t *testing.T) {
 	r.waitState(2, kApplied)
 	r.waitState(1, kApplied)
 	r.config(xc(2, 8, 1, vless("198.51.100.8")))
-	r.eventually("config 1 gone", func() bool { l := r.locs(); return len(l.Configs) == 1 })
+	// The address leaves the list first and the handlers go after it (7.5), so the list alone no longer
+	// says the removal is done: wait for the end of it, the report of the config being gone.
+	r.eventually("config 1 gone", func() bool {
+		k, _ := r.stateOf(1)
+		return len(r.locs().Configs) == 1 && k == 0
+	})
 	if strings.Contains(r.slotJSON("a"), hexID(1)) {
 		t.Error("the slot file still holds the removed config")
 	}
@@ -552,5 +558,31 @@ func TestBlockedIsSetOnlyForABlockedUpgradeAndClearsOnSuccess(t *testing.T) {
 				t.Errorf("%s: the hub validator refuses what the manager sends: %v", c.name, err)
 			}
 		}
+	}
+}
+
+// The removed config's address leaves the list before its handlers go (7.5): dns must not route to a
+// listener that is closing, so the first rmo of the removal already sees the list without the config.
+func TestRemovedConfigLeavesTheListBeforeItsHandlersGo(t *testing.T) {
+	r := newRig(t, nil)
+	var seen atomic.Int32
+	var stale atomic.Bool
+	r.ctl.onCall = func(c sock.CtlRun) error {
+		if c.Op == sock.OpRmOut || c.Op == sock.OpRmIn {
+			seen.Add(1)
+			if l := r.locs(); l != nil && len(l.Configs) != 1 {
+				stale.Store(true)
+			}
+		}
+		return nil
+	}
+	r.start()
+	r.config(xc(1, 7, 1, vless("198.51.100.7")), xc(2, 8, 1, vless("198.51.100.8")))
+	r.waitState(2, kApplied)
+	r.waitState(1, kApplied)
+	r.config(xc(2, 8, 1, vless("198.51.100.8")))
+	r.eventually("the handlers of config 1 are removed", func() bool { return seen.Load() >= 2 })
+	if stale.Load() {
+		t.Error("a handler was removed while the list still named the config")
 	}
 }

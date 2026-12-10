@@ -572,10 +572,15 @@ func (m *Manager) removeConfigKeeping(ctx context.Context, id string, keepGood b
 		}
 		_ = m.writeActive()
 		_ = m.saveState()
+		m.publish()
 		m.queueRebuild(rbRemove, "")
 		return
 	}
 	_ = m.writeActive()
+	// The address leaves the list before the handlers go (7.5): the ctl calls below take time, and until dns
+	// has the new list it would still route to a listener that is closing. step() publishes only after the
+	// whole reconcile, so the list named the removed config for a while after its port was closed.
+	m.publish()
 	if m.removeHandlers(ctx, m.st.Slot, m.version, rec) {
 		// The handler may still be live with its credential: a rebuild leaves it behind.
 		m.queueRebuild(rbAPI, "")
