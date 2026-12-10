@@ -20,7 +20,7 @@ import (
 func TestThirdEndKeepsTheGoodFragmentOutUntilTheBinaryJudges(t *testing.T) {
 	for name, noVerdict := range ctlNoVerdict {
 		t.Run(name, func(t *testing.T) {
-			r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+			r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
 			editedConfigRunning(t, r)
 			good, _ := r.good(hexID(1))
 			r.setTestAnswer(func() error { return noVerdict })
@@ -59,7 +59,7 @@ func TestThirdEndKeepsTheGoodFragmentOutUntilTheBinaryJudges(t *testing.T) {
 		})
 	}
 	t.Run("refused later", func(t *testing.T) {
-		r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+		r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
 		editedConfigRunning(t, r)
 		r.setTestAnswer(func() error { return errors.New("xray: ctl.sock does not answer") })
 		for i := 0; i < 3; i++ {

@@ -69,7 +69,7 @@ func TestAgentStartStopsTheIdleSlotOfACutShortRebuild(t *testing.T) {
 // B5-r1-2: a good fragment goes into the slot file only after `-test`, as every other
 // fragment does; a refusal by the binary leaves the config out with the test's text.
 func TestRestoredGoodFragmentIsTestedBeforeItIsWritten(t *testing.T) {
-	r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+	r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
 	r.start()
 	r.config(xc(1, 7, 1, vless("198.51.100.7")))
 	r.waitState(1, kApplied)

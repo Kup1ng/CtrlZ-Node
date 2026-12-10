@@ -64,7 +64,7 @@ func TestStartFailRestoreIsTested(t *testing.T) {
 		}
 	}
 	t.Run("refused", func(t *testing.T) {
-		r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+		r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
 		editedConfigRunning(t, r)
 		r.setTestAnswer(func() error { return &CtlError{Exit: 23, Text: "failed to load config: old spelling"} })
 		failTwice(r)
@@ -76,7 +76,7 @@ func TestStartFailRestoreIsTested(t *testing.T) {
 	})
 	for name, noVerdict := range ctlNoVerdict {
 		t.Run(name, func(t *testing.T) {
-			r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+			r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
 			editedConfigRunning(t, r)
 			good, _ := r.good(hexID(1))
 			r.setTestAnswer(func() error { return noVerdict })
@@ -145,7 +145,7 @@ func TestNoAllowListKeepsTheGoodFiles(t *testing.T) {
 // that comes back in the middle of a pass would. The edit must stay out until the good
 // fragment has been tested and put back, whichever of the two the ctl answers first.
 func TestOwedGoodFragmentIsNotOvertakenByTheEdit(t *testing.T) {
-	r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+	r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
 	editedConfigRunning(t, r)
 	good, _ := r.good(hexID(1))
 	// The good fragment goes to 198.51.100.7, the edit to 198.51.100.8.
@@ -182,16 +182,20 @@ func TestOwedGoodFragmentIsNotOvertakenByTheEdit(t *testing.T) {
 		t.Fatalf("a fragment runs while the good one is owed a verdict (good: %v)", x.Hash == good.Hash)
 	}
 	goodAnswers.Store(true)
-	r.eventually("the tested good fragment runs", func() bool {
-		x := r.runningRec(hexID(1))
-		return x != nil && x.Hash == good.Hash
+	// The good fragment is only seen running for a moment: the edit follows within a tick or
+	// two, so a poll can miss it. The ctl's order below proves it was tested first (the
+	// debt is held until then), and the debt must be gone once the edit runs.
+	r.eventually("the good fragment is asked about", func() bool {
+		seenMu.Lock()
+		defer seenMu.Unlock()
+		return len(order) > 0
 	})
 	// The edit is no longer held once the good fragment is back, and it is then tried like any
 	// edit (a failed start judged it no more than any other config): it runs, after the good
 	// fragment was asked about and put back, never ahead of it (XD r1-4).
 	r.eventually("the edit runs after the good fragment", func() bool {
 		x := r.runningRec(hexID(1))
-		return x != nil && x.Hash != good.Hash
+		return x != nil && x.Hash != good.Hash && len(r.persisted().Restore) == 0
 	})
 	seenMu.Lock()
 	defer seenMu.Unlock()
@@ -204,7 +208,7 @@ func TestOwedGoodFragmentIsNotOvertakenByTheEdit(t *testing.T) {
 // fragment while the good one is owed a verdict gets that fragment judged and run; it is not
 // held out, and it is not reported against the good fragment's later verdict.
 func TestEditWhileARestoreIsOwedIsJudgedItself(t *testing.T) {
-	r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+	r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
 	editedConfigRunning(t, r)
 	good, _ := r.good(hexID(1))
 	// The good fragment (.7) and the failed edit (.8) get no verdict; the next edit (.9) does.
@@ -242,7 +246,7 @@ func TestEditWhileARestoreIsOwedIsJudgedItself(t *testing.T) {
 // location shows last_good and keeps serving, instead of staying dark with a good file on
 // disk and nothing that restores it.
 func TestRefusedEditWhileARestoreIsOwedStillRestoresTheGoodFragment(t *testing.T) {
-	r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+	r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
 	editedConfigRunning(t, r)
 	good, _ := r.good(hexID(1))
 	// The ctl gives no verdict at all until it is told to: neither for the good fragment
@@ -273,7 +277,7 @@ func TestRefusedEditWhileARestoreIsOwedStillRestoresTheGoodFragment(t *testing.T
 // the ctl answers. The good fragment is put back first, and the edit must not be stamped as
 // judged (last_good "crashed") by that restore: it ends running and the debt is gone.
 func TestValidEditWhileARestoreIsOwedIsTriedAfterTheRestore(t *testing.T) {
-	r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+	r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
 	editedConfigRunning(t, r)
 	good, _ := r.good(hexID(1))
 	r.setTestAnswer(func() error { return &CtlError{Exit: xrayrun.CtlNotJudged, Text: "no answer"} })
@@ -293,3 +297,10 @@ func TestValidEditWhileARestoreIsOwedIsTriedAfterTheRestore(t *testing.T) {
 		return x != nil && x.Hash != good.Hash && k == kApplied && len(r.persisted().Restore) == 0
 	})
 }
+
+// editQuiet is the quiet period of the tests that need a good file older than the edit that
+// runs: the good file is written by the first quiet pass, and a second pass would promote the
+// edit to good before the third end comes. 700 ms left no room for a slow runner (the
+// first edit and the three ends must all fit between two passes), so a third end sometimes
+// found the edit already good and the search took the config out instead (XD red-1, flake).
+const editQuiet = 2 * time.Second

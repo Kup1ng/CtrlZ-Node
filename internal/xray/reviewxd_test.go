@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -38,7 +39,7 @@ func owedWithSilentCtl(t *testing.T, r *rig) goodRec {
 // XD r1-1: when the ctl then refuses the good fragment, the refusal belongs to the good
 // fragment. An edit made while the debt was owed gets no status from it and is tried.
 func TestRefusalOfTheGoodFragmentIsNotStampedOnAnUnjudgedEdit(t *testing.T) {
-	r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+	r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
 	owedWithSilentCtl(t, r)
 	r.config(xc(1, 7, 1, vless("198.51.100.9")))
 	r.waitState(1, kPending)
@@ -61,7 +62,7 @@ func TestRefusalOfTheGoodFragmentIsNotStampedOnAnUnjudgedEdit(t *testing.T) {
 // XD r1-1, the exit of restoreGood: the table refuses the good fragment (a release bump), and
 // an unjudged edit must still be tried.
 func TestTableRefusalOfTheGoodFragmentIsNotStampedOnAnUnjudgedEdit(t *testing.T) {
-	r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+	r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
 	owedWithSilentCtl(t, r)
 	r.config(xc(1, 7, 1, vless("198.51.100.9")))
 	r.waitState(1, kPending)
@@ -111,7 +112,7 @@ func legacyDebt(t *testing.T, r *rig) {
 // XD r1-2, r1-5: a debt from an older state.json learns the hash that failed, so an edit made
 // after the upgrade is tried instead of being stamped last_good "crashed".
 func TestLegacyDebtDoesNotFreezeAnEditMadeAfterTheUpgrade(t *testing.T) {
-	r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+	r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
 	good := owedWithSilentCtl(t, r)
 	legacyDebt(t, r)
 	// The hub sends the fragment that failed first, as it does after a restart.
@@ -229,7 +230,7 @@ func TestThirdEndDoesNotStampAnUnjudgedEdit(t *testing.T) {
 	}
 	for name, goodAnswer := range cases {
 		t.Run(name, func(t *testing.T) {
-			r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+			r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
 			good := editPendingThenThreeEnds(t, r, goodAnswer)
 			r.eventually("the edit runs and is applied", func() bool {
 				x := r.runningRec(hexID(1))
@@ -334,7 +335,7 @@ func TestThirdEndShowsARefusedEditRefusedWhenNothingRuns(t *testing.T) {
 	}
 	for name, goodAnswer := range cases {
 		t.Run(name, func(t *testing.T) {
-			r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+			r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
 			editedConfigRunning(t, r)
 			r.ctl.mu.Lock()
 			r.ctl.onCall = func(c sock.CtlRun) error {
@@ -449,7 +450,7 @@ func TestLegacyDebtLearnsTheFailedList(t *testing.T) {
 // stopped, so a test drives the manager's own steps one at a time.
 func editedConfigStopped(t *testing.T) (*rig, *cfgRec) {
 	t.Helper()
-	r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+	r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
 	editedConfigRunning(t, r)
 	r.stop()
 	c := r.m.wanted[hexID(1)]
@@ -536,7 +537,7 @@ func TestStartFailKeepsTheTextOfARefusedEdit(t *testing.T) {
 // tried and runs, the same as when the ctl had answered at once; it is not stamped last_good
 // "crashed" and frozen.
 func TestStartFailDebtDoesNotFreezeTheRunningEditWhenTheCtlAnswers(t *testing.T) {
-	r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+	r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
 	good := owedWithSilentCtl(t, r)
 	if !r.persisted().RestoreStart[hexID(1)] {
 		t.Error("the debt of a failed start is not marked as such in state.json")
@@ -573,7 +574,7 @@ func TestLegacyDebtWithNoMarkJudgesAndHoldsNothing(t *testing.T) {
 // XD-r1-3, r1-6 end to end: after the upgrade the ctl answers, the good fragment is put back and
 // the wanted edit is tried and runs.
 func TestLegacyDebtWithNoMarkLeavesThePendingEditToBeTried(t *testing.T) {
-	r := newRig(t, func(tm *Timing) { tm.QuietHour = 700 * time.Millisecond })
+	r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
 	good := owedWithSilentCtl(t, r)
 	legacyDebt(t, r)
 	r.config(xc(1, 7, 1, vless("198.51.100.8")))
@@ -584,4 +585,41 @@ func TestLegacyDebtWithNoMarkLeavesThePendingEditToBeTried(t *testing.T) {
 		k, _ := r.stateOf(1)
 		return x != nil && x.Hash != good.Hash && k == kApplied && len(r.persisted().Restore) == 0
 	})
+}
+
+// XD-r2-2: a third end writes a debt that judged its failed fragment, so a mark that an
+// earlier failed-start debt left in state.json must not survive into it.
+func TestOweClearsTheFailedStartMark(t *testing.T) {
+	r := newRig(t, nil)
+	r.start()
+	r.stop()
+	m := r.m
+	m.oweAfterStart(hexID(1), "good", "failed", "acc")
+	if !m.st.RestoreStart[hexID(1)] {
+		t.Fatal("oweAfterStart does not mark the debt")
+	}
+	m.owe(hexID(1), "good", "failed2", "acc")
+	if m.st.RestoreStart[hexID(1)] {
+		t.Error("a debt written by a third end inherited the failed-start mark")
+	}
+}
+
+// XD-r2-1: the pending status that putBack stamps while the good fragment awaits a verdict
+// is not restamped refused by the reconcile that its own wake queues.
+func TestReconcileKeepsPendingOfACrashMarkedDebt(t *testing.T) {
+	r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
+	editedConfigRunning(t, r)
+	r.setTestAnswer(func() error { return errors.New("xray: ctl.sock does not answer") })
+	for i := 0; i < 3; i++ {
+		time.Sleep(60 * time.Millisecond)
+		r.units.crashSeen("a", "signal", 0)
+	}
+	r.eventually("owed a test and pending", func() bool {
+		k, _ := r.stateOf(1)
+		return len(r.persisted().Restore) == 1 && k == kPending
+	})
+	time.Sleep(300 * time.Millisecond) // several reconcile wakes
+	if k, _ := r.stateOf(1); k != kPending {
+		t.Errorf("status %v after reconcile, want pending", k)
+	}
 }

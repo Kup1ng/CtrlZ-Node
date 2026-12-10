@@ -96,7 +96,10 @@ func (m *Manager) reconcile(ctx context.Context) {
 				// Restamped unless the status already is a verdict for this fragment under this
 				// list: the mark is by hash alone, so an edit of the list only (never tried, since
 				// nothing renders a marked hash) must not keep showing an earlier applied (XD r1-1).
-				if s := m.status[id]; s == nil || s.hash != c.hash || s.acc != c.acc || (s.kind != kRefused && s.kind != kLastGood) {
+				// A pending status is the verdict owed by the binary (putBack stamps it while the good
+				// fragment waits); restamping it refused would show an edit as refused before anything
+				// judged it (XD r2-1).
+				if s := m.status[id]; s == nil || s.hash != c.hash || s.acc != c.acc || (s.kind != kRefused && s.kind != kLastGood && s.kind != kPending) {
 					kind := kRefused
 					if m.running(id) != nil {
 						kind = kLastGood
@@ -1074,6 +1077,9 @@ func (m *Manager) owe(id, good, failed, failedAcc string) {
 	m.st.Restore[id] = good
 	m.st.RestoreFailed[id] = failed
 	m.st.RestoreFailedAcc[id] = failedAcc
+	// A debt judges its failed fragment unless oweAfterStart says otherwise; a mark left by an
+	// earlier failed-start debt must not turn a third end's debt into an unjudged one (XD r2-2).
+	delete(m.st.RestoreStart, id)
 }
 
 // forgive drops the debt of a config, with the hash it was against.
