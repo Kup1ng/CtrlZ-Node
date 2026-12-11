@@ -121,7 +121,7 @@ type upgradeState struct {
 	// refusals is the text with which the candidate release refused each config of failed that
 	// the node itself found (config id in hex). It is the upgrade's result and nothing else: a
 	// config's own status never carries it (XLAB-r1-1, D106). The hub's XrayUpgradeState has no
-	// field for it, so it reaches the operator through the detail of xray_upgrade_blocked (the
+	// field for it, so it reaches the operator through the detail of xray_upgrade_refusal (the
 	// node's journal line) until a shared change adds one.
 	refusals map[string]string
 }
@@ -213,7 +213,7 @@ func (m *Manager) pollCandidate(ctx context.Context, now time.Time) {
 				}
 			}
 			if m.upgrade.version != lines[0] || !m.upgrade.blocked {
-				m.opt.Alert.Alert(alert.Alert{Code: "xray_upgrade_blocked", Detail: refusalDetail(refusals)})
+				m.alertUpgradeBlocked(refusals)
 			}
 			m.upgrade = upgradeState{version: lines[0], failed: ids, blocked: true, refusals: refusals}
 		}
@@ -551,7 +551,20 @@ func (m *Manager) blockUpgrade(rb *rebuildReq) {
 	m.upgrade.blocked = true
 	m.upgrade.ok = false
 	m.reportRefusals(rb)
-	m.opt.Alert.Alert(alert.Alert{Code: "xray_upgrade_blocked", Detail: refusalDetail(m.upgrade.refusals)})
+	m.alertUpgradeBlocked(m.upgrade.refusals)
+}
+
+// alertUpgradeBlocked raises xray_upgrade_blocked and, when the node knows what the candidate
+// refused, the text under a code of its own. The journal keeps one line a minute per code, and the
+// text is the only operator-visible copy of the candidate's refusal (XU-r1-1): sharing the code
+// with a blocked alert that has no text, such as the poll of a stale xray.failed file, would let
+// that line hold back the one that carries it (XU-r2-1). Two different candidates refused within
+// a minute still share the refusal code; the journal line is best effort, the hub's state is not.
+func (m *Manager) alertUpgradeBlocked(refusals map[string]string) {
+	m.opt.Alert.Alert(alert.Alert{Code: "xray_upgrade_blocked"})
+	if d := refusalDetail(refusals); d != "" {
+		m.opt.Alert.Alert(alert.Alert{Code: "xray_upgrade_refusal", Detail: d})
+	}
 }
 
 // reportRefusals puts what the candidate refused into the upgrade's result (D106): the ids that
@@ -589,7 +602,7 @@ func (m *Manager) reportRefusals(rb *rebuildReq) {
 const maxRefusalDetail = 600
 
 // refusalDetail is the candidate release's text for each refused config, for the detail of
-// xray_upgrade_blocked. The hub's XrayUpgradeState carries ids only, so this is the one place
+// xray_upgrade_refusal. The hub's XrayUpgradeState carries ids only, so this is the one place
 // an operator reads what the new release objected to (XU-r1-1, D106).
 func refusalDetail(refusals map[string]string) string {
 	if len(refusals) == 0 {

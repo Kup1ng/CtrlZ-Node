@@ -62,8 +62,12 @@ func TestBlockedUpgradeOnACandidateRefusalLeavesTheConfigApplied(t *testing.T) {
 		t.Errorf("status %+v", s)
 	}
 	// XU-r1-1: the hub's state carries ids only, so the text reaches the operator in the alert's detail.
-	if d := r.alerts.Last("xray_upgrade_blocked"); !strings.Contains(d, text) || !strings.Contains(d, hexID(1)) {
+	if d := r.alerts.Last("xray_upgrade_refusal"); !strings.Contains(d, text) || !strings.Contains(d, hexID(1)) {
 		t.Errorf("the alert's detail is %q, want the config and the candidate's text", d)
+	}
+	// XU-r2-1: the text has a code of its own, so a blocked alert without text cannot hold it back.
+	if d := r.alerts.Last("xray_upgrade_blocked"); d != "" {
+		t.Errorf("xray_upgrade_blocked carries %q, want no detail", d)
 	}
 }
 
