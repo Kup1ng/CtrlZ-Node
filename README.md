@@ -76,7 +76,7 @@ go test ./...
 go run ./cmd/ctrlz-node version
 ```
 
-Go 1.27.4. A release stamps the version with
+Go 1.27.5. A release stamps the version with
 `-ldflags "-X main.version=<version>"`, which must not be below the version of its shared module. A build with no stamp reports "dev" until the tree holds the free listener (`freeListenerBuilt` in `cmd/ctrlz-node/main.go`), and the shared contract version after it, so the free-DNS gate of the hub (shared contract 5.2b) passes only for a node that can serve the free listener.
 
 ## Three addresses (D82, shared contract 5.2b)

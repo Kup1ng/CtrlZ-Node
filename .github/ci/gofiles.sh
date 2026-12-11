@@ -44,7 +44,7 @@ bad=0
 # new one is a reviewed change that adds the job (ci.yml), names it here, and is read against the
 # workflow by ci/github/gofiles.test.mjs.
 case "$(cd "$root" && go list -m)" in
-  github.com/Kup1ng/CtrlZ-Node) tagsets="ctrlz_lab unboundlab" ;;
+  github.com/Kup1ng/CtrlZ-Node) tagsets="ctrlz_lab unboundlab ctrlz_xraylab" ;;
   # The Panel has no job that runs unboundlab, so a Panel test behind it would be built by no job.
   github.com/Kup1ng/CtrlZ-Panel) tagsets="ctrlz_lab" ;;
   *) tagsets="" ;;

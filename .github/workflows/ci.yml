@@ -14,7 +14,9 @@
 #   - the job xray-check (docs/specs/p4b-proxy.md 17, B0) runs only for branches named ci/p4b-b0*; the other six jobs skip
 #     on the experiment branches ci/p4b-b0-x*, so a run of the experiment does not queue the install job again and again. The
 #     final commit of B0 goes to ci/p4b-b0, where all seven run. The rule is removed with the job when B0 is recorded;
-#   - six jobs at once. The Panel's run peaks at 19, so both together are 25 and the last five queue
+#   - the job xray-lab runs the Xray fault tests (build tag ctrlz_xraylab) against the pinned release and skips on the
+#     experiment branches like the other six;
+#   - seven jobs at once. The Panel's run peaks at 19, so both together are 26 and the last six queue
 #     on the 20 of the free account (a queued job waits, it does not fail).
 name: ci
 
@@ -186,3 +188,25 @@ jobs:
           cache: false
       - name: Start check of the pinned Xray
         run: sh .github/ci/xray-check.sh
+
+  # The Xray lab (docs/specs/p4b-proxy.md 15.6; T-030, T-072, T-073, T-074): the Node's own manager against the real pinned
+  # Xray binary, for the cases no fake can judge: SIGKILL and recovery, a config the core refuses, a live API apply, a
+  # blue/green upgrade with rollback, and the DoH upstream through a location. It fetches the release archive from github.com
+  # over https against a pinned hash (.github/ci/xray-lab.sh, the same pin as xray-check.sh) and runs the tests behind the
+  # build tag ctrlz_xraylab with CTRLZ_XRAY_BIN set; a skip fails the job. No cache, as in xray-check: nothing it runs is
+  # compiled from what another job saved.
+  xray-lab:
+    name: xray lab
+    if: startsWith(github.ref, 'refs/heads/ci/p4b-b0-x') == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Xray fault tests against the pinned binary
+        run: sh .github/ci/xray-lab.sh

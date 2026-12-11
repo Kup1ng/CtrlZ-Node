@@ -5,7 +5,7 @@ hashing, the resolver grammar, rule tokens, the compiled profile format, the
 evaluator, the system-names table, the protobuf messages, and the golden vectors
 that pin all of it.
 
-Module: `github.com/Kup1ng/CtrlZ-Shared` (Go 1.27.4). The specification is
+Module: `github.com/Kup1ng/CtrlZ-Shared` (Go 1.27.5). The specification is
 `docs/specs/shared-contract.md` in the workspace; `Plan.md` wins if they differ.
 
 ## Two copies, one direction
@@ -59,7 +59,7 @@ hashing, the resolver grammar, rule tokens, the compiled profile format, the
 evaluator, the system-names table, the protobuf messages, and the golden vectors
 that pin all of it.
 
-Module: `github.com/Kup1ng/CtrlZ-Shared` (Go 1.27.4). The specification is
+Module: `github.com/Kup1ng/CtrlZ-Shared` (Go 1.27.5). The specification is
 `docs/specs/shared-contract.md` in the workspace; `Plan.md` wins if they differ.
 
 ## Two copies, one direction
