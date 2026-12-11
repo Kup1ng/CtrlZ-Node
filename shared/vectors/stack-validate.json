@@ -1,0 +1,19 @@
+{
+  "format": 1,
+  "group": "stack-validate",
+  "fixture": "",
+  "cases": [
+    {"id":"sv-001","why":"Two profiles, both ids","input":{"hash1":32,"hash2":32,"id1":16,"id2":16},"expect":{"ok":true}},
+    {"id":"sv-002","why":"One profile with its id","input":{"hash1":32,"id1":16},"expect":{"ok":true}},
+    {"id":"sv-003","why":"A record written before P5: hashes and no ids","input":{"hash1":32,"hash2":32},"expect":{"ok":true}},
+    {"id":"sv-004","why":"A record written before P5 with one profile","input":{"hash1":32},"expect":{"ok":true}},
+    {"id":"sv-005","why":"The second id missing beside two hashes","input":{"hash1":32,"hash2":32,"id1":16},"expect":{"ok":true}},
+    {"id":"sv-006","why":"profile1_id of 15 bytes","input":{"hash1":32,"id1":15},"expect":{"error":true,"error_contains":"profile1_id is 15 bytes"}},
+    {"id":"sv-007","why":"profile1_id of 17 bytes","input":{"hash1":32,"id1":17},"expect":{"error":true,"error_contains":"profile1_id is 17 bytes"}},
+    {"id":"sv-008","why":"profile1_id of 32 bytes (a hash where an id belongs)","input":{"hash1":32,"id1":32},"expect":{"error":true,"error_contains":"profile1_id is 32 bytes"}},
+    {"id":"sv-009","why":"profile2_id of 8 bytes","input":{"hash1":32,"hash2":32,"id1":16,"id2":8},"expect":{"error":true,"error_contains":"profile2_id is 8 bytes"}},
+    {"id":"sv-010","why":"profile2_id of 17 bytes","input":{"hash1":32,"hash2":32,"id1":16,"id2":17},"expect":{"error":true,"error_contains":"profile2_id is 17 bytes"}},
+    {"id":"sv-011","why":"profile2_id beside no second hash names a profile the stack does not hold","input":{"hash1":32,"id1":16,"id2":16},"expect":{"error":true,"error_contains":"profile2_id without profile2_hash"}},
+    {"id":"sv-012","why":"profile1_hash of 31 bytes is still refused","input":{"hash1":31,"id1":16},"expect":{"error":true,"error_contains":"profile1_hash is 31 bytes"}}
+  ]
+}
