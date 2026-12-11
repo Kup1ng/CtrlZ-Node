@@ -685,9 +685,13 @@ func (m *Manager) finishOld(ctx context.Context, h oldHold) {
 	_ = m.saveState()
 }
 
-// removeFromOld takes a config out of the older generations and the draining slot.
+// removeFromOld takes a config out of the older generations and the draining slot. The list is
+// published between the two halves, as removeConfigKeeping does (7.5): until dns has the list without
+// the copy's address, it would still route draining traffic to a listener whose handlers are closing.
 func (m *Manager) removeFromOld(ctx context.Context, id string) {
-	m.finishOld(ctx, m.takeOutOfOld(id))
+	old := m.takeOutOfOld(id)
+	m.publish()
+	m.finishOld(ctx, old)
 }
 
 // ---- supervision, 7.5 step 4 ---------------------------------------------------
