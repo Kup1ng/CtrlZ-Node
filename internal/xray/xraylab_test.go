@@ -12,6 +12,7 @@ package xray_test
 // a host reboot with the panel cut.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -388,4 +389,12 @@ func TestLabBlueGreenUpgradeAndRollback(t *testing.T) {
 	const v3 = "v26.11.11"
 	lab.InstallScript(v3, "if [ \"$1\" = run ] && [ \"$2\" = -test ]; then echo refused >&2; exit 23; fi\nexec "+lab.Bin+" \"$@\"\n")
 	blocked(v3, "run-3")
+	// What v3 said about the config is the upgrade's result and not the config's state (D106, XLAB-r1-1): on the
+	// running release the config is applied with no text, and the blocked upgrade names it in failed_ids.
+	if st, _ := lab.State(1); st.Kind != applied || st.Err != "" {
+		t.Fatalf("a blocked upgrade on a candidate refusal left the config in %+v, want applied with no text", st)
+	}
+	if u := lab.Heartbeat().GetXrayUpgrade(); u == nil || len(u.GetFailedIds()) != 1 || !bytes.Equal(u.GetFailedIds()[0], xraylab.ID(1)) {
+		t.Fatalf("the blocked upgrade names %v, want the one config the candidate refused", u.GetFailedIds())
+	}
 }

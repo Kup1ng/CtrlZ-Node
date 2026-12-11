@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"os"
@@ -53,6 +54,35 @@ type rebuildReq struct {
 	// stuck and allSilent say which latches of 5.5 this request holds, also when it was
 	// merged into a request of another reason.
 	stuck, allSilent bool
+	// refused holds what a candidate release's own check said about a config while this request
+	// renders the new slot (config id in hex -> text). It is never written to a config's status
+	// during the render: the status is the running release's verdict, and a request that ends
+	// blocked must leave it as it was (XLAB-r1-1, D106). switchTo stamps it when the candidate
+	// does become the running release; blockUpgrade reports it in the upgrade's result.
+	refused map[string]string
+	// inSlot is the set of configs (hex) that went into the new slot in the last pass. A refusal
+	// names a cause of a blocked upgrade only for a config that is not in it: one whose carried
+	// fragment passed is in the slot, and a block by a crash or a start failure is not its doing
+	// (XU-r1-4). Nil while a pass has not finished its render.
+	inSlot map[string]bool
+}
+
+// candidateRefusal records the verdict of the release this request builds for a config, when that
+// release is not the running one, and says so. For the running release it records nothing, and the
+// caller stamps the status as before.
+func (m *Manager) candidateRefusal(rb *rebuildReq, version string, c *cfgRec, text string) bool {
+	if version == m.version {
+		return false
+	}
+	if rb.refused == nil {
+		rb.refused = map[string]string{}
+	}
+	// The wanted fragment's verdict comes first; the verdict on the fragment that runs now adds
+	// nothing for a config that is already named.
+	if _, ok := rb.refused[c.hex]; !ok {
+		rb.refused[c.hex] = text
+	}
+	return true
 }
 
 // isUpgrade: a request that carries a version is the switch to a new release (7.7), also
@@ -88,6 +118,12 @@ type upgradeState struct {
 	ok      bool
 	failed  [][]byte
 	blocked bool
+	// refusals is the text with which the candidate release refused each config of failed that
+	// the node itself found (config id in hex). It is the upgrade's result and nothing else: a
+	// config's own status never carries it (XLAB-r1-1, D106). The hub's XrayUpgradeState has no
+	// field for it, so it reaches the operator through the detail of xray_upgrade_refusal (the
+	// node's journal line) until a shared change adds one.
+	refusals map[string]string
 }
 
 func (m *Manager) upgradeView() *hubv1.XrayUpgradeState {
@@ -165,10 +201,21 @@ func (m *Manager) pollCandidate(ctx context.Context, now time.Time) {
 					ids = append(ids, id)
 				}
 			}
-			if m.upgrade.version != lines[0] || !m.upgrade.blocked {
-				m.opt.Alert.Alert(alert.Alert{Code: "xray_upgrade_blocked"})
+			// What the node itself found for this release stays: the root's file names ids only,
+			// and the next poll must not wipe the texts or the ids the rebuild reported (XU-r1-2).
+			var refusals map[string]string
+			if m.upgrade.version == lines[0] {
+				refusals = m.upgrade.refusals
+				for _, id := range m.upgrade.failed {
+					if len(ids) < 64 && !containsID(ids, id) {
+						ids = append(ids, id)
+					}
+				}
 			}
-			m.upgrade = upgradeState{version: lines[0], failed: ids, blocked: true}
+			if m.upgrade.version != lines[0] || !m.upgrade.blocked {
+				m.alertUpgradeBlocked(refusals)
+			}
+			m.upgrade = upgradeState{version: lines[0], failed: ids, blocked: true, refusals: refusals}
 		}
 	}
 	b, err := os.ReadFile(m.opt.Layout.Candidate())
@@ -225,6 +272,7 @@ func (m *Manager) runRebuild(ctx context.Context) {
 	if version == "" {
 		version = m.version
 	}
+	rb.refused, rb.inSlot = nil, nil // each pass judges again
 	tbl, known := m.tableFor(version)
 	if !known {
 		// A release this build has no allow list for is judged by no other release's
@@ -256,7 +304,7 @@ func (m *Manager) runRebuild(ctx context.Context) {
 			// generation of it runs: its last good fragment goes on (7.5 step 1,
 			// last_good), or the rebuild would take its exit away.
 			if old := m.running(id); old != nil {
-				rec, ok, fatal = m.carryRunning(ctx, version, tbl, idle, c, old, port)
+				rec, ok, fatal = m.carryRunning(ctx, rb, version, tbl, idle, c, old, port)
 				if fatal {
 					m.rbFail(rb, m.fatalWhy())
 					return
@@ -267,6 +315,10 @@ func (m *Manager) runRebuild(ctx context.Context) {
 			recs = append(recs, rec)
 			port++
 		}
+	}
+	rb.inSlot = make(map[string]bool, len(recs))
+	for _, r := range recs {
+		rb.inSlot[r.ID] = true
 	}
 	// The new slot must hold at least as many healthy configs as the old one. A config
 	// that the new release refuses in both of its fragments is missing from it, and so
@@ -385,7 +437,9 @@ func (m *Manager) renderForRebuild(ctx context.Context, rb *rebuildReq, version 
 	}
 	res := tbl.Check(c.Fragment, c.Accepted)
 	if !res.OK() {
-		m.refuse(c, old, issueText(res))
+		if text := issueText(res); !m.candidateRefusal(rb, version, c, text) {
+			m.refuse(c, old, text)
+		}
 		return runRec{}, false, false
 	}
 	if m.waitsForAdmin(c) && !rb.isUpgrade() {
@@ -405,7 +459,10 @@ func (m *Manager) renderForRebuild(ctx context.Context, rb *rebuildReq, version 
 			m.noteBroken(version, err)
 			return runRec{}, false, true
 		}
-		m.refuse(c, old, errText(err, c.Fragment))
+		// A refusal by a candidate release is not this config's state on the running one (D106).
+		if text := errText(err, c.Fragment); !m.candidateRefusal(rb, version, c, text) {
+			m.refuse(c, old, text)
+		}
 		return runRec{}, false, false
 	}
 	return rec, true, false
@@ -446,7 +503,7 @@ func (m *Manager) fatalWhy() string {
 
 // carryRunning renders the fragment that a config runs now, for the new slot, when
 // its wanted fragment cannot go in. A release that refuses it too leaves it out.
-func (m *Manager) carryRunning(ctx context.Context, version string, tbl xrayschema.Table, idle string, c *cfgRec, old *runRec, port int) (rec runRec, ok, fatal bool) {
+func (m *Manager) carryRunning(ctx context.Context, rb *rebuildReq, version string, tbl xrayschema.Table, idle string, c *cfgRec, old *runRec, port int) (rec runRec, ok, fatal bool) {
 	// Checked against the table the slot is built with, whatever the release: the table
 	// ships with the agent and is tightened over time, so a fragment that was good when it
 	// went in is not carried into a new process once the table refuses it (B5 r2-5).
@@ -454,6 +511,8 @@ func (m *Manager) carryRunning(ctx context.Context, version string, tbl xraysche
 	if !res.OK() {
 		if version == m.version {
 			m.setStatus(c.hex, kRefused, "the running fragment is refused by the allow list now: "+issueText(res), c.hash)
+		} else {
+			m.candidateRefusal(rb, version, c, issueText(res))
 		}
 		return runRec{}, false, false
 	}
@@ -468,6 +527,8 @@ func (m *Manager) carryRunning(ctx context.Context, version string, tbl xraysche
 		fatal = !binaryRefused(err)
 		if fatal {
 			m.noteBroken(version, err)
+		} else {
+			m.candidateRefusal(rb, version, c, errText(err, old.Frag))
 		}
 		return runRec{}, false, fatal
 	}
@@ -489,7 +550,93 @@ func (m *Manager) blockUpgrade(rb *rebuildReq) {
 	}
 	m.upgrade.blocked = true
 	m.upgrade.ok = false
+	m.reportRefusals(rb)
+	m.alertUpgradeBlocked(m.upgrade.refusals)
+}
+
+// alertUpgradeBlocked raises xray_upgrade_blocked and, when the node knows what the candidate
+// refused, the text under a code of its own. The journal keeps one line a minute per code, and the
+// text is the only operator-visible copy of the candidate's refusal (XU-r1-1): sharing the code
+// with a blocked alert that has no text, such as the poll of a stale xray.failed file, would let
+// that line hold back the one that carries it (XU-r2-1). Two different candidates refused within
+// a minute still share the refusal code; the journal line is best effort, the hub's state is not.
+func (m *Manager) alertUpgradeBlocked(refusals map[string]string) {
 	m.opt.Alert.Alert(alert.Alert{Code: "xray_upgrade_blocked"})
+	if d := refusalDetail(refusals); d != "" {
+		m.opt.Alert.Alert(alert.Alert{Code: "xray_upgrade_refusal", Detail: d})
+	}
+}
+
+// reportRefusals puts what the candidate refused into the upgrade's result (D106): the ids that
+// the hub shows with the blocked upgrade, and the texts. The configs' own status is not touched.
+// Only a config that is missing from the new slot is a cause of the block; one whose carried
+// fragment went in is not named, so a crash or a start failure is not pinned on it (XU-r1-4).
+func (m *Manager) reportRefusals(rb *rebuildReq) {
+	if m.upgrade.version != rb.version {
+		return
+	}
+	ids := make([]string, 0, len(rb.refused))
+	for id := range rb.refused {
+		if rb.inSlot != nil && !rb.inSlot[id] {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	sort.Strings(ids)
+	m.upgrade.failed = nil
+	m.upgrade.refusals = map[string]string{}
+	for _, id := range ids {
+		b, err := hex.DecodeString(id)
+		if err != nil || len(b) != 16 || len(m.upgrade.failed) >= 64 {
+			continue
+		}
+		m.upgrade.failed = append(m.upgrade.failed, b)
+		m.upgrade.refusals[id] = rb.refused[id]
+	}
+}
+
+// maxRefusalDetail bounds the alert's detail so the journal line stays short. The texts are
+// already redacted by errText and issueText.
+const maxRefusalDetail = 600
+
+// refusalDetail is the candidate release's text for each refused config, for the detail of
+// xray_upgrade_refusal. The hub's XrayUpgradeState carries ids only, so this is the one place
+// an operator reads what the new release objected to (XU-r1-1, D106).
+func refusalDetail(refusals map[string]string) string {
+	if len(refusals) == 0 {
+		return ""
+	}
+	ids := make([]string, 0, len(refusals))
+	for id := range refusals {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	var b strings.Builder
+	for _, id := range ids {
+		if b.Len() > 0 {
+			b.WriteString("; ")
+		}
+		b.WriteString("config " + id + ": " + refusals[id])
+		if b.Len() >= maxRefusalDetail {
+			break
+		}
+	}
+	out := b.String()
+	if len(out) > maxRefusalDetail {
+		out = out[:maxRefusalDetail]
+	}
+	return strings.ToValidUTF8(out, "")
+}
+
+func containsID(ids [][]byte, id []byte) bool {
+	for _, x := range ids {
+		if bytes.Equal(x, id) {
+			return true
+		}
+	}
+	return false
 }
 
 // markRebuildCrash marks the hashes that a rebuild added or changed when the new
@@ -635,6 +782,13 @@ func (m *Manager) probeAll(ctx context.Context, slot string, recs []runRec, need
 // running set, or when the memory of the uid asked for the rebuild (7.5 step 5).
 func (m *Manager) switchTo(ctx context.Context, rb *rebuildReq, idle, version, sig string, recs []runRec, res map[string]probeResult) {
 	oldSlot, oldVersion := m.st.Slot, m.version
+	// The candidate is the running release from here on, so what it said about each config is now
+	// that config's state, stamped against the generation that ran before the switch (D106).
+	for _, id := range m.order {
+		if text, ok := rb.refused[id]; ok && m.wanted[id] != nil {
+			m.refuse(m.wanted[id], m.running(id), text)
+		}
+	}
 	oldRunning := append([]runRec(nil), m.st.Running...)
 	for _, rt := range m.st.Retired {
 		oldRunning = append(oldRunning, rt.Rec)

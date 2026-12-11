@@ -125,8 +125,8 @@ func TestUpgradeThatDropsAnUnhealthyConfigShowsItRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.eventually("the upgrade switched", func() bool { return r.activeSlot() == "b" })
-	if k, _ := r.stateOf(1); k != kRefused {
-		t.Errorf("the config is %v with nothing running, want refused", k)
+	if k, e := r.stateOf(1); k != kRefused || !strings.Contains(e, "failed to load config") {
+		t.Errorf("the config is %v (%q) with nothing running, want refused with the new release's text (D106: stamped once it is the running release)", k, e)
 	}
 }
 

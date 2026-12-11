@@ -10,13 +10,6 @@ set -eu
 here=$(cd "$(dirname "$0")/../.." && pwd)
 sh "$here/scripts/go-pin-check.sh"
 
-# A tree without the lab rig is a branch made before the lab landed (p4b-xlab): it has none of the tests, so the job says so
-# and passes, and every tree that has the rig runs all of them. The rig is the untagged doc.go of internal/xraylab.
-if [ ! -f "$here/internal/xraylab/doc.go" ]; then
-  echo "xray-lab: this tree has no internal/xraylab (made before the lab landed), so there is no lab test to run"
-  exit 0
-fi
-
 tag=v26.11.9
 asset=Xray-linux-64.zip
 # The value GitHub shows for the asset of the release (read 2026-11-25 with the API) and the one in the release's .dgst file.

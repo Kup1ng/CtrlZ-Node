@@ -222,7 +222,7 @@ func TestCarryRunningChecksTheTable(t *testing.T) {
 	c := &cfgRec{hex: hexID(1), hash: "wanted"}
 	old := &runRec{ID: hexID(1), Hash: "old", Frag: []byte(bad)}
 	m.version = "v26.11.9"
-	_, ok, fatal := m.carryRunning(context.Background(), "v26.11.9", tbl, "b", c, old, FirstPort)
+	_, ok, fatal := m.carryRunning(context.Background(), &rebuildReq{}, "v26.11.9", tbl, "b", c, old, FirstPort)
 	if ok || fatal {
 		t.Fatalf("a refused running fragment was carried: ok=%v fatal=%v", ok, fatal)
 	}
