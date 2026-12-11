@@ -715,6 +715,36 @@ func checkScripts(node, apply string, bad func(string, ...any)) {
 	if !regexp.MustCompile(`(?m)^\s*7 \| [0-9 |]*\b35\b[0-9 |]*\b52\b[0-9 |]*\b56\b`).MatchString(node) {
 		bad("node.sh: fetch must repeat a cut connection (curl exit 7, 35, 52 and 56) itself, because curl --retry does not")
 	}
+	// p6-ops 9.6: the same two refusals and the same step as the Panel's server.sh. The
+	// functions are run by internal/pkgcheck hoststeps_test.go; this holds that they are
+	// called, on both resolver files, before a token is read, and only after a good install.
+	if !strings.Contains(node, "--fleet-dns-ips) FLEET=$2 ;;") {
+		bad("node.sh must take --fleet-dns-ips (p6-ops 9.6)")
+	}
+	if !strings.Contains(node, "\ncheck_resolver /run/systemd/resolve/resolv.conf /etc/resolv.conf\n") {
+		bad("node.sh must refuse a host resolver that names the node or the fleet, on both resolver files (p6-ops 9.6)")
+	} else if strings.Index(node, "\ncheck_resolver /run") > strings.Index(node, "mktemp -d /run/ctrlz-install") {
+		bad("node.sh: the resolver refusal must come before the token directory is made")
+	}
+	// No pathname expansion in node.sh, as in server.sh: the resolver file lines are data, and a
+	// star must not be matched against the working directory of the root caller.
+	if i := strings.Index(node, "\nset -f\n"); i < 0 || i > strings.Index(node, "\ncheck_resolver /run") {
+		bad("node.sh must turn pathname expansion off (set -f) before the resolver check (p6-ops 9.6)")
+	}
+	// A failed apply.sh is returned as it is and turns nothing off.
+	if i := strings.Index(node, "\n[ \"$_rc\" -eq 0 ] || exit \"$_rc\"\n"); i < 0 || i > strings.Index(node, "\nstop_host_downloads /lib") {
+		bad("node.sh: a failed apply.sh must end the script before the host downloads are turned off (p6-ops 9.6)")
+	}
+	if !strings.Contains(node, "\nstop_host_downloads /lib/systemd/system /usr/lib/systemd/system /etc/systemd/system\n") {
+		bad("node.sh must turn off the host's own downloads after a good install (p6-ops 9.6)")
+	} else if strings.Index(node, "\nstop_host_downloads /lib") < strings.Index(node, "apply.sh\" install") {
+		bad("node.sh: the host's own downloads are turned off before the install ran")
+	}
+	for _, u := range []string{"apt-daily.timer", "apt-daily.service", "apt-daily-upgrade.timer", "apt-daily-upgrade.service", "motd-news.timer", "motd-news.service", "esm-cache.service", "apt-news.service", "update-notifier-motd.timer", "update-notifier-motd.service", "fwupd-refresh.timer", "fwupd-refresh.service", "update-notifier-download.timer", "update-notifier-download.service", "snap refresh --hold"} {
+		if !strings.Contains(node, u) {
+			bad("node.sh must turn off %s (p6-ops 9.6)", u)
+		}
+	}
 	for _, s := range []string{"Dir::Etc::sourcelist=/dev/null", "Dir::Etc::sourceparts=/dev/null"} {
 		if !strings.Contains(apply, s) {
 			bad("apply.sh: apt must run with the network sources off (%s missing)", s)

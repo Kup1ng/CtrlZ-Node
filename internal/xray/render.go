@@ -185,13 +185,30 @@ func renderConfig(b baseInput, r runRec) (pieces, error) {
 // was dialled, after the name was resolved (7.4).
 func finalRules(blocked []netip.Prefix) []any {
 	cidrs := make([]string, 0, len(blocked))
+	seen := make(map[string]bool, len(blocked))
 	for _, p := range blocked {
-		cidrs = append(cidrs, p.String())
+		s := xrayCIDR(p)
+		if !seen[s] {
+			seen[s] = true
+			cidrs = append(cidrs, s)
+		}
 	}
 	return []any{
 		map[string]any{"action": "block", "ip": cidrs},
 		map[string]any{"action": "allow", "network": []string{"tcp"}},
 	}
+}
+
+// xrayCIDR spells a prefix the way Xray's rule parser accepts it. The parser reads the address first,
+// reduces an IPv4-mapped IPv6 address (::ffff:a.b.c.d) to IPv4 and then compares the prefix length with 32:
+// the pinned release refuses the whole config with "CIDR prefix length 104 exceeds max 32" for
+// ::ffff:0.0.0.0/104 (found by the xray lab). The mapped form is the same set as the IPv4 prefix, which the
+// list holds already, so it is written as that prefix.
+func xrayCIDR(p netip.Prefix) string {
+	if a := p.Addr(); a.Is4In6() && p.Bits() >= 96 {
+		return netip.PrefixFrom(a.Unmap(), p.Bits()-96).String()
+	}
+	return p.String()
 }
 
 // setFinalRules gives a freedom outbound of a fragment the rules of `direct`: a hop

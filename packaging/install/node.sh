@@ -5,7 +5,15 @@
 #   printf %s '<token>' | sudo sh /tmp/ctrlz-node.sh --hub HOST --pin sha256//SPKI \
 #       --token-stdin --root SHA256 --dns-bind-ip A --dns-advertised-ip B \
 #       --proxy-bind-ip C --proxy-advertised-ip D \
-#       [--free-bind-ip E --free-advertised-ip F]
+#       [--free-bind-ip E --free-advertised-ip F] [--fleet-dns-ips A,B,...]
+#
+# --fleet-dns-ips is the advertised DNS addresses of the other enrolled nodes (p6-ops 9.6,
+# T-561). It is used for one refusal only, made before anything is fetched: the host's own
+# resolver may not name this node's addresses or one of those, because a node that asks
+# itself or a node of the fleet for names is answered by the free path and the query comes
+# back to it (shared contract 5.2a). After a good install the host's own downloads are
+# turned off, because a node downloads from the panel only. scripts/install/server.sh of
+# the Panel does the same two things, so both doors give one host.
 #
 # The optional third address (D82, shared contract 5.2b) serves free Plain DNS and nothing
 # else. Both of its options are given or neither: the script refuses one without the other.
@@ -23,6 +31,9 @@
 # log; this script prints nothing it read.
 set -eu
 umask 077
+# No pathname expansion anywhere: the resolver files and the options are data, and a star in a
+# line must stay a character, not be matched against the root caller's working directory.
+set -f
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
@@ -70,6 +81,7 @@ FREE_BIND=
 FREE_ADV=
 FREE_OUT=
 PANEL_ADDRS=
+FLEET=
 while [ $# -gt 0 ]; do
 	case $1 in
 	--token-stdin)
@@ -91,6 +103,7 @@ while [ $# -gt 0 ]; do
 	--free-advertised-ip) FREE_ADV=$2 ;;
 	--free-outgoing-ip) FREE_OUT=$2 ;;
 	--panel-addrs) PANEL_ADDRS=$2 ;;
+	--fleet-dns-ips) FLEET=$2 ;;
 	*) die 'unknown option (the token is read from stdin only)' ;;
 	esac
 	shift 2
@@ -128,6 +141,202 @@ if [ -n "$FREE_BIND" ] || [ -n "$FREE_ADV" ]; then
 fi
 [ -z "$FREE_OUT" ] || is_ip "$FREE_OUT" || die 'bad --free-outgoing-ip'
 case $PANEL_ADDRS in *[!0-9a-fA-F:.,]*) die 'bad --panel-addrs' ;; esac
+# The same characters server.sh accepts, and no empty element: the list is split on commas
+# below, where the shell would drop an empty one.
+case $FLEET in *[!0-9a-fA-F:.,]*) die 'bad --fleet-dns-ips' ;; esac
+case $FLEET in , | ,* | *, | *,,*) die 'bad --fleet-dns-ips' ;; esac
+
+# >>> resolver check (scripts/install/server.sh of the Panel holds the same block; a test cuts it out of this file)
+# The host's resolver files are the host's, so what they say is judged by the value it names
+# and not by its spelling: the loop of shared contract 5.2a needs an address to be found
+# whether it is written 2001:DB8::1, 2001:db8:0:0:0:0:0:1, [2001:db8::1] or fe80::1%eth0,
+# and ::ffff:192.0.2.1 is the IPv4 address 192.0.2.1. canon sets CANON to that form or
+# returns 1. An IPv4 octet with a leading zero is refused, not read: glibc's inet_aton reads
+# it as octal, and a value that two readers read differently is no value to compare.
+canon4() {
+	case $1 in '' | *[!0-9.]* | .* | *. | *..*) return 1 ;; esac
+	_ifs=$IFS
+	IFS=.
+	# shellcheck disable=SC2086
+	set -- $1
+	IFS=$_ifs
+	[ $# -eq 4 ] || return 1
+	for _o in "$@"; do
+		case $_o in '' | 0?* | ????*) return 1 ;; esac
+		[ "$_o" -le 255 ] || return 1
+	done
+	CANON=$1.$2.$3.$4
+}
+
+# groups STRING: sets GCOUNT to the number of colon-separated groups of STRING, each 1 to 4
+# hex digits, and GLIST to them, each without leading zeros, one space apart. Returns 1 on
+# any other shape.
+groups() {
+	GCOUNT=0
+	GLIST=
+	[ -n "$1" ] || return 0
+	_ifs=$IFS
+	IFS=:
+	# shellcheck disable=SC2086
+	set -- $1
+	IFS=$_ifs
+	for _g in "$@"; do
+		case $_g in '' | *[!0-9a-f]* | ?????*) return 1 ;; esac
+		while :; do
+			case $_g in 0?*) _g=${_g#0} ;; *) break ;; esac
+		done
+		GLIST="$GLIST $_g"
+		GCOUNT=$((GCOUNT + 1))
+	done
+	GLIST=${GLIST# }
+}
+
+canon6() {
+	_a=$1
+	case $_a in *:::* | *[!0-9a-f:.]*) return 1 ;; esac
+	# One colon at an end is no group; two are the "::" of a zero run.
+	case $_a in :[!:]* | *[!:]:) return 1 ;; esac
+	case $_a in
+	*.*)
+		# An IPv4 tail becomes its two hexadecimal groups.
+		canon4 "${_a##*:}" || return 1
+		_t=$CANON
+		_ifs=$IFS
+		IFS=.
+		# shellcheck disable=SC2086
+		set -- $_t
+		IFS=$_ifs
+		_a=${_a%:*}:$(printf '%x:%x' $(($1 * 256 + $2)) $(($3 * 256 + $4)))
+		;;
+	esac
+	case $_a in
+	*::*::*) return 1 ;;
+	*::*)
+		groups "${_a%%::*}" || return 1
+		_l=$GLIST
+		_lc=$GCOUNT
+		groups "${_a#*::}" || return 1
+		_r=$GLIST
+		_rc=$GCOUNT
+		[ $((_lc + _rc)) -le 7 ] || return 1
+		_z=
+		_n=$((8 - _lc - _rc))
+		while [ "$_n" -gt 0 ]; do
+			_z="$_z 0"
+			_n=$((_n - 1))
+		done
+		_all="$_l$_z $_r"
+		;;
+	*)
+		groups "$_a" || return 1
+		[ "$GCOUNT" -eq 8 ] || return 1
+		_all=$GLIST
+		;;
+	esac
+	# shellcheck disable=SC2086
+	set -- $_all
+	[ $# -eq 8 ] || return 1
+	if [ "$1.$2.$3.$4.$5.$6" = 0.0.0.0.0.ffff ]; then
+		_h=$((0x$7))
+		_k=$((0x$8))
+		CANON=$((_h / 256)).$((_h % 256)).$((_k / 256)).$((_k % 256))
+		return 0
+	fi
+	CANON=$1:$2:$3:$4:$5:$6:$7:$8
+}
+
+canon() {
+	_c=$(printf '%s' "$1" | tr 'A-F' 'a-f')
+	_c=${_c%%[%]*}
+	case $_c in \[*\])
+		_c=${_c#\[}
+		_c=${_c%\]}
+		;;
+	esac
+	case $_c in
+	*:*) canon6 "$_c" ;;
+	*) canon4 "$_c" ;;
+	esac
+}
+
+# check_resolver FILE...: the host may not use as its resolver an address of this node or the
+# DNS address of another node of the fleet. The files are arguments and not paths in the
+# body, so that a test runs this very text on files of its own.
+#
+# An address of the options, a --fleet-dns-ips entry and a nameserver line that cannot be put in
+# the one form are all refused, because a value two readers read differently is not compared.
+check_resolver() {
+	_files=$*
+	_own=" "
+	for _a in "$DNS_BIND" "$DNS_ADV" "$PROXY_BIND" "$PROXY_ADV" "$FREE_BIND" "$FREE_ADV"; do
+		[ -n "$_a" ] || continue
+		canon "$_a" || die 'an address of the options is not an address'
+		_own="$_own$CANON "
+	done
+	_fleet=" "
+	if [ -n "$FLEET" ]; then
+		_ifs=$IFS
+		IFS=,
+		# The characters were checked at the option: no glob and no space can be in the value.
+		# shellcheck disable=SC2086
+		set -- $FLEET
+		IFS=$_ifs
+		for _a in "$@"; do
+			canon "$_a" || die 'bad --fleet-dns-ips'
+			_fleet="$_fleet$CANON "
+		done
+	fi
+	# A resolver file name has no space or glob character: the caller's two constants.
+	# shellcheck disable=SC2086
+	for _f in $_files; do
+		[ -r "$_f" ] || continue
+		# At most 64 KiB, and a line is read as a resolver does: the word, then the address.
+		_lines=$(head -c 65536 "$_f" | tr -d '\r')
+		_nl='
+'
+		_ifs=$IFS
+		IFS=$_nl
+		for _l in $_lines; do
+			IFS=$_ifs
+			# shellcheck disable=SC2086
+			set -- $_l
+			if [ "${1:-}" = nameserver ] && [ -n "${2:-}" ]; then
+				canon "$2" || die "a nameserver line of $_f is not an address this script can compare; nothing was changed"
+				case $_own in *" $CANON "*) die "the host's resolver ($_f) names an address of this node, $CANON; a node must not ask itself for names. Nothing was changed" ;; esac
+				case $_fleet in *" $CANON "*) die "the host's resolver ($_f) names the DNS address of a node of the fleet, $CANON. Nothing was changed" ;; esac
+			fi
+			IFS=$_nl
+		done
+		IFS=$_ifs
+	done
+}
+# <<< resolver check
+# Before the token is read, a file is made or a byte is fetched.
+check_resolver /run/systemd/resolve/resolv.conf /etc/resolv.conf
+
+# The host's own downloads (p6-ops 9.6, question 5): a node downloads from the panel only, and
+# the `os` class replaces these. Each unit is masked, which stops it and keeps a package's
+# postinst from enabling it again. The directories are arguments so that a test runs this
+# very text on a tree of its own.
+# >>> host downloads
+DOWNLOAD_UNITS="apt-daily.timer apt-daily.service apt-daily-upgrade.timer apt-daily-upgrade.service motd-news.timer motd-news.service esm-cache.service apt-news.service update-notifier-motd.timer update-notifier-motd.service fwupd-refresh.timer fwupd-refresh.service update-notifier-download.timer update-notifier-download.service"
+
+stop_host_downloads() {
+	_failed=
+	for _u in $DOWNLOAD_UNITS; do
+		_found=
+		for _d in "$@"; do
+			if [ -e "$_d/$_u" ] || [ -L "$_d/$_u" ]; then _found=1; fi
+		done
+		[ -n "$_found" ] || continue
+		systemctl mask --now "$_u" >/dev/null 2>&1 </dev/null || _failed="$_failed $_u"
+	done
+	if command -v snap >/dev/null 2>&1; then
+		snap refresh --hold >/dev/null 2>&1 </dev/null || _failed="$_failed snap-refresh-hold"
+	fi
+	[ -z "$_failed" ] || die "the node is installed, but the host's own downloads could not be turned off:$_failed"
+}
+# <<< host downloads
 
 # check_addrs VERIFIER: the addresses by what the agent will accept (ctrlz-verify addr),
 # not by characters: "10.0.0.256", "1.2.3" and "0.0.0.0" pass is_ip, and an install that
@@ -286,4 +495,11 @@ set -- --stage "$STAGE" --version "$BUNDLE_VERSION" --hub "$HUB" --pin "$PIN" \
 [ -z "$FREE_BIND" ] || set -- "$@" --free-bind-ip "$FREE_BIND" --free-advertised-ip "$FREE_ADV"
 [ -z "$FREE_OUT" ] || set -- "$@" --free-outgoing-ip "$FREE_OUT"
 [ -z "$PANEL_ADDRS" ] || set -- "$@" --panel-addrs "$PANEL_ADDRS"
-sh "$STAGE/packaging/install/apply.sh" install "$@"
+_rc=0
+sh "$STAGE/packaging/install/apply.sh" install "$@" || _rc=$?
+# A failed install turns nothing off: the host is as it was, or apply.sh restored it.
+[ "$_rc" -eq 0 ] || exit "$_rc"
+
+# --- 8. the host's own downloads --------------------------------------------------------
+# Only after a good install. Every one that fails is named, and the node stays installed.
+stop_host_downloads /lib/systemd/system /usr/lib/systemd/system /etc/systemd/system

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -102,7 +103,12 @@ func TestRemovedConfigLeavesEveryFile(t *testing.T) {
 	r.waitState(2, kApplied)
 	r.waitState(1, kApplied)
 	r.config(xc(2, 8, 1, vless("198.51.100.8")))
-	r.eventually("config 1 gone", func() bool { l := r.locs(); return len(l.Configs) == 1 })
+	// The address leaves the list first and the handlers go after it (7.5), so the list alone no longer
+	// says the removal is done: wait for the end of it, the report of the config being gone.
+	r.eventually("config 1 gone", func() bool {
+		k, _ := r.stateOf(1)
+		return len(r.locs().Configs) == 1 && k == 0
+	})
 	if strings.Contains(r.slotJSON("a"), hexID(1)) {
 		t.Error("the slot file still holds the removed config")
 	}
@@ -553,4 +559,66 @@ func TestBlockedIsSetOnlyForABlockedUpgradeAndClearsOnSuccess(t *testing.T) {
 			}
 		}
 	}
+}
+
+// The removed config's address leaves the list before its handlers go (7.5): dns must not route to a
+// listener that is closing, so the first rmo of the removal already sees the list without the config.
+func TestRemovedConfigLeavesTheListBeforeItsHandlersGo(t *testing.T) {
+	r := newRig(t, nil)
+	var seen atomic.Int32
+	var stale atomic.Bool
+	r.ctl.onCall = func(c sock.CtlRun) error {
+		if c.Op == sock.OpRmOut || c.Op == sock.OpRmIn {
+			seen.Add(1)
+			if l := r.locs(); l != nil && len(l.Configs) != 1 {
+				stale.Store(true)
+			}
+		}
+		return nil
+	}
+	r.start()
+	r.config(xc(1, 7, 1, vless("198.51.100.7")), xc(2, 8, 1, vless("198.51.100.8")))
+	r.waitState(2, kApplied)
+	r.waitState(1, kApplied)
+	r.config(xc(2, 8, 1, vless("198.51.100.8")))
+	r.eventually("the handlers of config 1 are removed", func() bool { return seen.Load() >= 2 })
+	if stale.Load() {
+		t.Error("a handler was removed while the list still named the config")
+	}
+}
+
+// The removal of a config that an older generation of the same config still serves: the old
+// generation's address leaves draining[] before its handlers go as well (7.5), not only the active
+// address, so dns ends its connections to the old port at once instead of at the end of the step.
+func TestRemovedConfigLeavesDrainingBeforeItsOldGenerationsHandlersGo(t *testing.T) {
+	r := newRig(t, func(tm *Timing) { tm.Drain = time.Hour }) // the old generation stays retired for the whole test
+	var removing, stale atomic.Bool
+	var seen atomic.Int32
+	r.ctl.onCall = func(c sock.CtlRun) error {
+		if removing.Load() && (c.Op == sock.OpRmRules || c.Op == sock.OpRmIn || c.Op == sock.OpRmOut) {
+			seen.Add(1)
+			if l := r.locs(); l == nil || len(l.Configs) != 0 || len(l.Draining) != 0 {
+				stale.Store(true)
+			}
+		}
+		return nil
+	}
+	r.start()
+	r.config(xc(1, 7, 1, vless("198.51.100.7")))
+	r.waitState(1, kApplied)
+	r.config(xc(1, 7, 1, vless("198.51.100.77")))
+	r.eventually("the old generation is draining", func() bool {
+		l := r.locs()
+		return l != nil && len(l.Configs) == 1 && len(l.Draining) == 1
+	})
+	removing.Store(true)
+	r.config() // the config is removed while its old generation is still retired
+	r.eventually("both generations' handlers are removed", func() bool { return seen.Load() >= 6 })
+	if stale.Load() {
+		t.Error("a handler was removed while the list still named the config or its old generation")
+	}
+	r.eventually("nothing left in the list", func() bool {
+		l := r.locs()
+		return l != nil && len(l.Configs) == 0 && len(l.Draining) == 0
+	})
 }

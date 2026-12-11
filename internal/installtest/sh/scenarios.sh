@@ -475,8 +475,16 @@ evil=1' '10.0.0.5 x' 'not-an-ip' ''; do
 	for bad in 10.0.0.256 0.0.0.0 1.2.3 :: 1..2 256.1.1.1 ab.cd 224.0.0.1 ff02::1; do
 		if printf %s "$TOKEN" | sh /tmp/ctrlz-node.sh --hub hub.example --pin "$PIN" --token-stdin --root "$ROOTSHA" \
 			--dns-bind-ip "$bad" --proxy-bind-ip 10.0.0.6 >/tmp/out 2>&1; then fail "address accepted: $bad"; fi
-		grep -q 'not one the node can run with' /tmp/out || fail "no message for $bad: $(cat /tmp/out)"
+		# Refused at the resolver check (not an address) or by ctrlz-verify (not one it runs with).
+		grep -qE 'not one the node can run with|is not an address' /tmp/out || fail "no message for $bad: $(cat /tmp/out)"
 	done
+	# A value that cannot be put in the one form is refused before the token directory is made and
+	# before any byte is fetched, as server.sh refuses it.
+	rm -f /var/log/stub/fetch.log
+	if printf %s "$TOKEN" | sh /tmp/ctrlz-node.sh --hub hub.example --pin "$PIN" --token-stdin --root "$ROOTSHA" \
+		--dns-bind-ip 10.0.0.05 --proxy-bind-ip 10.0.0.6 >/tmp/out 2>&1; then fail 'a leading zero was accepted'; fi
+	grep -q 'is not an address' /tmp/out || fail "no early refusal: $(cat /tmp/out)"
+	[ ! -s /var/log/stub/fetch.log ] || fail 'something was fetched before the address was refused'
 	for bad in 10.0.0.1, ,10.0.0.1 10.0.0.1,,10.0.0.2 10.0.0.1,0.0.0.0; do
 		if printf %s "$TOKEN" | sh /tmp/ctrlz-node.sh --hub hub.example --pin "$PIN" --token-stdin --root "$ROOTSHA" \
 			--dns-bind-ip 10.0.0.5 --proxy-bind-ip 10.0.0.6 --panel-addrs "$bad" >/tmp/out 2>&1; then fail "panel addrs accepted: $bad"; fi
@@ -486,7 +494,8 @@ evil=1' '10.0.0.5 x' 'not-an-ip' ''; do
 	# D82: the third address is both options or neither, and never another role's address.
 	for bad in '--free-bind-ip 10.0.0.7' '--free-advertised-ip 203.0.113.7' '--free-bind-ip 10.0.0.5 --free-advertised-ip 203.0.113.7' '--free-bind-ip 10.0.0.7 --free-advertised-ip 203.0.113.6' '--free-bind-ip 10.0.0.7 --free-advertised-ip 203.0.113.7 --free-outgoing-ip 10.0.0.7'; do
 		# shellcheck disable=SC2086
-		if printf %s "$TOKEN" | sh /tmp/ctrlz-node.sh --hub hub.example --pin "$PIN" --token-stdin --root "$ROOTSHA" \n			--dns-bind-ip 10.0.0.5 --dns-advertised-ip 203.0.113.5 --proxy-bind-ip 10.0.0.6 --proxy-advertised-ip 203.0.113.6 $bad >/tmp/out 2>&1; then fail "free addresses accepted: $bad"; fi
+		if printf %s "$TOKEN" | sh /tmp/ctrlz-node.sh --hub hub.example --pin "$PIN" --token-stdin --root "$ROOTSHA" \
+			--dns-bind-ip 10.0.0.5 --dns-advertised-ip 203.0.113.5 --proxy-bind-ip 10.0.0.6 --proxy-advertised-ip 203.0.113.6 $bad >/tmp/out 2>&1; then fail "free addresses accepted: $bad"; fi
 	done
 	nothing_installed 'bad free addresses'
 	# And good ones, IPv6 among them, pass the check.
@@ -1207,6 +1216,113 @@ sc_apply_debs() {
 	echo "PASS $SCEN"
 }
 
+# p6-ops 9.6 (T-366, T-561): node.sh refuses a host whose resolver names the node or a node of
+# the fleet, before the token directory is made or a byte is fetched, in every spelling of
+# the address; it takes --fleet-dns-ips and still refuses every other option.
+sc_resolver() {
+	setup_host
+	mkhub 3
+	mkdir -p /run/systemd/resolve
+	quiet='nameserver 127.0.0.53'
+	i=0
+	# line | fleet | file | text of the refusal
+	while IFS='|' read -r line fleet file want; do
+		i=$((i + 1))
+		printf '%s\n' "$quiet" >/etc/resolv.conf
+		printf '%s\n' "$quiet" >/run/systemd/resolve/resolv.conf
+		printf '# generated\n%s\n' "$line" >"$file"
+		rm -f /var/log/stub/fetch.log /var/log/stub/curl.args
+		if [ -n "$fleet" ]; then
+			run_install --fleet-dns-ips "$fleet" >/tmp/out 2>&1 && fail "case $i ($line): the install ran"
+		else
+			run_install >/tmp/out 2>&1 && fail "case $i ($line): the install ran"
+		fi
+		grep -q "$want" /tmp/out || fail "case $i ($line): no refusal with '$want': $(cat /tmp/out)"
+		[ ! -e /var/log/stub/curl.args ] || fail "case $i ($line): curl was called"
+		ls -d /run/ctrlz-install.* /var/tmp/ctrlz-install.* >/dev/null 2>&1 && fail "case $i ($line): a working directory was made"
+		nothing_installed "resolver case $i"
+	done <<'CASES'
+nameserver 10.0.0.5||/etc/resolv.conf|an address of this node
+nameserver 203.0.113.6||/run/systemd/resolve/resolv.conf|an address of this node
+nameserver 198.51.100.7|198.51.100.7,203.0.113.9|/etc/resolv.conf|node of the fleet
+nameserver 203.0.113.9|198.51.100.7,203.0.113.9|/run/systemd/resolve/resolv.conf|node of the fleet
+nameserver 2001:DB8::1|2001:db8:0:0:0:0:0:1|/etc/resolv.conf|node of the fleet
+nameserver ::ffff:198.51.100.7|198.51.100.7|/etc/resolv.conf|node of the fleet
+nameserver 10.0.0.05||/etc/resolv.conf|can compare
+CASES
+	# Fleet entries that are not addresses, and an option that is not known.
+	printf '%s\n' "$quiet" >/etc/resolv.conf
+	rm -f /run/systemd/resolve/resolv.conf
+	for bad in '198.51.100.7,,203.0.113.9' ',198.51.100.7' '198.51.100.7,' 'x.y' '198.51.100.7 203.0.113.9'; do
+		run_install --fleet-dns-ips "$bad" >/tmp/out 2>&1 && fail "fleet list accepted: $bad"
+		grep -q 'bad --fleet-dns-ips' /tmp/out || fail "no message for fleet list '$bad'"
+	done
+	run_install --no-such-option x >/tmp/out 2>&1 && fail 'an unknown option was accepted'
+	grep -q 'unknown option' /tmp/out || fail 'no message for the unknown option'
+	[ ! -e /var/log/stub/curl.args ] || fail 'curl was called for a refused option'
+	nothing_installed 'refused options'
+	# A host with another resolver, and a fleet list, installs.
+	printf 'nameserver 9.9.9.9\n' >/etc/resolv.conf
+	run_install --fleet-dns-ips 198.51.100.7,203.0.113.9 >/tmp/out 2>&1 || {
+		cat /tmp/out
+		fail 'a good host with --fleet-dns-ips was refused'
+	}
+	eq "$(cat /etc/ctrlz/versions/node)" 3 'installed version'
+	echo "PASS $SCEN"
+}
+
+# p6-ops 9.6: after a good install, and only then, the host's own downloads are turned off.
+sc_host_downloads() {
+	setup_host
+	mkhub 3
+	for u in apt-daily.timer apt-daily.service apt-daily-upgrade.timer apt-daily-upgrade.service motd-news.timer motd-news.service esm-cache.service apt-news.service update-notifier-motd.timer update-notifier-motd.service fwupd-refresh.service update-notifier-download.timer update-notifier-download.service; do
+		: >"/lib/systemd/system/$u"
+	done
+	rm -f /lib/systemd/system/fwupd-refresh.timer /etc/systemd/system/fwupd-refresh.timer
+	cat >/usr/local/bin/snap <<'SNAP'
+#!/bin/sh
+mkdir -p /var/log/stub
+echo "snap $*" >>/var/log/stub/calls.log
+[ ! -e /stubcfg/snap-fail ]
+SNAP
+	chmod 0755 /usr/local/bin/snap
+	# A refused install turns nothing off.
+	ROOTSHA_GOOD=$ROOTSHA
+	ROOTSHA=$(printf x | sha256sum | cut -d' ' -f1)
+	run_install >/tmp/out 2>&1 && fail 'install ran with a wrong --root'
+	ROOTSHA=$ROOTSHA_GOOD
+	grep -qE '^(systemctl mask|snap)' /var/log/stub/calls.log 2>/dev/null && fail 'a download was turned off by a refused install'
+	# An install that passes the checks and whose apply.sh fails (apt ends in an error) turns
+	# nothing off either, and its exit code is not 0.
+	: >/stubcfg/fail-apt-after
+	: >/var/log/stub/calls.log
+	if run_install >/tmp/out 2>&1; then fail 'the install passed with a failing apt'; fi
+	# apply.sh masks the distribution Unbound before apt runs, so only the step's own forms count.
+	grep -qE '^(systemctl mask --now|snap)' /var/log/stub/calls.log && fail 'a download was turned off after a failed apply.sh'
+	rm -f /stubcfg/fail-apt-after
+	# A good install does, for the units the host has.
+	run_install >/tmp/out 2>&1 || {
+		cat /tmp/out
+		fail 'install exited non-zero'
+	}
+	no_leak 'install with the downloads step'
+	for u in apt-daily.timer apt-daily.service apt-daily-upgrade.timer apt-daily-upgrade.service motd-news.timer motd-news.service esm-cache.service apt-news.service update-notifier-motd.timer update-notifier-motd.service fwupd-refresh.service update-notifier-download.timer update-notifier-download.service; do
+		grep -qxF "systemctl mask --now $u" /var/log/stub/calls.log || fail "$u was not turned off"
+	done
+	grep -q 'mask --now fwupd-refresh.timer' /var/log/stub/calls.log && fail 'a unit the host does not have was masked'
+	grep -qxF 'snap refresh --hold' /var/log/stub/calls.log || fail 'snap refresh was not held'
+	# The step comes after the units were started, not before.
+	r=$(grep -n '^systemctl restart ctrlz-agent' /var/log/stub/calls.log | head -1 | cut -d: -f1)
+	m=$(grep -n '^systemctl mask --now apt-daily.timer' /var/log/stub/calls.log | head -1 | cut -d: -f1)
+	[ -n "$r" ] && [ -n "$m" ] && [ "$r" -lt "$m" ] || fail 'the downloads were turned off before the install'
+	# A download that cannot be turned off is named, the exit is not 0, and the node stays installed.
+	: >/stubcfg/snap-fail
+	if run_install >/tmp/out 2>&1; then fail 'a failed snap hold was reported as success'; fi
+	grep -q 'snap-refresh-hold' /tmp/out || fail "the failure is not named: $(cat /tmp/out)"
+	eq "$(cat /etc/ctrlz/versions/node)" 3 'the node after a failed hold'
+	echo "PASS $SCEN"
+}
+
 case $SCEN in
 happy) sc_happy ;;
 apt-purge) sc_apt_purge ;;
@@ -1236,6 +1352,8 @@ oversized) sc_oversized ;;
 host-quirks) sc_host_quirks ;;
 upgrade-failure) sc_upgrade_failure ;;
 newer-package) sc_newer_package ;;
+resolver) sc_resolver ;;
+host-downloads) sc_host_downloads ;;
 *)
 	echo "unknown scenario" >&2
 	exit 2

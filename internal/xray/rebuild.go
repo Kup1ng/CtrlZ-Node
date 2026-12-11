@@ -378,6 +378,11 @@ func (m *Manager) renderForRebuild(ctx context.Context, rb *rebuildReq, version 
 	if m.st.Crashed[c.hex] == c.hash {
 		return runRec{}, false, false // nothing renders a marked hash (7.5 step 4)
 	}
+	if old == nil && m.debtHolds(c.hex, c) {
+		// The fragment that stopped the start waits behind the config's good one (reconcile,
+		// debtHolds): a rebuild must not run it ahead of the restore (XD r1-4).
+		return runRec{}, false, false
+	}
 	res := tbl.Check(c.Fragment, c.Accepted)
 	if !res.OK() {
 		m.refuse(c, old, issueText(res))
@@ -530,6 +535,13 @@ func (m *Manager) rbFail(rb *rebuildReq, why string) {
 	wait := 300 * m.t.Tick
 	for _, id := range m.order {
 		if s := m.status[id]; s != nil && s.kind == kPending {
+			// A config whose fragment crashed (mark on the wanted hash) or whose good fragment
+			// is owed a verdict waits for retestRestored or the next reconcile, not for this
+			// rebuild. Refusing it with the node's text would hide the crash for the whole
+			// outage and, with the retryAt, make the later verdict unreadable (XD r3-2).
+			if c := m.wanted[id]; c != nil && (m.st.Crashed[id] == c.hash || (m.running(id) == nil && m.debtHolds(id, c))) {
+				continue
+			}
 			// A config whose old generation runs stays last_good, not refused (7.5 step 1).
 			m.refuse(m.wanted[id], m.running(id), "the rebuild of the Xray slot failed: "+why)
 			m.status[id].retryAt = m.opt.Now().Add(wait)
