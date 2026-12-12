@@ -59,6 +59,8 @@
     {"id": "names-092", "why": "A name whose last label is a number", "op": "parse_user", "input": "example.123", "error": true, "error_contains": "names: the last label is a number, which resolvers read as an IPv4 address"},
     {"id": "names-093", "why": "A digit-leading label that is not the last is fine", "op": "parse_user", "input": "3com.com", "expect": "3com.com"},
     {"id": "names-094", "why": "A last label that merely starts with a digit is fine", "op": "parse_user", "input": "a.1password", "expect": "a.1password"},
-    {"id": "names-095", "why": "0x with a non-hex digit is not a number", "op": "parse_user", "input": "a.0xg", "expect": "a.0xg"}
+    {"id": "names-095", "why": "0x with a non-hex digit is not a number", "op": "parse_user", "input": "a.0xg", "expect": "a.0xg"},
+    {"id": "names-096", "why": "A decoded Punycode label that itself starts with xn-- is refused (UTS 46 rule V4, x/net v0.64.0; v0.63.0 accepted it)", "op": "parse_user", "input": "xn--xn--abc-hya.example.com", "error": true, "error_contains": "idna: invalid label"},
+    {"id": "names-097", "why": "An xn-- label with an empty encoding is refused (UTS 46 rule P4, x/net v0.64.0)", "op": "parse_user", "input": "xn--.example.com", "error": true, "error_contains": "idna: invalid label"}
   ]
 }

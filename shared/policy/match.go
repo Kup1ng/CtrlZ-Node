@@ -23,27 +23,53 @@ type decision struct {
 	hopName   names.Name // the name the CNAME hop matched, valid when hopSet
 }
 
+// inlineSuffixes is how many suffix hashes live inside the cache itself. A
+// query name has three to five labels, so the common case never touches the
+// heap. The earlier arrays were sized for 127 labels and cost 2.7 KiB per name,
+// zeroed twice per identified query, for a name that used a few slots of them.
+const inlineSuffixes = 8
+
 // suffixHashes caches Hash64 of each suffix of one name under one key. A query
 // hashes each suffix at most once per key, however many tables it probes.
 type suffixHashes struct {
-	key    [16]byte
-	n      *names.Name
-	h      [names.MaxLabels + 1]uint64
-	filled [names.MaxLabels + 1]bool
+	key [16]byte
+	n   *names.Name
+	// h serves suffixes 0..inlineSuffixes-1; bit k of filled says h[k] is set.
+	h      [inlineSuffixes]uint64
+	filled uint8
+	// more serves deeper suffixes of a name with many labels. It is allocated
+	// on first use and sized to this name, not to MaxLabels.
+	more   []uint64
+	moreOK []bool
 }
 
 func (s *suffixHashes) init(key [16]byte, n *names.Name) {
 	s.key, s.n = key, n
-	s.filled = [names.MaxLabels + 1]bool{}
+	s.filled = 0
+	s.more, s.moreOK = nil, nil
 }
 
-// get returns the hash of the suffix of k labels.
+// get returns the hash of the suffix of k labels (0 <= k <= n.Labels()).
 func (s *suffixHashes) get(k int) uint64 {
-	if !s.filled[k] {
-		s.h[k] = names.Hash64(s.key, s.n.SuffixWire(k))
-		s.filled[k] = true
+	if k < inlineSuffixes {
+		if s.filled&(1<<uint(k)) == 0 {
+			s.h[k] = names.Hash64(s.key, s.n.SuffixWire(k))
+			s.filled |= 1 << uint(k)
+		}
+		return s.h[k]
 	}
-	return s.h[k]
+	i := k - inlineSuffixes
+	if i >= len(s.more) {
+		// A suffix deeper than the name clamps to the whole name in SuffixWire,
+		// so size for the larger of the two and never index out of range.
+		top := max(k, s.n.Labels())
+		s.more, s.moreOK = make([]uint64, top+1-inlineSuffixes), make([]bool, top+1-inlineSuffixes)
+	}
+	if !s.moreOK[i] {
+		s.more[i] = names.Hash64(s.key, s.n.SuffixWire(k))
+		s.moreOK[i] = true
+	}
+	return s.more[i]
 }
 
 // nameCtx is one name being matched, with the hash caches for it.
@@ -53,15 +79,17 @@ type nameCtx struct {
 	gh suffixHashes // catalog key
 }
 
-func (ev *eval) newName(n *names.Name) *nameCtx {
-	c := &nameCtx{n: n}
+// initName prepares c for matching n. Callers own c's storage (the evaluator
+// embeds the qname's and a CNAME hop uses a local), so no name allocates its
+// own context on the heap.
+func (ev *eval) initName(c *nameCtx, n *names.Name) {
+	c.n = n
 	c.ph.init(names.ProfileKey(), n)
 	var ck [16]byte
 	if ev.env.Cat != nil {
 		ck = ev.env.Cat.Key
 	}
 	c.gh.init(ck, n)
-	return c
 }
 
 // eval carries the per-query state shared by Pre and Post.
@@ -79,7 +107,8 @@ type eval struct {
 	asetDone bool
 
 	trace []TraceStep
-	qc    *nameCtx // the qname with its hash caches
+	qc    *nameCtx // the qname with its hash caches; points at qcv
+	qcv   nameCtx  // qc's storage, inside the evaluator so it costs no allocation of its own
 	// missing records that a table this stack needs is not on the node.
 	missing bool
 }
@@ -617,7 +646,9 @@ func (ev *eval) defaultDecision() decision {
 // first match, Bypass included, is the verdict. Level 2 is skipped because it
 // does not depend on the name and already ran for the qname.
 func (ev *eval) explicitMatch(n *names.Name) decision {
-	c := ev.newName(n)
+	var cv nameCtx
+	c := &cv
+	ev.initName(c, n)
 	if d := ev.level1(c); d.hit {
 		return d
 	}

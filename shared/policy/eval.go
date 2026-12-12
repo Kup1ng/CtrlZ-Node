@@ -29,7 +29,8 @@ func Pre(in *Input, st *Stack, env *Env) PreResult {
 func (ev *eval) pre() PreResult {
 	res := PreResult{Params: ev.params}
 	res.Opts = ev.activeOptions()
-	ev.qc = ev.newName(&ev.in.Name)
+	ev.initName(&ev.qcv, &ev.in.Name)
+	ev.qc = &ev.qcv
 
 	if ev.nact == 0 {
 		// No profile in force: default options and a plain Bypass, no CNAME walk.
@@ -90,7 +91,8 @@ func (ev *eval) conclude(res PreResult, d decision) PreResult {
 // those read through the cache, and nothing Post builds is written to it.
 func Post(ctx context.Context, in *Input, st *Stack, env *Env, pre *PreResult, ans *TrueAnswer, r Resolver) Final {
 	ev := newEval(in, st, env)
-	ev.qc = ev.newName(&ev.in.Name)
+	ev.initName(&ev.qcv, &ev.in.Name)
+	ev.qc = &ev.qcv
 	return ev.post(ctx, pre, ans, r)
 }
 
@@ -120,9 +122,11 @@ func (ev *eval) post(ctx context.Context, pre *PreResult, ans *TrueAnswer, r Res
 		// Runs on every cache hit too, because the result is per tenant and is
 		// never stored (5.10).
 		for i := 1; i < len(ans.Chain) && i <= MaxCNAMEHops; i++ {
-			hop := ans.Chain[i]
-			if hd := ev.explicitMatch(&hop); hd.hit {
-				hd.hop, hd.hopSet, hd.hopName = uint8(i), true, hop
+			// By pointer: a copy of a Name is about 400 bytes and escaped to the
+			// heap for every hop of every query. explicitMatch only reads it.
+			hop := &ans.Chain[i]
+			if hd := ev.explicitMatch(hop); hd.hit {
+				hd.hop, hd.hopSet, hd.hopName = uint8(i), true, *hop
 				d = hd
 				ev.tr(0, d.stage, d.slot, true, "cname hop")
 				break

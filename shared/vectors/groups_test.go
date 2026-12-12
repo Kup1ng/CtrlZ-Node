@@ -16,7 +16,7 @@ import (
 // added to this list in the same change; until then a file of that name is an
 // unlisted file and fails TestGroupFilesAreTheListedOnes.
 var requiredGroups = map[string]int{
-	"hash": 17, "names": 57, "identity": 69, "tokens": 54, "precedence": 18, "specificity": 19, "merge": 13,
+	"hash": 17, "names": 59, "identity": 69, "tokens": 54, "precedence": 18, "specificity": 19, "merge": 13,
 	"schedule": 15, "client-order": 4, "expiry": 7, "geo-order": 10, "dest-geo": 17, "cname": 13,
 	"qtype-matrix": 76, "options": 43, "safe-search": 15, "dnssec": 32, "sysnames": 35, "locations": 9,
 	"auto-random": 13, "route": 29, "upload": 8, "blob": 37, "gtable": 28, "quarantine": 14, "no-redirect": 42,

@@ -155,12 +155,11 @@ func BenchmarkPlainTCPQueryNewConn(b *testing.B) {
 // that 2000 queries a second should cost, and the profile of the path on a bench shows
 // an allocation-bound cost (the collector's assists and the zeroing of what is
 // allocated), so bytes and allocations per query are what the next change must not
-// raise. The numbers are the measured cost (33 allocations, 9.3 KiB, on 2026-12-10)
-// with a margin of a third; the 5 KiB of them that are the evaluator's name context
-// (shared/policy newName, twice a query) are the first thing a smaller number should
-// take back.
+// raise. The numbers are the measured cost (31 allocations, 4.5 KiB, on 2026-12-11 after
+// the evaluator's per-query name context was cut, T-374 and shared NC; it was 33
+// allocations and 9.3 KiB on 2026-12-10) with a margin of a third.
 func TestIdentifiedCacheHitAllocationCeiling(t *testing.T) {
-	const maxAllocs, maxBytes = 45, 12 << 10
+	const maxAllocs, maxBytes = 41, 6 << 10
 	w := newWorld(t)
 	req := &listen.Request{Msg: mkq("www.example.com", dns.TypeA, qopt{}), Transport: listen.DoT, Source: netip.MustParseAddrPort("127.0.0.1:5000"), Validated: true, SNI: rid(epB) + "." + testZone}
 	ctx := context.Background()
@@ -171,14 +170,9 @@ func TestIdentifiedCacheHitAllocationCeiling(t *testing.T) {
 	if allocs > maxAllocs {
 		t.Errorf("%.0f allocations a query, ceiling %d", allocs, maxAllocs)
 	}
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	const n = 200
-	for i := 0; i < n; i++ {
-		w.h.ServeDNS(ctx, req)
-	}
-	runtime.ReadMemStats(&after)
-	if per := (after.TotalAlloc - before.TotalAlloc) / n; per > maxBytes {
+	per := minBytesPerCall(func() { w.h.ServeDNS(ctx, req) })
+	t.Logf("identified DoT cache hit: %.0f allocations, %d bytes a query", allocs, per)
+	if per > maxBytes {
 		t.Errorf("%d bytes allocated a query, ceiling %d", per, maxBytes)
 	}
 }
@@ -219,19 +213,35 @@ func TestIdentifiedRD0AddsNoProbeBeyondRD1(t *testing.T) {
 	}
 }
 
+// minBytesPerCall returns the fewest bytes a call of fn allocates over several windows.
+// runtime.MemStats.TotalAlloc counts every goroutine of the test binary, so a stray
+// background allocation (a listener, a cache janitor, a logger left by an earlier test)
+// lands in a window and raises it. A real regression raises every window, a stray one
+// raises few, so the minimum keeps the byte ceiling without the flake (INTN6-r1-1; the
+// Panel's NC-r1-1 dropped the same process-wide byte total from shared/policy).
+func minBytesPerCall(fn func()) uint64 {
+	const windows, n = 5, 200
+	best := ^uint64(0)
+	for w := 0; w < windows; w++ {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for i := 0; i < n; i++ {
+			fn()
+		}
+		runtime.ReadMemStats(&after)
+		if per := (after.TotalAlloc - before.TotalAlloc) / n; per < best {
+			best = per
+		}
+	}
+	return best
+}
+
 // allocCeiling measures what one call of fn allocates and fails above the ceilings.
 func allocCeiling(t *testing.T, name string, maxAllocs float64, maxBytes uint64, fn func()) {
 	t.Helper()
 	fn()
 	allocs := testing.AllocsPerRun(200, fn)
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	const n = 200
-	for i := 0; i < n; i++ {
-		fn()
-	}
-	runtime.ReadMemStats(&after)
-	per := (after.TotalAlloc - before.TotalAlloc) / n
+	per := minBytesPerCall(fn)
 	t.Logf("%s: %.0f allocations, %d bytes a query", name, allocs, per)
 	if allocs > maxAllocs {
 		t.Errorf("%s: %.0f allocations a query, ceiling %.0f", name, allocs, maxAllocs)
@@ -254,8 +264,8 @@ func TestPlainQueryAllocationCeilings(t *testing.T) {
 	if r := w.h.ServeDNS(ctx, hit); r.Msg == nil || len(r.Msg.Answer) == 0 {
 		t.Fatalf("an identified Plain UDP query got no answer: %+v", r)
 	}
-	// Measured on 2026-12-10: 35 allocations, 9.7 KiB; the ceiling is a third above.
-	allocCeiling(t, "identified Plain UDP hit", 46, 13<<10, func() { w.h.ServeDNS(ctx, hit) })
+	// Measured on 2026-12-11 after the per-query name context allocation was cut (T-374, shared NC): 33 allocations, 4.8 KiB (it was 35 and 9.7 KiB); the ceiling is a third above.
+	allocCeiling(t, "identified Plain UDP hit", 44, 6500, func() { w.h.ServeDNS(ctx, hit) })
 	stranger := &listen.Request{Msg: mkq("www.example.com", dns.TypeA, qopt{edns: true}), Transport: listen.UDP, Source: netip.MustParseAddrPort("203.0.113.9:5000")}
 	if r := w.h.ServeDNS(ctx, stranger); r.Msg == nil || r.Msg.Rcode != dns.RcodeRefused {
 		t.Fatalf("a Plain query from a stranger is not REFUSED: %+v", r)
