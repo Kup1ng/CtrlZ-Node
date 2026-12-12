@@ -170,14 +170,7 @@ func TestIdentifiedCacheHitAllocationCeiling(t *testing.T) {
 	if allocs > maxAllocs {
 		t.Errorf("%.0f allocations a query, ceiling %d", allocs, maxAllocs)
 	}
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	const n = 200
-	for i := 0; i < n; i++ {
-		w.h.ServeDNS(ctx, req)
-	}
-	runtime.ReadMemStats(&after)
-	per := (after.TotalAlloc - before.TotalAlloc) / n
+	per := minBytesPerCall(func() { w.h.ServeDNS(ctx, req) })
 	t.Logf("identified DoT cache hit: %.0f allocations, %d bytes a query", allocs, per)
 	if per > maxBytes {
 		t.Errorf("%d bytes allocated a query, ceiling %d", per, maxBytes)
@@ -220,19 +213,35 @@ func TestIdentifiedRD0AddsNoProbeBeyondRD1(t *testing.T) {
 	}
 }
 
+// minBytesPerCall returns the fewest bytes a call of fn allocates over several windows.
+// runtime.MemStats.TotalAlloc counts every goroutine of the test binary, so a stray
+// background allocation (a listener, a cache janitor, a logger left by an earlier test)
+// lands in a window and raises it. A real regression raises every window, a stray one
+// raises few, so the minimum keeps the byte ceiling without the flake (INTN6-r1-1; the
+// Panel's NC-r1-1 dropped the same process-wide byte total from shared/policy).
+func minBytesPerCall(fn func()) uint64 {
+	const windows, n = 5, 200
+	best := ^uint64(0)
+	for w := 0; w < windows; w++ {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for i := 0; i < n; i++ {
+			fn()
+		}
+		runtime.ReadMemStats(&after)
+		if per := (after.TotalAlloc - before.TotalAlloc) / n; per < best {
+			best = per
+		}
+	}
+	return best
+}
+
 // allocCeiling measures what one call of fn allocates and fails above the ceilings.
 func allocCeiling(t *testing.T, name string, maxAllocs float64, maxBytes uint64, fn func()) {
 	t.Helper()
 	fn()
 	allocs := testing.AllocsPerRun(200, fn)
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	const n = 200
-	for i := 0; i < n; i++ {
-		fn()
-	}
-	runtime.ReadMemStats(&after)
-	per := (after.TotalAlloc - before.TotalAlloc) / n
+	per := minBytesPerCall(fn)
 	t.Logf("%s: %.0f allocations, %d bytes a query", name, allocs, per)
 	if allocs > maxAllocs {
 		t.Errorf("%s: %.0f allocations a query, ceiling %.0f", name, allocs, maxAllocs)
