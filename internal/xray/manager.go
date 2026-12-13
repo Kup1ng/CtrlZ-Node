@@ -279,7 +279,10 @@ func (m *Manager) Fragments() bool { return true }
 func (m *Manager) Config(nc *hubv1.NodeConfig) {
 	s := &snapshot{version: nc.GetVersion(), received: m.opt.Now()}
 	s.probe = append(s.probe, nc.GetProbeUrls()...)
-	for _, b := range [][]byte{nc.GetDnsBindIp(), nc.GetDnsAdvertisedIp(), nc.GetProxyBindIp(), nc.GetProxyAdvertisedIp()} {
+	// The free addresses (D82) are here too, so a free address that the hub moves by NodeConfig
+	// reaches finalRules as it reaches nftables (nodeAddrList), not only the one in agent.conf.
+	for _, b := range [][]byte{nc.GetDnsBindIp(), nc.GetDnsAdvertisedIp(), nc.GetProxyBindIp(), nc.GetProxyAdvertisedIp(),
+		nc.GetFreeBindIp(), nc.GetFreeAdvertisedIp()} {
 		if a, ok := netip.AddrFromSlice(b); ok {
 			s.addrs = append(s.addrs, a.Unmap())
 		}

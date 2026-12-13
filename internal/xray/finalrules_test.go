@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
 )
 
 // The xray lab found that the pinned release refuses a config whose finalRules hold ::ffff:0.0.0.0/104: its
@@ -130,4 +132,23 @@ func TestBaseDoesNotChangeWithAnIPv6NodeAddress(t *testing.T) {
 	if got := sig("9.9.9.9", "9.9.9.10"); got == base {
 		t.Error("an IPv4 node address did not change the list")
 	}
+}
+
+// V6D-r1-1/2: a free address (a public one: the documentation ranges are in the non-public list already) that the hub sets by NodeConfig, and that agent.conf does not
+// hold, reaches finalRules as it reaches nftables (nodeAddrList): the NodeConfig is the one
+// source of the manager's base, and a base change rebuilds the idle slot with the address.
+func TestFreeAddressesOfTheNodeConfigReachFinalRules(t *testing.T) {
+	r := newRig(t, nil)
+	r.start()
+	r.config(xc(1, 7, 1, vless("198.51.100.7")))
+	r.waitState(1, kApplied)
+	r.eventually("healthy", func() bool { return r.healthyConfigs() == 1 })
+	r.configWith(func(nc *hubv1.NodeConfig) {
+		nc.FreeBindIp = netip.MustParseAddr("9.9.9.50").AsSlice()
+		nc.FreeAdvertisedIp = netip.MustParseAddr("9.9.9.51").AsSlice()
+	}, xc(1, 7, 1, vless("198.51.100.7")))
+	r.eventually("the idle slot is rendered with both free addresses", func() bool {
+		j := r.slotJSON("b")
+		return strings.Contains(j, `"9.9.9.50/32"`) && strings.Contains(j, `"9.9.9.51/32"`)
+	})
 }

@@ -24,8 +24,9 @@ import (
 // xrayNodeAddrs returns the list of addresses that the Xray manager adds to the
 // finalRules of `direct` and of every freedom outbound (p4b-proxy 7.4): the panel, and
 // the DNS and proxy address of every node of the applied table, the node's own
-// addresses from agent.conf included. The manager adds the four addresses of the
-// applied NodeConfig itself (Manager.base), so a bind address that the hub moved is
+// addresses from agent.conf included. The manager adds the six addresses of the
+// applied NodeConfig itself (Manager.Config: the dns, proxy and free bind and advertised
+// addresses), so an address that the hub moved is
 // covered there. The manager reads this list at every reconcile, so it never waits for
 // a lookup and reads one small file; a change of the list is a change of the base and
 // rebuilds the idle slot (7.5 step 5).
