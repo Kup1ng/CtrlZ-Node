@@ -60,8 +60,8 @@ func TestRenderChainAndForceIPv4(t *testing.T) {
 	if cfg.Outbounds[0]["protocol"] != "blackhole" || cfg.Outbounds[1]["tag"] != "direct" {
 		t.Errorf("the first outbound is not the blackhole: %v", cfg.Outbounds[0])
 	}
-	if !strings.Contains(string(b), `"9.9.9.9/32"`) || !strings.Contains(string(b), `"127.0.0.0/8"`) {
-		t.Error("finalRules lack the node address or the loopback range")
+	if !strings.Contains(string(b), `"9.9.9.9/32"`) || !strings.Contains(string(b), `"127.0.0.0/8"`) || !strings.Contains(string(b), `"::/0"`) {
+		t.Error("finalRules lack the node address, the loopback range or all of IPv6")
 	}
 	tags := map[string]map[string]any{}
 	for _, o := range cfg.Outbounds {

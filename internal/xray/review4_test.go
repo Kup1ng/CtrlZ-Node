@@ -124,7 +124,15 @@ func TestUpgradeThatDropsAnUnhealthyConfigShowsItRefused(t *testing.T) {
 	if err := os.WriteFile(r.layout.Candidate(), []byte("v26.11.10 run1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	r.eventually("the upgrade switched", func() bool { return r.activeSlot() == "b" })
+	// switchTo saves the state file before it refreshes the heartbeat view, so a test that saw
+	// the new slot in the file could still read the old view (about one run in four, red-1 of
+	// the V6D run). The stamp of D106 happens at the switch only, so the view showing it is
+	// the switch showing. Reading the file for the switch also failed on Windows, where the
+	// atomic rename can lose against a reader and leave the file behind.
+	r.eventually("the upgrade switched and the view shows the refusal", func() bool {
+		k, _ := r.stateOf(1)
+		return k == kRefused
+	})
 	if k, e := r.stateOf(1); k != kRefused || !strings.Contains(e, "failed to load config") {
 		t.Errorf("the config is %v (%q) with nothing running, want refused with the new release's text (D106: stamped once it is the running release)", k, e)
 	}

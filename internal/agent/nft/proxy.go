@@ -88,7 +88,7 @@ type proxyView struct {
 	Xray, Proxy, Block, DNS, Agent uint32
 	UnboundIP                      netip.Addr
 	UnboundPort                    uint16
-	Deny4, Deny6                   []netip.Prefix
+	Deny4                          []netip.Prefix
 	A, B                           string
 	Lo, Hi                         int
 }
@@ -125,11 +125,14 @@ func (q *ProxyParams) view(p Params) *proxyView {
 	for _, a := range q.DenyAddrs {
 		lists = append(lists, nets.ForAddr(a))
 	}
+	// Only the IPv4 prefixes are listed: the uid of Xray has no IPv6 egress at all (the
+	// first rule of xray_out), so every IPv6 range of the merged list, the IPv6 node and
+	// panel addresses and the IPv6 embeddings of IPv4 addresses are already refused.
+	// A list of IPv6 hosts could not be made complete on the node, which is never told a
+	// peer's or the panel's IPv6 address (p4b-proxy 5.5).
 	for _, pf := range nets.Merge(lists...) {
 		if pf.Addr().Is4() {
 			v.Deny4 = append(v.Deny4, pf)
-		} else {
-			v.Deny6 = append(v.Deny6, pf)
 		}
 	}
 	return v
@@ -152,14 +155,12 @@ const proxyTmpl = `
 {{- define "proxychains"}}
 	chain xray_out {
 		type filter hook output priority filter; policy accept;
+		meta skuid {{.Xray}} meta nfproto ipv6 drop
 		meta skuid {{.Xray}} tcp flags & (fin | syn | rst | ack) != syn accept
 		meta skuid {{.Xray}} ip daddr {{.UnboundIP}} tcp dport {{.UnboundPort}} accept
 		meta skuid {{.Xray}} fib daddr type { local, broadcast, anycast, multicast } drop
 {{- if .Deny4}}
 		meta skuid {{.Xray}} ip daddr { {{range $i, $p := .Deny4}}{{if $i}}, {{end}}{{$p}}{{end}} } drop
-{{- end}}
-{{- if .Deny6}}
-		meta skuid {{.Xray}} ip6 daddr { {{range $i, $p := .Deny6}}{{if $i}}, {{end}}{{$p}}{{end}} } drop
 {{- end}}
 		meta skuid {{.Xray}} accept
 	}

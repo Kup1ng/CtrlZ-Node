@@ -12,6 +12,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/alert"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/conf"
+	policyv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/policy/v1"
 )
 
 // The addresses that `direct` refuses beside the non-public ranges include the panel
@@ -193,5 +194,38 @@ func TestHubAddrsIgnoreAFutureStamp(t *testing.T) {
 	}
 	if h2.seen[odd].After(time.Now().Add(time.Minute)) {
 		t.Errorf("the future stamp stayed: %v", h2.seen[odd])
+	}
+}
+
+// The node's own free addresses (D82) are in the list of nftables, so they are in the finalRules too (5.5).
+func TestXrayNodeAddrsHoldTheFreeAddresses(t *testing.T) {
+	cfg := &agent.Config{Root: t.TempDir(), Conf: conf.Agent{
+		FreeBindIP: netip.MustParseAddr("192.0.2.5"), FreeAdvertisedIP: netip.MustParseAddr("192.0.2.6"),
+		PanelAddrs: []netip.Addr{netip.MustParseAddr("203.0.113.9")},
+	}}
+	got := xrayNodeAddrs(cfg)()
+	for _, want := range []string{"192.0.2.5", "192.0.2.6"} {
+		if !slices.Contains(got, netip.MustParseAddr(want)) {
+			t.Errorf("%s missing from %v", want, got)
+		}
+	}
+}
+
+// Every member of the table contributes its dns_ip, proxy_ip and free_ip; a node that has no free_ip adds nothing.
+func TestMemberAddrsHoldDnsProxyAndFree(t *testing.T) {
+	ip := func(s string) []byte { return netip.MustParseAddr(s).AsSlice() }
+	got := memberAddrs(&policyv1.PairTable{Nodes: []*policyv1.NodeEntry{
+		{DnsIp: ip("192.0.2.11"), ProxyIp: ip("192.0.2.12"), FreeIp: ip("192.0.2.13")},
+		{DnsIp: ip("192.0.2.21"), ProxyIp: ip("192.0.2.22")},
+	}})
+	want := []netip.Addr{
+		netip.MustParseAddr("192.0.2.11"), netip.MustParseAddr("192.0.2.12"), netip.MustParseAddr("192.0.2.13"),
+		netip.MustParseAddr("192.0.2.21"), netip.MustParseAddr("192.0.2.22"),
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if memberAddrs(nil) != nil {
+		t.Error("a nil table gave addresses")
 	}
 }

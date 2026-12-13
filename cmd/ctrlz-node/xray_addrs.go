@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	policyv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/policy/v1"
+
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/alert"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/conf"
@@ -22,8 +24,9 @@ import (
 // xrayNodeAddrs returns the list of addresses that the Xray manager adds to the
 // finalRules of `direct` and of every freedom outbound (p4b-proxy 7.4): the panel, and
 // the DNS and proxy address of every node of the applied table, the node's own
-// addresses from agent.conf included. The manager adds the four addresses of the
-// applied NodeConfig itself (Manager.base), so a bind address that the hub moved is
+// addresses from agent.conf included. The manager adds the six addresses of the
+// applied NodeConfig itself (Manager.Config: the dns, proxy and free bind and advertised
+// addresses), so an address that the hub moved is
 // covered there. The manager reads this list at every reconcile, so it never waits for
 // a lookup and reads one small file; a change of the list is a change of the base and
 // rebuilds the idle slot (7.5 step 5).
@@ -37,23 +40,35 @@ func xrayNodeAddrs(cfg *agent.Config) func() []netip.Addr {
 				out = append(out, a.Unmap())
 			}
 		}
-		for _, a := range []netip.Addr{cfg.Conf.DNSBindIP, cfg.Conf.DNSAdvertisedIP, cfg.Conf.ProxyBindIP, cfg.Conf.ProxyAdvertisedIP} {
+		// The free addresses (D82) are in nftables' list through nodeAddrList; they are here
+		// too, so finalRules holds the same set as the firewall (5.5).
+		for _, a := range []netip.Addr{cfg.Conf.DNSBindIP, cfg.Conf.DNSAdvertisedIP, cfg.Conf.ProxyBindIP, cfg.Conf.ProxyAdvertisedIP,
+			cfg.Conf.FreeBindIP, cfg.Conf.FreeAdvertisedIP} {
 			add(a)
 		}
 		for _, a := range hub.get() {
 			add(a)
 		}
-		if t := store.PeekMemberAt(cfg.Root); t != nil {
-			for _, n := range t.GetNodes() {
-				for _, b := range [][]byte{n.GetDnsIp(), n.GetProxyIp()} {
-					if a, ok := netip.AddrFromSlice(b); ok {
-						add(a)
-					}
-				}
-			}
+		for _, a := range memberAddrs(store.PeekMemberAt(cfg.Root)) {
+			add(a)
 		}
 		return out
 	}
+}
+
+// memberAddrs is the dns_ip, proxy_ip and free_ip of every node of a table, as far as
+// the contract carries them. IPv6 ones are returned too: finalRules drops them as part
+// of the whole IPv6 family (blockedRanges), so only the IPv4 ones change the list.
+func memberAddrs(t *policyv1.PairTable) []netip.Addr {
+	var out []netip.Addr
+	for _, n := range t.GetNodes() {
+		for _, b := range [][]byte{n.GetDnsIp(), n.GetProxyIp(), n.GetFreeIp()} {
+			if a, ok := netip.AddrFromSlice(b); ok {
+				out = append(out, a)
+			}
+		}
+	}
+	return out
 }
 
 // hubAddrs is the panel's addresses: the ones agent.conf lists, or the hub's own

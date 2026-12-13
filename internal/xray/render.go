@@ -78,14 +78,24 @@ type baseInput struct {
 	Blocked []netip.Prefix
 }
 
-// blockedRanges is the list of finalRules: the non-public ranges that Unbound and
-// nftables use too (package nets), with the addresses of the nodes of the table.
+// allIPv6 is the whole IPv6 space. Xray on a node has no IPv6 egress (7.4): every dial is
+// IPv4-only by construction, and the one IPv6 dial left, an exit whose server address is
+// an IPv6 literal, is refused here and by nftables (the first rule of xray_out). Blocking
+// the whole family needs no list of IPv6 node or panel addresses, which the node is never
+// sent, so it cannot miss one. nftables is the authority; this is the second layer.
+var allIPv6 = netip.MustParsePrefix("::/0")
+
+// blockedRanges is the list of finalRules: the IPv4 non-public ranges that Unbound and
+// nftables use too (package nets), with the IPv4 addresses of the nodes of the table,
+// and all of IPv6. nets.Merge drops every IPv6 prefix that ::/0 covers, which is every
+// one, so the list is the IPv4 prefixes plus ::/0, and an IPv6 node address that
+// changes does not change the list (and so does not rebuild the idle slot).
 func blockedRanges(addrs []netip.Addr) []netip.Prefix {
-	var extra [][]netip.Prefix
+	extra := [][]netip.Prefix{nets.NonPublic(), {allIPv6}}
 	for _, a := range addrs {
 		extra = append(extra, nets.ForAddr(a))
 	}
-	return nets.Merge(append([][]netip.Prefix{nets.NonPublic()}, extra...)...)
+	return nets.Merge(extra...)
 }
 
 // slotConfig renders the whole configuration of a slot: the base of 7.4 and every

@@ -62,8 +62,115 @@ func TestProxyChainsAreRendered(t *testing.T) {
 			t.Errorf("the deny set lacks %s", a)
 		}
 	}
-	if !regexp.MustCompile(`meta skuid 991 ip6 daddr \{ [^}]*fc00::/7[^}]* \} drop`).MatchString(s) {
-		t.Error("no IPv6 deny set with the unique-local range")
+	// No IPv6 destination list: Xray has no IPv6 egress at all, so a list would only be a
+	// way to miss an address (5.5).
+	if strings.Contains(xrayOut(t, s), "ip6 daddr") {
+		t.Error("xray_out lists IPv6 destinations")
+	}
+	if strings.Contains(deny[1], ":") {
+		t.Errorf("the IPv4 deny set holds an IPv6 prefix: %s", deny[1])
+	}
+}
+
+// xrayOut returns the rules of the xray_out chain, one per line, without the chain header.
+func xrayOut(t *testing.T, table string) string {
+	t.Helper()
+	m := regexp.MustCompile(`(?s)chain xray_out \{\n(.*?)\n\t\}`).FindStringSubmatch(table)
+	if m == nil {
+		t.Fatalf("no xray_out chain\n%s", table)
+	}
+	return m[1]
+}
+
+// ruleLines is the rules of a chain body: the lines after the chain's type line.
+func ruleLines(body string) []string {
+	var out []string
+	for _, l := range strings.Split(body, "\n") {
+		if l = strings.TrimSpace(l); l != "" && !strings.HasPrefix(l, "type filter") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+const xrayV6Drop = "meta skuid 991 meta nfproto ipv6 drop"
+
+// The uid of Xray has no IPv6 egress, and the rule is the first of its chain: before the non-SYN
+// accept, so an IPv6 flow that is already open when the table loads is cut too, not only a new one.
+func TestXrayHasNoIPv6Egress(t *testing.T) {
+	s, err := Render(proxyParams())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := ruleLines(xrayOut(t, s))
+	if len(rules) < 4 || rules[0] != xrayV6Drop {
+		t.Fatalf("the IPv6 drop is not the first rule of xray_out:\n%s", strings.Join(rules, "\n"))
+	}
+	if !strings.Contains(rules[1], "tcp flags & (fin | syn | rst | ack) != syn accept") {
+		t.Errorf("the non-SYN accept is not right behind the IPv6 drop: %s", rules[1])
+	}
+	// The rule is keyed on the Xray uid alone: no other account's IPv6 is judged.
+	if n := strings.Count(s, "meta skuid 991 meta nfproto"); n != 1 {
+		t.Errorf("%d nfproto rules of the Xray uid, want one", n)
+	}
+}
+
+// IPv6 node, panel and peer addresses are not listed anywhere: they are inside the family drop, and a
+// list of them would need an address source the node does not have. The IPv4 behaviour is untouched.
+func TestIPv6AddressesAreNotListedForXray(t *testing.T) {
+	p := proxyParams()
+	p.Proxy.ProxyIP = netip.MustParseAddr("2001:db8::7")
+	p.Proxy.DenyAddrs = append(p.Proxy.DenyAddrs, netip.MustParseAddr("2001:db8:1::77"), netip.MustParseAddr("2a01:4f8::1"))
+	p.PanelAddrs = []netip.Addr{netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("203.0.115.99")}
+	s, err := Render(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := xrayOut(t, s)
+	for _, a := range []string{"2001:db8::7", "2001:db8::1", "2001:db8:1::77", "2a01:4f8::1", "fc00::/7", "::ffff"} {
+		if strings.Contains(x, a) {
+			t.Errorf("xray_out names %s", a)
+		}
+	}
+	if !strings.Contains(x, xrayV6Drop) {
+		t.Error("no IPv6 drop")
+	}
+	// The IPv4 panel address and the IPv4 peer addresses are still denied one by one.
+	deny := regexp.MustCompile(`meta skuid 991 ip daddr \{ ([^}]*) \} drop`).FindStringSubmatch(x)
+	if deny == nil {
+		t.Fatal("no IPv4 deny set")
+	}
+	for _, a := range []string{"203.0.115.99/32", "203.0.114.77/32", "10.0.0.0/8"} {
+		if !strings.Contains(deny[1], a) {
+			t.Errorf("the IPv4 deny set lacks %s", a)
+		}
+	}
+}
+
+// Fail closed: with no address source at all (an IPv6-only panel, no peers, no old addresses) the drop is
+// still the first rule, so nothing a later list could miss is reachable over IPv6.
+func TestXrayIPv6DropNeedsNoAddressSource(t *testing.T) {
+	p := proxyParams()
+	p.PanelAddrs = []netip.Addr{netip.MustParseAddr("2001:db8::1")}
+	p.Proxy.DenyAddrs = nil
+	p.DNSIPOld = netip.Addr{}
+	p.Proxy.ProxyIPOld = netip.Addr{}
+	s, err := Render(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := ruleLines(xrayOut(t, s))
+	if len(rules) == 0 || rules[0] != xrayV6Drop {
+		t.Fatalf("the IPv6 drop is not first:\n%s", strings.Join(rules, "\n"))
+	}
+	for _, r := range rules {
+		if strings.Contains(r, "ip6 ") {
+			t.Errorf("an IPv6 address rule: %s", r)
+		}
+	}
+	// The Unbound accept and the local-address drop are still behind it, unchanged.
+	if !strings.Contains(strings.Join(rules, "\n"), "meta skuid 991 ip daddr 127.0.0.10 tcp dport 5300 accept") {
+		t.Error("the Unbound accept is gone")
 	}
 }
 
@@ -87,7 +194,12 @@ func TestProxyChainsKeepTheRules(t *testing.T) {
 		switch c[1] {
 		case "xray_out", "proxy_out", "socks_guard":
 			lines := strings.Split(strings.TrimSpace(body), "\n")
-			if len(lines) < 3 || !strings.Contains(lines[1], "tcp flags & (fin | syn | rst | ack) != syn accept") {
+			// xray_out drops IPv6 before it accepts anything, so a flow open at load time is cut too.
+			at := 1
+			if c[1] == "xray_out" {
+				at = 2
+			}
+			if len(lines) < 3 || !strings.Contains(lines[at], "tcp flags & (fin | syn | rst | ack) != syn accept") {
 				t.Errorf("%s does not accept a non-SYN first:\n%s", c[1], body)
 			}
 		}
