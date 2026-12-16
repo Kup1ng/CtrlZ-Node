@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -31,7 +32,15 @@ type inflight struct {
 	// BySelf and Word describe a rollback: whether the version goes on node.failed and the word of the result.
 	BySelf bool
 	Word   string
+	// Tries counts the starts that resumed this note. It bounds the resume: the path unit starts the
+	// unit again at once while a note is there, so a note that never settles would loop for ever.
+	Tries int
 }
+
+// maxResumes is how many times a cut run is resumed before the unit gives up and says so. A resume is a
+// 60 s watch or a rollback, so a few are plenty for a power cut or a stop, and a loop of them is a
+// node that trying again cannot help.
+const maxResumes = 3
 
 func (f inflight) encode() []byte {
 	by := "0"
@@ -42,6 +51,9 @@ func (f inflight) encode() []byte {
 	if w == "" {
 		w = "-"
 	}
+	if f.Tries > 0 {
+		return []byte(fmt.Sprintf("%s %d %d %s %s %d\n", f.Phase, f.From, f.To, by, w, f.Tries))
+	}
 	return []byte(fmt.Sprintf("%s %d %d %s %s\n", f.Phase, f.From, f.To, by, w))
 }
 
@@ -49,7 +61,7 @@ var errInflight = errors.New("the note of a run is not in the form the unit writ
 
 func parseInflight(b []byte) (inflight, error) {
 	fs := strings.Fields(string(b))
-	if len(fs) != 5 || (fs[0] != phaseApply && fs[0] != phaseRollback) || (fs[3] != "0" && fs[3] != "1") || len(fs[4]) > 32 {
+	if (len(fs) != 5 && len(fs) != 6) || (fs[0] != phaseApply && fs[0] != phaseRollback) || (fs[3] != "0" && fs[3] != "1") || len(fs[4]) > 32 {
 		return inflight{}, errInflight
 	}
 	for _, r := range fs[4] {
@@ -66,6 +78,13 @@ func parseInflight(b []byte) (inflight, error) {
 	if f.Word == "-" {
 		f.Word = ""
 	}
+	if len(fs) == 6 {
+		n, err := strconv.Atoi(fs[5])
+		if err != nil || n < 1 || n > 1000 {
+			return inflight{}, errInflight
+		}
+		f.Tries = n
+	}
 	return f, nil
 }
 
@@ -79,6 +98,7 @@ func (e Env) setInflight(f inflight) error {
 func (e Env) clearInflight() {
 	if e.InflightFile != "" {
 		_ = os.Remove(e.InflightFile)
+		_ = syncDir(filepath.Dir(e.InflightFile))
 	}
 }
 

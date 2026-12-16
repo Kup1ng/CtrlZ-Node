@@ -362,6 +362,11 @@ func (e XrayEnv) writeAtomic(path string, data []byte, mode os.FileMode) error {
 	if err := tmp.Chmod(mode); err != nil {
 		return err
 	}
+	// The data is on disk before the name is: a new file renamed over another can otherwise come back
+	// empty after a power cut, and the note of a cut run is the one thing that lets the unit finish it.
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
@@ -369,7 +374,7 @@ func (e XrayEnv) writeAtomic(path string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	ok = true
-	return nil
+	return syncDir(dir)
 }
 
 // readNoLink reads a regular file of at most max bytes without following a link: the directory

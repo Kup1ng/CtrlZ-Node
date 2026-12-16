@@ -79,6 +79,9 @@ mkhub() {
 	sign=${4:-good}
 	rm -rf /tmp/debs /tmp/debbuild
 	mkdir -p /tmp/debs /hub/install/bundle
+	# The builder refuses an output directory that exists: a scenario that stages the same version
+	# twice (a retry after a rollback) must start from nothing.
+	rm -rf "/hub/install/bundle/$v"
 	mkdeb unbound "$uv"
 	mkdeb dns-root-data 2023010101
 	# Like the real package: it provides and conflicts with time-daemon, as does systemd-timesyncd.

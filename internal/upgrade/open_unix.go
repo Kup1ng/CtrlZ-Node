@@ -45,3 +45,14 @@ func openRegular(src *os.Root, rel string) (*os.File, error) {
 	}
 	return f, nil
 }
+
+// syncDir makes a rename or an unlink in dir durable. Without it a power cut can bring back the old
+// name or lose the new one although the file's own data was synced.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}

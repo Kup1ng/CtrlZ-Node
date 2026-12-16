@@ -152,10 +152,10 @@ func (r result) key() string {
 	return strconv.FormatUint(r.Target, 10) + "@" + strconv.FormatInt(r.At, 10) + r.State
 }
 
-// transient is a refusal that says nothing about the version: the unit was asked too often, or did not
-// find the bundle it was asked to install.
+// transient is a refusal that says nothing about the version: the unit was asked too often, did not
+// find the bundle it was asked to install, or could not write its note of the run (a full disk).
 func (r result) transient() bool {
-	return r.State == StateRefused && (r.Error == "rate_limit" || r.Error == "no_bundle")
+	return r.State == StateRefused && (r.Error == "rate_limit" || r.Error == "no_bundle" || r.Error == "no_note")
 }
 
 func (r result) bad() bool {

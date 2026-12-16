@@ -91,6 +91,9 @@ const (
 	ErrRollbackFailed = "rollback_failed"
 	ErrManual         = "manual"
 	ErrInterrupted    = "interrupted"
+	// ErrNoNote is a start that could not write its note of the run, so nothing was touched. It says
+	// nothing about the version: the agent asks again after a pause (nodeupgrade.Transient).
+	ErrNoNote = "no_note"
 )
 
 // UnitEnv is where things are for the unit and for `ctrlz-node rollback`.
@@ -294,6 +297,12 @@ func (u UnitEnv) Run(ctx context.Context) int {
 	unlock, err := u.lockNode(ctx, true)
 	if err != nil {
 		fmt.Fprintf(u.Stderr, "ctrlz-upgrade: %v\n", err)
+		// The path unit starts this unit again at once while a note of a cut run is there. A lock that
+		// cannot be taken must not turn that into a spin that trips the path unit's trigger limit
+		// (which fails it, and with it every later request).
+		if _, noted := u.readInflight(); noted && ctx.Err() == nil {
+			u.sleep(10 * time.Second)
+		}
 		return 1
 	}
 	defer unlock()
@@ -345,7 +354,7 @@ func (u UnitEnv) Run(ctx context.Context) int {
 	// nothing could.
 	if err := u.setInflight(inflight{Phase: phaseApply, From: running, To: v}); err != nil {
 		fmt.Fprintf(u.Stderr, "ctrlz-upgrade: the note of the run was not written: %v\n", err)
-		return u.done(v, StateRefused, ErrNoInstall)
+		return u.done(v, StateRefused, ErrNoNote)
 	}
 	u.writeResult(Result{Target: v, State: StateRunning, At: now.Unix()})
 
@@ -405,13 +414,25 @@ func (u UnitEnv) judgeNew(ctx context.Context, v, running uint64, sv Serving, se
 
 // rolledBack is step 4: the rollback, and the result it ends in.
 func (u UnitEnv) rolledBack(ctx context.Context, from, to uint64, bySelf bool, word string) int {
+	// The count of resumes goes on across the change of phase, or a rollback that keeps failing would
+	// start again from zero at every resume.
+	note := inflight{Phase: phaseRollback, From: from, To: to, BySelf: bySelf, Word: word}
+	if cur, ok := u.readInflight(); ok {
+		note.Tries = cur.Tries
+	}
 	// A failed write leaves the note of the install, which resumes into the same rollback.
-	if err := u.setInflight(inflight{Phase: phaseRollback, From: from, To: to, BySelf: bySelf, Word: word}); err != nil {
+	if err := u.setInflight(note); err != nil {
 		fmt.Fprintf(u.Stderr, "ctrlz-upgrade: the note of the rollback was not written: %v\n", err)
 	}
 	// The rollback is a way back that was promised, and an interrupt must not cancel it: a command
 	// started on a cancelled context never starts.
 	if err := u.rollbackTo(context.WithoutCancel(ctx), from, to, bySelf); err != nil {
+		// apply.sh rollback ran and failed part way, so the host may hold a mix of the two builds: the note
+		// stays and the next start (the path unit starts one at once) tries the way back again, up to
+		// maxResumes times. The other refusals changed nothing, and trying again cannot change their answer.
+		if errors.Is(err, errRollbackApply) && note.Tries < maxResumes {
+			return u.done(from, StateFailed, ErrRollbackFailed)
+		}
 		return u.end(from, StateFailed, rollbackWord(err))
 	}
 	return u.end(from, StateRolledBack, word)
@@ -424,15 +445,34 @@ func (u UnitEnv) resume(ctx context.Context) (code int, found, stop bool) {
 	if !ok {
 		return 0, false, false
 	}
-	fmt.Fprintf(u.Stderr, "ctrlz-upgrade: finishing a run that was cut (%s, %d to %d)\n", f.Phase, f.From, f.To)
+	fmt.Fprintf(u.Stderr, "ctrlz-upgrade: finishing a run that was cut (%s, %d to %d, start %d)\n", f.Phase, f.From, f.To, f.Tries+1)
 	running, err := u.Installed()
 	if err != nil {
 		return u.end(f.To, StateRefused, ErrNoInstall), true, false
+	}
+	// A note that was resumed over and over and never settled is given up: the path unit starts the unit
+	// again as long as a note exists, and the host is not going to get better by a fourth watch.
+	if f.Tries >= 2*maxResumes {
+		if f.Phase == phaseRollback {
+			return u.end(f.From, StateFailed, ErrRollbackFailed), true, false
+		}
+		return u.end(f.To, StateFailed, ErrInterrupted), true, false
+	}
+	f.Tries++
+	if err := u.setInflight(f); err != nil {
+		fmt.Fprintf(u.Stderr, "ctrlz-upgrade: the count of the resume was not written: %v\n", err)
 	}
 	switch f.Phase {
 	case phaseApply:
 		switch {
 		case running == f.To:
+			// The cut may have come after the last result and before the note was removed: what was
+			// already reported is not judged a second time, since a second watch can come to another
+			// verdict than the one the panel has seen.
+			if code, ok := u.reported(f.To); ok {
+				u.clearInflight()
+				return code, true, false
+			}
 			// apply.sh wrote node.running, which it does last: the build is in and was never judged.
 			sv, serr := u.serving()
 			u.writeResult(Result{Target: f.To, State: StateRunning, At: u.now().Unix()})
@@ -453,6 +493,24 @@ func (u UnitEnv) resume(ctx context.Context) (code int, found, stop bool) {
 	}
 	_, still := u.readInflight()
 	return code, true, still
+}
+
+// reported says result.json already holds the end of a run of version v that was installed: OK, or a
+// FAILED that keeps the build (soa, agent). A FAILED interrupted is not an end, it is the watch that was
+// cut, and the run is not over.
+func (u UnitEnv) reported(v uint64) (code int, ok bool) {
+	b, _ := readNoLink(u.ResultFile, 4<<10)
+	var r Result
+	if json.Unmarshal(b, &r) != nil || r.Target != v {
+		return 0, false
+	}
+	switch {
+	case r.State == StateOK:
+		return 0, true
+	case r.State == StateFailed && (r.Error == ErrSOA || r.Error == ErrAgent):
+		return 1, true
+	}
+	return 0, false
 }
 
 func (u UnitEnv) servedWithin() int {

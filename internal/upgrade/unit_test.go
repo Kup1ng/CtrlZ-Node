@@ -21,6 +21,8 @@ type unitRunner struct {
 	h        *unitHost
 	keptFail map[string]bool
 	rolled   []call
+	// rollbackErr makes apply.sh rollback die before it writes node.running.
+	rollbackErr error
 }
 
 func (r *unitRunner) Run(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) error {
@@ -38,6 +40,9 @@ func (r *unitRunner) Run(ctx context.Context, stdout, stderr io.Writer, name str
 		r.fakeRunner.calls = append(r.fakeRunner.calls, call{name, args})
 		r.rolled = append(r.rolled, call{name, args})
 		r.fakeRunner.mu.Unlock()
+		if r.rollbackErr != nil {
+			return r.rollbackErr
+		}
 		// What apply.sh rollback writes: node.running alone, never the floor.
 		write(r.h.t, r.h.env.runningFile(), args[5]+"\n")
 		return nil

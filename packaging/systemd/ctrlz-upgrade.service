@@ -4,7 +4,7 @@
 #
 # It is root because installing a node is root's work. Two things start it: the path unit, when the
 # agent has written a request, and the boot, when a previous run was cut (power loss, a stop, a kill)
-# and left its note in /var/lib/ctrlz-upgrade/inflight: the unit then finishes the watch or the rollback
+# and left its note in /var/lib/ctrlz-upgrade/inflight (the path unit watches the note too, so this is at once and not only at boot): the unit then finishes the watch or the rollback
 # that nobody else would. The two conditions below are the only reasons to start it; with neither, a
 # start is skipped.
 #
@@ -25,6 +25,11 @@ User=root
 ExecStart=/usr/local/bin/ctrlz-node upgrade-unit
 # The upgrade copies a bundle, installs it, and then watches; apply.sh can run for minutes.
 TimeoutStartSec=30min
+# A stop (an operator's, or the one systemd makes of a hung start) turns into a rollback that runs on its
+# own clock, and apply.sh rollback stops the node's units before it starts them again: a SIGKILL after the
+# default 90 s would leave them stopped with nothing to start them. The note brings the run back at once,
+# and this gives a rollback the time it needs to finish before that.
+TimeoutStopSec=15min
 # A stop of this unit must reach apply.sh as a TERM (its exit trap starts the units it stopped) and
 # nothing else of the node: the units it restarts are not its children.
 KillMode=mixed

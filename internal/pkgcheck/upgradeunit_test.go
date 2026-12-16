@@ -10,6 +10,9 @@ func TestUpgradeUnitMutantsAreFound(t *testing.T) {
 		name, file, from, to, want string
 	}{
 		{"the path unit watches another file", "systemd/ctrlz-upgrade.path", "PathExists=/var/lib/ctrlz/upgrade/request", "PathExists=/var/lib/ctrlz/upgrade", "must watch"},
+		{"the path unit does not watch the note of a cut run", "systemd/ctrlz-upgrade.path", "PathExists=/var/lib/ctrlz-upgrade/inflight\n", "", "must watch"},
+		{"the path unit watches one file more", "systemd/ctrlz-upgrade.path", "PathExists=/var/lib/ctrlz-upgrade/inflight\n", "PathExists=/var/lib/ctrlz-upgrade/inflight\nPathExists=/etc/passwd\n", "must watch"},
+		{"the unit may be killed in the middle of a rollback", "systemd/ctrlz-upgrade.service", "TimeoutStopSec=15min\n", "", "TimeoutStopSec"},
 		{"the path unit starts another unit", "systemd/ctrlz-upgrade.path", "Unit=ctrlz-upgrade.service", "Unit=ctrlz-dns.service", "nothing else"},
 		{"the path unit makes the directory", "systemd/ctrlz-upgrade.path", "MakeDirectory=no", "MakeDirectory=yes", "must not make"},
 		{"the path unit also watches changes", "systemd/ctrlz-upgrade.path", "MakeDirectory=no", "MakeDirectory=no\nPathChanged=/var/lib/ctrlz/upgrade", "not part of the design"},

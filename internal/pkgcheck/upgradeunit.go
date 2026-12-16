@@ -27,8 +27,14 @@ func checkUpgradeUnits(path, service string, dirs []Dir, bad func(string, ...any
 		}
 		return v
 	}
-	if one(p, "ctrlz-upgrade.path", "Path.PathExists") != upgradeRequestDir+"/request" {
-		bad("ctrlz-upgrade.path must watch %s/request", upgradeRequestDir)
+	// The request starts the unit for an upgrade; the note of a cut run starts it again at once when the
+	// unit was stopped or killed before it finished, which otherwise waits for the next boot.
+	watched := map[string]bool{}
+	for _, w := range p["Path.PathExists"] {
+		watched[w] = true
+	}
+	if len(p["Path.PathExists"]) != 2 || !watched[upgradeRequestDir+"/request"] || !watched[upgradeKeepDir+"/inflight"] {
+		bad("ctrlz-upgrade.path must watch %s/request and %s/inflight and nothing else", upgradeRequestDir, upgradeKeepDir)
 	}
 	for _, k := range []string{"Path.PathChanged", "Path.PathModified", "Path.DirectoryNotEmpty", "Path.PathExistsGlob"} {
 		if len(p[k]) > 0 {
@@ -82,6 +88,11 @@ func checkUpgradeUnits(path, service string, dirs []Dir, bad func(string, ...any
 	}
 	if one(s, "ctrlz-upgrade.service", "Service.TimeoutStartSec") == "" {
 		bad("ctrlz-upgrade.service needs a TimeoutStartSec above the default 90 s: apply.sh runs for minutes")
+	}
+	// A stop turns into a rollback on its own clock; systemd's default 90 s SIGKILL would end it between
+	// the stop of the node's units and their start.
+	if one(s, "ctrlz-upgrade.service", "Service.TimeoutStopSec") != "15min" {
+		bad("ctrlz-upgrade.service needs TimeoutStopSec=15min: a rollback begun by a stop must be able to finish")
 	}
 	if len(p["Install.WantedBy"]) == 0 {
 		bad("ctrlz-upgrade.path must be enabled")

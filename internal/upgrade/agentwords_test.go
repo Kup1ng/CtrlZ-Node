@@ -24,7 +24,7 @@ func TestAgentSharesTheUnitsWords(t *testing.T) {
 	if v, err := ParseRequest(nodeupgrade.Request(23)); err != nil || v != 23 {
 		t.Fatal("the unit refuses the agent's request")
 	}
-	for _, w := range []string{ErrRateLimit, ErrNoBundle} {
+	for _, w := range []string{ErrRateLimit, ErrNoBundle, ErrNoNote} {
 		if !nodeupgrade.Transient(w) {
 			t.Errorf("%s must be a transient refusal for the agent", w)
 		}

@@ -198,13 +198,14 @@ func TestInflightNoteRoundTripsAndIsStrict(t *testing.T) {
 	for _, f := range []inflight{
 		{Phase: phaseApply, From: 3, To: 4},
 		{Phase: phaseRollback, From: 4, To: 3, BySelf: true, Word: ErrUnitFailed},
+		{Phase: phaseRollback, From: 4, To: 3, Word: ErrNotServing, Tries: 2},
 	} {
 		got, err := parseInflight(f.encode())
 		if err != nil || got != f {
 			t.Fatalf("%+v: %+v %v", f, got, err)
 		}
 	}
-	for _, bad := range []string{"", "apply 3 4 0\n", "apply 3 3 0 -\n", "apply x 4 0 -\n", "other 3 4 0 -\n", "apply 3 4 2 -\n", "apply 3 4 0 A\n", "apply 3 4 0 -  extra\n"} {
+	for _, bad := range []string{"", "apply 3 4 0\n", "apply 3 3 0 -\n", "apply x 4 0 -\n", "other 3 4 0 -\n", "apply 3 4 2 -\n", "apply 3 4 0 A\n", "apply 3 4 0 -  extra\n", "apply 3 4 0 - 0\n", "apply 3 4 0 - -1\n", "apply 3 4 0 - 1 2\n"} {
 		if _, err := parseInflight([]byte(bad)); err == nil {
 			t.Errorf("%q parsed", bad)
 		}
@@ -252,5 +253,158 @@ func TestRollbackByHandEndsTheNote(t *testing.T) {
 	}
 	if _, ok := uh.u.readInflight(); ok {
 		t.Fatal("the note stayed after a rollback by hand")
+	}
+}
+
+// ---- round 2 of the review of P7 C2 (node half)
+
+func (uh *unitHost) failRollbackScript() { uh.ur.rollbackErr = os.ErrInvalid }
+
+// apply.sh rollback that dies part way may have changed the host: the note stays, every start tries the way
+// back again, and after maxResumes retries the unit gives the run up and removes the note, so that the path
+// unit (which starts the unit for as long as a note is there) does not loop (P7C2N-r2-2).
+func TestUnitRetriesARollbackThatFailedPartWayAndThenGivesUp(t *testing.T) {
+	uh := newUnitHost(t, 1)
+	write(t, uh.u.VersionFile, "4\n")
+	write(t, uh.u.runningFile(), "4\n")
+	uh.failRollbackScript()
+	if err := uh.u.setInflight(inflight{Phase: phaseRollback, From: 4, To: 3, Word: ErrNotServing}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < maxResumes; i++ {
+		if uh.run() == 0 {
+			t.Fatalf("start %d: a rollback that failed ended well", i)
+		}
+		uh.wantResult(StateFailed, ErrRollbackFailed, 4)
+		f, ok := uh.u.readInflight()
+		if !ok || f.Tries != i {
+			t.Fatalf("start %d: the note is %+v %v, it must stay with the count of starts", i, f, ok)
+		}
+	}
+	// The start that is the maxResumes-th resume is the last: it fails too and the note goes.
+	if uh.run() == 0 {
+		t.Fatal("the last retry ended well")
+	}
+	uh.wantResult(StateFailed, ErrRollbackFailed, 4)
+	if _, ok := uh.u.readInflight(); ok {
+		t.Fatal("the note was kept for ever: the path unit would start the unit in a loop")
+	}
+	if got := uh.applied("rollback"); got != maxResumes {
+		t.Fatalf("%d rollbacks, want %d", got, maxResumes)
+	}
+}
+
+// The count of resumes goes on when a cut install turns into a rollback.
+func TestUnitKeepsTheCountAcrossThePhases(t *testing.T) {
+	uh := newUnitHost(t, 1)
+	uh.failRollbackScript()
+	if err := uh.u.setInflight(inflight{Phase: phaseApply, From: 3, To: 4, Tries: maxResumes}); err != nil {
+		t.Fatal(err)
+	}
+	// node.running still says 3: the install was cut after keep_copy, so the way back is taken, and fails.
+	if uh.run() == 0 {
+		t.Fatal("a rollback that failed ended well")
+	}
+	if _, ok := uh.u.readInflight(); ok {
+		t.Fatal("the count began again at the change of phase and the note stayed")
+	}
+	uh.wantResult(StateFailed, ErrRollbackFailed, 4)
+}
+
+// A note that was resumed many times without settling is given up, whatever it was doing.
+func TestUnitGivesUpANoteThatNeverSettles(t *testing.T) {
+	uh := newUnitHost(t, 1)
+	write(t, uh.u.VersionFile, "4\n")
+	write(t, uh.u.runningFile(), "4\n")
+	if err := uh.u.setInflight(inflight{Phase: phaseApply, From: 3, To: 4, Tries: 2 * maxResumes}); err != nil {
+		t.Fatal(err)
+	}
+	uh.run()
+	uh.wantResult(StateFailed, ErrInterrupted, 4)
+	if _, ok := uh.u.readInflight(); ok {
+		t.Fatal("the note stayed")
+	}
+	if uh.applied("rollback") != 0 {
+		t.Fatal("something ran for a note that was given up")
+	}
+}
+
+// A refusal that changed nothing (no kept copy) still ends the run, with its own word.
+func TestUnitDoesNotRetryARollbackThatChangedNothing(t *testing.T) {
+	uh := newUnitHost(t, 1)
+	write(t, uh.u.VersionFile, "4\n")
+	write(t, uh.u.runningFile(), "4\n")
+	if err := os.RemoveAll(filepath.Join(uh.keep, "node", "3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := uh.u.setInflight(inflight{Phase: phaseRollback, From: 4, To: 3, Word: ErrNotServing}); err != nil {
+		t.Fatal(err)
+	}
+	uh.run()
+	uh.wantResult(StateFailed, ErrNoKeptCopy, 4)
+	if _, ok := uh.u.readInflight(); ok {
+		t.Fatal("the note stayed for a refusal that trying again cannot change")
+	}
+}
+
+// A write of the note that fails refuses with a word that says nothing about the version, and the agent
+// asks again (P7C2N-r2-3).
+func TestUnitRefusesWithoutANoteInAWordThatIsNotAVerdict(t *testing.T) {
+	uh := newUnitHost(t, 1)
+	// The note's path is a directory: the rename over it fails.
+	if err := os.MkdirAll(uh.u.InflightFile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	uh.request("node 4\n")
+	if uh.run() == 0 {
+		t.Fatal("a run with no note ended well")
+	}
+	uh.wantResult(StateRefused, ErrNoNote, 4)
+	if uh.applied("upgrade") != 0 {
+		t.Fatal("the host was changed with no note to finish the run from")
+	}
+}
+
+// A cut between the last result and the removal of the note must not judge the build again (P7C2N-r2-6).
+func TestUnitResumeDoesNotWatchABuildThatWasAlreadyReported(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		res   Result
+		code  int
+		judge bool
+	}{
+		{"ok", Result{Target: 4, State: StateOK, At: 1}, 0, false},
+		{"soa", Result{Target: 4, State: StateFailed, Error: ErrSOA, At: 1}, 1, false},
+		{"agent", Result{Target: 4, State: StateFailed, Error: ErrAgent, At: 1}, 1, false},
+		// A watch that was cut is not an end.
+		{"interrupted", Result{Target: 4, State: StateFailed, Error: ErrInterrupted, At: 1}, 0, true},
+		{"another target", Result{Target: 5, State: StateOK, At: 1}, 0, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			uh := newUnitHost(t, 1)
+			write(t, uh.u.VersionFile, "4\n")
+			write(t, uh.u.runningFile(), "4\n")
+			uh.u.writeResult(c.res)
+			if err := uh.u.setInflight(inflight{Phase: phaseApply, From: 3, To: 4}); err != nil {
+				t.Fatal(err)
+			}
+			// A build that would fail a new watch: if it is judged again the result changes.
+			uh.failAt("ctrlz-dns.service", 0, UnitState{Active: "failed", Result: "exit-code"})
+			if got := uh.run(); got != c.code {
+				t.Fatalf("exit %d, want %d", got, c.code)
+			}
+			if _, ok := uh.u.readInflight(); ok {
+				t.Fatal("the note stayed")
+			}
+			if c.judge {
+				if uh.result() == c.res {
+					t.Fatal("the build was not judged")
+				}
+				return
+			}
+			if uh.result() != c.res || uh.applied("rollback") != 0 {
+				t.Fatalf("a build that was reported was judged again: %+v", uh.result())
+			}
+		})
 	}
 }
