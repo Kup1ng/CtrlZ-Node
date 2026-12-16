@@ -723,6 +723,11 @@ apply_services() {
 		systemctl enable ctrlz-upgrade.path >/dev/null 2>&1 || die 'enabling the upgrade path unit failed'
 		systemctl restart ctrlz-upgrade.path || die 'starting the upgrade path unit failed'
 	fi
+	# Enabled for the resume at boot of a run that was cut; it is never started or restarted here, and
+	# its conditions make a boot with no note of a cut run start nothing.
+	if [ -e /etc/systemd/system/ctrlz-upgrade.service ]; then
+		systemctl enable ctrlz-upgrade.service >/dev/null 2>&1 || die 'enabling the upgrade unit failed'
+	fi
 }
 
 # The root-owned copies of node bundles that `ctrlz-node upgrade` and P7's rollback install from
@@ -754,6 +759,10 @@ keep_copy() {
 	rm -rf "$KEEP/$VERSION.new"
 	mkdir -m 0700 "$KEEP/$VERSION.new" || die 'the copy of the bundle could not be made'
 	cp -a "$STAGE/." "$KEEP/$VERSION.new/" || { rm -rf "$KEEP/$VERSION.new"; die 'the copy of the bundle could not be kept'; }
+	# The script's own scratch in the staging directory is not part of the bundle: ctrlz-verify kept holds a
+	# copy to its manifest and refuses any file the manifest does not list, so a copy that carried
+	# chrony.conf.prev could never be rolled back to.
+	rm -f "$KEEP/$VERSION.new/chrony.conf.prev"
 	rm -rf "$KEEP/$VERSION"
 	mv "$KEEP/$VERSION.new" "$KEEP/$VERSION"
 }

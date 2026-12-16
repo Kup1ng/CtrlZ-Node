@@ -67,8 +67,18 @@ func checkUpgradeUnits(path, service string, dirs []Dir, bad func(string, ...any
 	if one(s, "ctrlz-upgrade.service", "Service.NoNewPrivileges") != "yes" {
 		bad("ctrlz-upgrade.service: NoNewPrivileges must be yes")
 	}
-	if len(s["Install.WantedBy"]) > 0 {
-		bad("ctrlz-upgrade.service is started by its path unit only: it must not be enabled")
+	// Two things start it: the path unit for a request, and the boot for a run that was cut (the note
+	// inflight). The conditions make every other start a skipped one, so a boot with nothing to resume
+	// runs nothing as root.
+	if w := s["Install.WantedBy"]; len(w) != 1 || w[0] != "multi-user.target" {
+		bad("ctrlz-upgrade.service must be wanted by multi-user.target and nothing else: it resumes a cut run at boot")
+	}
+	conds := map[string]bool{}
+	for _, c := range s["Unit.ConditionPathExists"] {
+		conds[c] = true
+	}
+	if len(conds) != 2 || !conds["|"+upgradeRequestDir+"/request"] || !conds["|"+upgradeKeepDir+"/inflight"] {
+		bad("ctrlz-upgrade.service must start only for a request or for the note of a cut run (ConditionPathExists=|%s/request and |%s/inflight)", upgradeRequestDir, upgradeKeepDir)
 	}
 	if one(s, "ctrlz-upgrade.service", "Service.TimeoutStartSec") == "" {
 		bad("ctrlz-upgrade.service needs a TimeoutStartSec above the default 90 s: apply.sh runs for minutes")

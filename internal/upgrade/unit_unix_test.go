@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -67,6 +68,58 @@ func TestUnitDoesNotWalkThroughALinkedRequestDirectory(t *testing.T) {
 	}
 	if uh.applied("upgrade") != 0 {
 		t.Fatal("a request behind a linked directory was installed")
+	}
+	// The link is gone and the start was counted: PathExists follows a link, so a link left in place would
+	// start the unit again the moment it ended, and with systemd's limit off nothing else would stop it.
+	if _, err := os.Lstat(up); err == nil {
+		t.Fatal("the link stayed: the path unit would start the unit again at once")
+	}
+	if b, _ := os.ReadFile(uh.u.StartsFile); strings.Count(string(b), "\n") != 1 {
+		t.Fatalf("starts %q: the refused start was not counted", b)
+	}
+	uh.wantResult(StateRefused, ErrBadRequest, 0)
+	// With the link gone there is nothing to start for, and nothing more is counted.
+	if uh.run() != 0 {
+		t.Fatal("a start with no request directory failed")
+	}
+	if b, _ := os.ReadFile(uh.u.StartsFile); strings.Count(string(b), "\n") != 1 {
+		t.Fatalf("starts %q", b)
+	}
+}
+
+// The root unit reads the agent's NodeConfig for the zone and the address, and must not follow a link or
+// wait on a pipe there (P7C2N-r1-4).
+func TestServingFromDiskDoesNotFollowOrWaitOnTheAgentsFiles(t *testing.T) {
+	for name, mk := range map[string]func(p string) error{
+		"symlink to /dev/zero": func(p string) error { return os.Symlink("/dev/zero", p) },
+		"fifo":                 func(p string) error { return syscall.Mkfifo(p, 0o600) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := t.TempDir()
+			conf := filepath.Join(d, "agent.conf")
+			write(t, conf, "dns_bind_ip=10.0.0.5\n")
+			cfg := filepath.Join(d, "config")
+			if err := os.MkdirAll(cfg, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := mk(filepath.Join(cfg, "current")); err != nil {
+				t.Skipf("not here: %v", err)
+			}
+			done := make(chan Serving, 1)
+			go func() {
+				s, _ := servingFromDisk(cfg, conf)
+				done <- s
+			}()
+			select {
+			case s := <-done:
+				// Neither file is a NodeConfig: the node is judged as one that serves plain only.
+				if s.DNS.String() != "10.0.0.5" || s.Zone != "" {
+					t.Fatalf("%+v", s)
+				}
+			case <-time.After(20 * time.Second):
+				t.Fatal("the unit blocked on the agent's file")
+			}
+		})
 	}
 }
 

@@ -45,9 +45,18 @@ type Serving struct {
 
 // servingFromDisk reads the stored NodeConfig the way dns and the agent do (nodecfg.LoadServing), so the
 // answer is the one they restarted with. The file is the agent's: it only chooses which name to ask
-// for and which address to ask, never what is installed.
+// for and which address to ask, never what is installed. Root reads it as it reads the request, without
+// following a link, without blocking on a FIFO and with a size bound: a file the agent swapped for
+// /dev/zero or a pipe would otherwise hold the node lock or the host's memory.
 func servingFromDisk(configDir, agentConf string) (Serving, error) {
-	s, err := nodecfg.New(configDir, nil).LoadServing(agentConf)
+	read := func(dir, name string) ([]byte, error) {
+		b, err := readNoLink(filepath.Join(dir, name), nodecfg.MaxFile)
+		if err == nil && b == nil {
+			return nil, os.ErrNotExist
+		}
+		return b, err
+	}
+	s, err := nodecfg.NewReadOnly(configDir, read).LoadServing(agentConf)
 	if err != nil {
 		return Serving{}, err
 	}

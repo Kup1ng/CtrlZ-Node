@@ -20,7 +20,8 @@ import (
 // has written /var/lib/ctrlz/upgrade/request. The agent holds no install right (R16): it can only ask
 // for a bundle the owner signed offline, newer than the running one, which the existing upgrade path
 // verifies again from the root-owned verifier and root.json. Everything the agent wrote is data:
-// the request, and nothing else of it, is read, and it is read without following a link.
+// the request and the stored NodeConfig (zone and address to ask the SOA for) are all of it that is read, and
+// both are read without following a link, without blocking and with a size bound.
 
 // Production paths of the unit.
 const (
@@ -99,8 +100,8 @@ type UnitEnv struct {
 	KeepDir string
 	// RequestBase holds the agent's upgrade/ directory.
 	RequestBase string
-	// ResultFile and StartsFile are root's.
-	ResultFile, StartsFile string
+	// StartsFile is root's (the result and the note of a run are Env's).
+	StartsFile string
 	// Proc is /proc and NodeBin the binary dns and the agent must run once the new build is in.
 	Proc, NodeBin string
 	// ConfigDir and AgentConf are what Serving reads.
@@ -124,7 +125,7 @@ type UnitEnv struct {
 // DefaultUnit is the production setup.
 func DefaultUnit() UnitEnv {
 	return UnitEnv{
-		Env: Default(), KeepDir: DefaultKeep, RequestBase: DefaultRequestBase, ResultFile: DefaultResult, StartsFile: DefaultStarts,
+		Env: Default(), KeepDir: DefaultKeep, RequestBase: DefaultRequestBase, StartsFile: DefaultStarts,
 		Proc: "/proc", NodeBin: DefaultNodeBin, ConfigDir: DefaultConfigDir, AgentConf: DefaultAgentConf, DNSPort: "53",
 		Watch: WatchSeconds, ServedWithin: ServedWithin, Sleep: time.Sleep, Now: time.Now,
 	}
@@ -162,8 +163,11 @@ func (u UnitEnv) takeRequest() (v uint64, present bool, err error) {
 		if errors.Is(derr, os.ErrNotExist) {
 			return 0, false, nil
 		}
-		// The directory is a link or a file: the agent's state is not what it should be, and there is
-		// nothing here that may be removed safely.
+		// The directory is a link or a file: the agent's state is not what it should be. A link is
+		// removed (as a link, never followed): the path unit's PathExists follows it, so a link left
+		// in place would start this unit again the moment it ends, for ever. A file or a pipe in
+		// its place holds no request and starts nothing.
+		u.dropLinkedDir()
 		return 0, true, errors.New("the request directory is not a plain directory")
 	}
 	defer dir.Close()
@@ -237,18 +241,49 @@ func (u UnitEnv) countStart(now time.Time) bool {
 	return ok
 }
 
-func (u UnitEnv) writeResult(r Result) {
-	b, err := json.Marshal(r)
+// dropLinkedDir removes /var/lib/ctrlz/upgrade when it is a link. It unlinks the link itself through a
+// handle on the base directory and reads nothing behind it.
+func (u UnitEnv) dropLinkedDir() {
+	root, err := os.OpenRoot(u.RequestBase)
 	if err != nil {
 		return
 	}
-	if err := (XrayEnv{}).writeAtomic(u.ResultFile, append(b, '\n'), 0o644); err != nil {
-		fmt.Fprintf(u.Stderr, "ctrlz-upgrade: result.json was not written: %v\n", err)
+	defer root.Close()
+	if fi, err := root.Lstat("upgrade"); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		_ = root.Remove("upgrade")
 	}
 }
 
-// Run handles one start of the unit and returns the exit code: 0 for a node that runs the new build or
+// keepsRecord says result.json holds the bad end of a real target, which a request that names no target
+// must not erase: the agent holds back from asking again for that version by reading it.
+func (u UnitEnv) keepsRecord() bool {
+	b, _ := readNoLink(u.ResultFile, 4<<10)
+	var r Result
+	return json.Unmarshal(b, &r) == nil && r.Target != 0 && (r.State == StateRolledBack || r.State == StateFailed)
+}
+
+// done writes the result of this start and returns the exit code: 0 for a node that runs the new build or
 // is back on the old one, 1 for a request refused or a build left as it is.
+func (u UnitEnv) done(v uint64, state, word string) int {
+	if v != 0 || !u.keepsRecord() {
+		u.writeResult(Result{Target: v, State: state, Error: word, At: u.now().Unix()})
+	}
+	fmt.Fprintf(u.Stderr, "ctrlz-upgrade: version %d: %s %s\n", v, state, word)
+	if state == StateOK || state == StateRolledBack {
+		return 0
+	}
+	return 1
+}
+
+// end is done for the last result of a run that had a note: the note goes after the result, so a cut
+// between the two is resumed into the same end.
+func (u UnitEnv) end(v uint64, state, word string) int {
+	code := u.done(v, state, word)
+	u.clearInflight()
+	return code
+}
+
+// Run handles one start of the unit and returns the exit code.
 func (u UnitEnv) Run(ctx context.Context) int {
 	if u.Geteuid() != 0 {
 		fmt.Fprintln(u.Stderr, "ctrlz-upgrade: "+ErrNotRoot.Error())
@@ -263,90 +298,161 @@ func (u UnitEnv) Run(ctx context.Context) int {
 	}
 	defer unlock()
 
+	// A run that was cut comes before anything the agent asked for.
+	resumedCode, resumed, stop := u.resume(ctx)
+	if stop {
+		return resumedCode
+	}
+
 	v, present, rerr := u.takeRequest()
 	if !present {
+		if resumed {
+			return resumedCode
+		}
 		return 0
 	}
 	now := u.now()
-	done := func(state, word string) int {
-		u.writeResult(Result{Target: v, State: state, Error: word, At: u.now().Unix()})
-		fmt.Fprintf(u.Stderr, "ctrlz-upgrade: version %d: %s %s\n", v, state, word)
-		if state == StateOK || state == StateRolledBack {
-			return 0
-		}
-		return 1
-	}
+	// Every start that found something counts, a request that does not parse and a link in place of
+	// the directory too: with systemd's own limit off this count is the only brake on a loop.
+	within := u.countStart(now)
 	if rerr != nil {
-		v = 0
-		return done(StateRefused, ErrBadRequest)
+		return u.done(0, StateRefused, ErrBadRequest)
 	}
-	if !u.countStart(now) {
-		return done(StateRefused, ErrRateLimit)
+	if !within {
+		return u.done(v, StateRefused, ErrRateLimit)
 	}
 	running, err := u.Installed()
 	if err != nil {
-		return done(StateRefused, ErrNoInstall)
+		return u.done(v, StateRefused, ErrNoInstall)
 	}
 	floor, err := u.Floor()
 	if err != nil {
-		return done(StateRefused, ErrNoInstall)
+		return u.done(v, StateRefused, ErrNoInstall)
 	}
 	switch {
 	case v <= running:
-		return done(StateRefused, ErrNotAbove)
+		return u.done(v, StateRefused, ErrNotAbove)
 	case v < floor:
-		return done(StateRefused, ErrBelowFloor)
+		return u.done(v, StateRefused, ErrBelowFloor)
 	case u.isFailed(v):
-		return done(StateRefused, ErrFailedBefore)
+		return u.done(v, StateRefused, ErrFailedBefore)
 	}
 
 	// Read before anything changes: the zone and the address are the old build's view of the node, which
 	// is what the new one must serve.
 	sv, serr := u.serving()
+	// The way back is promised, so it must be possible to finish it after a cut: without the note,
+	// nothing could.
+	if err := u.setInflight(inflight{Phase: phaseApply, From: running, To: v}); err != nil {
+		fmt.Fprintf(u.Stderr, "ctrlz-upgrade: the note of the run was not written: %v\n", err)
+		return u.done(v, StateRefused, ErrNoInstall)
+	}
 	u.writeResult(Result{Target: v, State: StateRunning, At: now.Unix()})
 
 	if err := u.install(ctx, v, floor); err != nil {
 		switch {
 		case errors.Is(err, errNoBundle):
-			return done(StateRefused, ErrNoBundle)
+			return u.end(v, StateRefused, ErrNoBundle)
 		case errors.Is(err, errApply):
-			// apply.sh failed part way: the host may be half changed, and the version file was not
-			// written. Nothing is rolled back here, because the kept copy of the old build is what
-			// the failed run was about to replace and what is on disk now is not known.
-			return done(StateFailed, ErrApply)
+			return u.afterBadApply(ctx, v, running)
 		case ctx.Err() != nil:
-			return done(StateFailed, ErrInterrupted)
+			return u.end(v, StateFailed, ErrInterrupted)
 		}
-		return done(StateRefused, ErrVerify)
+		return u.end(v, StateRefused, ErrVerify)
 	}
+	return u.judgeNew(ctx, v, running, sv, serr)
+}
 
+// afterBadApply is what follows an apply.sh that failed or was stopped. Past keep_copy both kept copies
+// are whole (the new one is made before the host changes, and the old one is pruned only at the very
+// end), and everything after it may have changed the host: binaries, units, files, so the node can run
+// a mix of the two builds, with the units restarted on it. The way back is the one of a build that
+// fails its watch. Before keep_copy nothing of the host changed and there is nothing to undo.
+func (u UnitEnv) afterBadApply(ctx context.Context, v, running uint64) int {
+	if isDir(u.keptDir(v)) && isDir(u.keptDir(running)) {
+		return u.rolledBack(ctx, v, running, false, ErrApply)
+	}
+	return u.end(v, StateFailed, ErrApply)
+}
+
+func isDir(p string) bool {
+	fi, err := os.Lstat(p)
+	return err == nil && fi.IsDir()
+}
+
+// judgeNew is the 60 s watch of the new build and what follows it (steps 3 and 4).
+func (u UnitEnv) judgeNew(ctx context.Context, v, running uint64, sv Serving, serr error) int {
 	samples, werr := u.watch(ctx, sv)
 	if werr != nil {
-		return done(StateFailed, ErrInterrupted)
+		// The note stays: the next start of the unit (boot, or the next request) watches again and
+		// judges. Rolling back here would be a verdict that nobody watched for.
+		return u.done(v, StateFailed, ErrInterrupted)
 	}
 	switch Judge(samples, u.servedWithin()) {
 	case VerdictOK:
 		if serr != nil || u.checkSOA(ctx, sv) != nil {
-			return done(StateFailed, ErrSOA)
+			return u.end(v, StateFailed, ErrSOA)
 		}
-		return done(StateOK, "")
+		return u.end(v, StateOK, "")
 	case VerdictAgent:
-		return done(StateFailed, ErrAgent)
+		return u.end(v, StateFailed, ErrAgent)
 	case VerdictUnitFailed:
-		return u.rolledBack(ctx, v, running, true, ErrUnitFailed, done)
+		return u.rolledBack(ctx, v, running, true, ErrUnitFailed)
 	default:
-		return u.rolledBack(ctx, v, running, false, ErrNotServing, done)
+		return u.rolledBack(ctx, v, running, false, ErrNotServing)
 	}
 }
 
 // rolledBack is step 4: the rollback, and the result it ends in.
-func (u UnitEnv) rolledBack(ctx context.Context, from, to uint64, bySelf bool, word string, done func(state, word string) int) int {
+func (u UnitEnv) rolledBack(ctx context.Context, from, to uint64, bySelf bool, word string) int {
+	// A failed write leaves the note of the install, which resumes into the same rollback.
+	if err := u.setInflight(inflight{Phase: phaseRollback, From: from, To: to, BySelf: bySelf, Word: word}); err != nil {
+		fmt.Fprintf(u.Stderr, "ctrlz-upgrade: the note of the rollback was not written: %v\n", err)
+	}
 	// The rollback is a way back that was promised, and an interrupt must not cancel it: a command
 	// started on a cancelled context never starts.
 	if err := u.rollbackTo(context.WithoutCancel(ctx), from, to, bySelf); err != nil {
-		return done(StateFailed, rollbackWord(err))
+		return u.end(from, StateFailed, rollbackWord(err))
 	}
-	return done(StateRolledBack, word)
+	return u.end(from, StateRolledBack, word)
+}
+
+// resume finishes a run that was cut (inflight.go). found says there was a note; stop says it is still
+// there after this call, because the run was interrupted again, and nothing more may be done.
+func (u UnitEnv) resume(ctx context.Context) (code int, found, stop bool) {
+	f, ok := u.readInflight()
+	if !ok {
+		return 0, false, false
+	}
+	fmt.Fprintf(u.Stderr, "ctrlz-upgrade: finishing a run that was cut (%s, %d to %d)\n", f.Phase, f.From, f.To)
+	running, err := u.Installed()
+	if err != nil {
+		return u.end(f.To, StateRefused, ErrNoInstall), true, false
+	}
+	switch f.Phase {
+	case phaseApply:
+		switch {
+		case running == f.To:
+			// apply.sh wrote node.running, which it does last: the build is in and was never judged.
+			sv, serr := u.serving()
+			u.writeResult(Result{Target: f.To, State: StateRunning, At: u.now().Unix()})
+			code = u.judgeNew(ctx, f.To, f.From, sv, serr)
+		case isDir(u.keptDir(f.To)) && isDir(u.keptDir(f.From)):
+			code = u.rolledBack(ctx, f.To, f.From, false, ErrApply)
+		default:
+			// Cut before keep_copy: the host was not changed.
+			code = u.end(f.To, StateFailed, ErrInterrupted)
+		}
+	default: // phaseRollback
+		if running == f.To {
+			// apply.sh rollback got to its last step; only the result was missing.
+			code = u.end(f.From, StateRolledBack, f.Word)
+		} else {
+			code = u.rolledBack(ctx, f.From, f.To, f.BySelf, f.Word)
+		}
+	}
+	_, still := u.readInflight()
+	return code, true, still
 }
 
 func (u UnitEnv) servedWithin() int {

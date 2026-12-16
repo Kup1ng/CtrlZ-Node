@@ -363,18 +363,38 @@ func TestBadResultFilesAreIgnored(t *testing.T) {
 	}
 }
 
-// The request directory is the agent's own: a failure to write there is a quiet retry and never a path
-// outside it.
+// The request directory is the agent's own, and the unit removes it when it finds a link in its place (the
+// path unit would follow the link for ever): the part makes it again, 0700, and writes the request there.
+func TestMissingRequestDirectoryIsMadeAgain(t *testing.T) {
+	r := newRig(t)
+	r.version("node", "22")
+	r.ready[23] = true
+	dir := filepath.Join(r.dir, "again")
+	r.p.cfg.RequestDir = dir
+	r.target(23)
+	r.p.Step()
+	fi, err := os.Stat(dir)
+	if err != nil || !fi.IsDir() || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0o700) {
+		t.Fatalf("the request directory: %v %v", fi, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "request")); err != nil || string(b) != "node 23\n" {
+		t.Fatalf("request %q %v", b, err)
+	}
+}
+
+// A failure to write is a quiet retry, and leaves no temporary file.
 func TestWriteFailureIsQuietAndLeavesNoTemp(t *testing.T) {
 	r := newRig(t)
 	r.version("node", "22")
 	r.ready[23] = true
-	r.p.cfg.RequestDir = filepath.Join(r.dir, "missing")
+	// The directory cannot be made: a file stands where it should be.
+	blocker := filepath.Join(r.dir, "blocked")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.p.cfg.RequestDir = filepath.Join(blocker, "upgrade")
 	r.target(23)
 	r.p.Step()
-	if _, err := os.Stat(filepath.Join(r.dir, "missing")); err == nil {
-		t.Fatal("the part made a directory")
-	}
 	if got := r.report(); got.State == hubv1.NodeUpgradeState_NODE_UPGRADE_STATE_REQUESTED {
 		t.Fatalf("reported a request that was never written: %v", got)
 	}

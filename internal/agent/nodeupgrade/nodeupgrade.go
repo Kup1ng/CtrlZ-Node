@@ -261,6 +261,11 @@ func (p *Part) Step() {
 // writeRequest writes the file whole or not at all: a temporary name in the same directory, then a
 // rename, so the path unit never sees a half-written request. The mode is 0600; the unit is root.
 func (p *Part) writeRequest(v uint64) error {
+	// The unit removes the directory when it finds a link in its place (the path unit would follow it
+	// for ever), so the agent makes it again, in its own tree, with the mode of dirs.conf.
+	if err := os.MkdirAll(p.cfg.RequestDir, 0o700); err != nil {
+		return err
+	}
 	tmp := filepath.Join(p.cfg.RequestDir, "."+requestName+".tmp")
 	if err := os.WriteFile(tmp, Request(v), 0o600); err != nil {
 		return err

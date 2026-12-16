@@ -91,6 +91,9 @@ type Env struct {
 	// LockFile serialises the root runs that change the node bundle: the unit, `upgrade` and `rollback`.
 	// Empty takes no lock, which only a test wants.
 	LockFile string
+	// ResultFile is result.json, which the unit writes for the agent and `ctrlz-node upgrade` writes when it
+	// succeeds; InflightFile is the unit's note of a run that is not over (inflight.go). Empty writes none.
+	ResultFile, InflightFile string
 	// StageParent is a root-owned directory in which the staging directory is made.
 	StageParent string
 	// ChainDir is the agent's keys/roots. Before a manifest is verified, the root-owned root.json is
@@ -108,7 +111,7 @@ func Default() Env {
 	return Env{
 		Bundles: DefaultBundles, VersionFile: DefaultVersion, RootJSON: DefaultRoot, Verify: DefaultVerify,
 		StageParent: DefaultStage, ChainDir: DefaultChain, Runner: ExecRunner{}, Geteuid: os.Geteuid, Stdout: os.Stdout, Stderr: os.Stderr,
-		LockFile: DefaultKeep + "/node.lock",
+		LockFile: DefaultKeep + "/node.lock", ResultFile: DefaultResult, InflightFile: DefaultInflight,
 	}
 }
 
@@ -162,6 +165,14 @@ func (e Env) Do(ctx context.Context, v uint64) error {
 	if e.Geteuid() != 0 {
 		return ErrNotRoot
 	}
+	// The lock first: the unit or a rollback may be finishing, and the running version and the floor
+	// that this run holds the bundle to are what they leave. Read before the lock, a floor that has
+	// just risen would be missed and an older signed bundle would be installed over a newer one.
+	unlock, err := e.lockNode(ctx, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	running, err := e.Installed()
 	if err != nil {
 		return err
@@ -173,15 +184,15 @@ func (e Env) Do(ctx context.Context, v uint64) error {
 	if v <= running {
 		return fmt.Errorf("version %d is not above the installed version %d", v, running)
 	}
-	unlock, err := e.lockNode(ctx, false)
-	if err != nil {
-		return err
-	}
-	defer unlock()
 	if err := e.install(ctx, v, floor); err != nil {
 		return err
 	}
 	e.clearFailed(v)
+	// This run ended well and supersedes whatever an earlier run of the unit left: a result that says
+	// this version was rolled back or failed would keep the agent, and so the rollout, stopped on a
+	// version that now runs, and a note of a cut run would be resumed over this install.
+	e.writeResult(Result{Target: v, State: StateOK, At: time.Now().Unix()})
+	e.clearInflight()
 	return nil
 }
 

@@ -554,6 +554,14 @@ sc_upgrade() {
 	eq "$(mode_of /var/lib/ctrlz-upgrade/node/4)" 700 'mode of the kept copy'
 	eq "$(mode_of /var/lib/ctrlz-upgrade)" 710 'mode of the upgrade directory'
 	eq "$(own_of /var/lib/ctrlz-upgrade)" root:ctrlz 'owner of the upgrade directory'
+	# Both copies are what a rollback may install from: nothing in them but the listed files (a scratch file of
+	# apply.sh in the staging directory would end up here and make every rollback refuse).
+	for kv in 3 4; do
+		/usr/local/sbin/ctrlz-verify kept --dir "/var/lib/ctrlz-upgrade/node/$kv" --version "$kv" >/tmp/out 2>&1 || {
+			cat /tmp/out
+			fail "ctrlz-verify kept refused the copy of bundle $kv after an upgrade"
+		}
+	done
 
 	# Not above the installed version: refused, nothing changes.
 	"$W/bin/upgradeshim" 4 >/tmp/out 2>&1 && fail 'an upgrade to the installed version ran'
@@ -1394,6 +1402,13 @@ sc_unit_upgrade() {
 	for kv in 3 4; do
 		[ -f "/var/lib/ctrlz-upgrade/node/$kv/manifest.json" ] || fail "no kept copy of bundle $kv"
 	done
+	for kv in 3 4; do
+		/usr/local/sbin/ctrlz-verify kept --dir "/var/lib/ctrlz-upgrade/node/$kv" --version "$kv" >/tmp/out 2>&1 || {
+			cat /tmp/out
+			fail "ctrlz-verify kept refused the copy of bundle $kv"
+		}
+	done
+	[ ! -e /var/lib/ctrlz-upgrade/inflight ] || fail 'the note of the run was left behind'
 	eq "$(mode_of /var/lib/ctrlz-upgrade/result.json)" 644 'mode of result.json'
 	eq "$(mode_of /var/lib/ctrlz-upgrade/starts)" 600 'mode of the start count'
 	check_layout
@@ -1564,6 +1579,37 @@ sc_unit_manual_rollback() {
 	echo "PASS $SCEN"
 }
 
+# A run of the unit that was cut after apply.sh finished and before the watch ended: the next start of the
+# unit, with no request, judges the build and takes it back (p7-admin-ops 10.3.1, the note `inflight`).
+sc_unit_resume() {
+	unit_host
+	stage_bundle 4 1.20.0-1
+	node3=$(cat /usr/local/bin/ctrlz-node)
+	ask 4
+	"$W/bin/upgradeshim" unit >/tmp/out 2>&1 || fail 'the upgrade'
+	versions_are 4 4
+	# The power went after node.running was written: the note says the run was in its watch.
+	printf 'apply 3 4 0 -\n' >/var/lib/ctrlz-upgrade/inflight
+	chmod 0600 /var/lib/ctrlz-upgrade/inflight
+	: >/stubcfg/unit-fail.ctrlz-dns.service
+	rm -f /var/lib/ctrlz/upgrade/request
+	"$W/bin/upgradeshim" unit >/tmp/out 2>&1 || {
+		cat /tmp/out
+		fail 'the resumed run did not end in a rollback'
+	}
+	result_is 4 rolled_back unit_failed
+	versions_are 4 3
+	eq "$(cat /etc/ctrlz/versions/node.failed)" 4 'the failed list'
+	eq "$(cat /usr/local/bin/ctrlz-node)" "$node3" 'the binary after the resumed rollback'
+	[ ! -e /var/lib/ctrlz-upgrade/inflight ] || fail 'the note was left after the end'
+	check_layout
+	# Nothing is left to do: a start with no note and no request changes nothing.
+	rm -f /stubcfg/unit-fail.ctrlz-dns.service
+	"$W/bin/upgradeshim" unit >/tmp/out 2>&1 || fail 'a start with nothing to resume failed'
+	versions_are 4 3
+	echo "PASS $SCEN"
+}
+
 case $SCEN in
 happy) sc_happy ;;
 apt-purge) sc_apt_purge ;;
@@ -1600,6 +1646,7 @@ unit-refusals) sc_unit_refusals ;;
 unit-rollback) sc_unit_rollback ;;
 unit-verdicts) sc_unit_verdicts ;;
 unit-manual-rollback) sc_unit_manual_rollback ;;
+unit-resume) sc_unit_resume ;;
 *)
 	echo "unknown scenario" >&2
 	exit 2

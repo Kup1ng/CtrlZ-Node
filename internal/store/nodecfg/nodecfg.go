@@ -69,6 +69,9 @@ func (s Source) String() string {
 type Store struct {
 	dir string
 	w   *fsx.Writer
+	// readFile reads one generation: os.ReadFile of dir/name, unless a caller that is root supplies its
+	// own because the files belong to the agent.
+	readFile func(dir, name string) ([]byte, error)
 }
 
 // New returns the store for dir (the config/ directory of the root).
@@ -76,8 +79,20 @@ func New(dir string, w *fsx.Writer) *Store {
 	if w == nil {
 		w = &fsx.Writer{}
 	}
-	return &Store{dir: dir, w: w}
+	return &Store{dir: dir, w: w, readFile: readPlain}
 }
+
+func readPlain(dir, name string) ([]byte, error) { return os.ReadFile(filepath.Join(dir, name)) }
+
+// NewReadOnly returns a store for loading only, which reads each generation through read. The root
+// upgrade unit uses it to learn what the node serves: the files are the agent's, and read opens them
+// without following a link or blocking and bounds the size, none of which os.ReadFile does.
+func NewReadOnly(dir string, read func(dir, name string) ([]byte, error)) *Store {
+	return &Store{dir: dir, w: &fsx.Writer{}, readFile: read}
+}
+
+// MaxFile is the most a generation may hold, for a reader that bounds what it reads.
+const MaxFile = maxFile
 
 // Strip returns a copy of c without the Xray fragments (p4b-proxy 7.5, finding 15).
 // A fragment holds the credentials of an exit. The agent keeps them in the Xray
@@ -133,7 +148,7 @@ func decode(file []byte) (*hubv1.NodeConfig, error) {
 }
 
 func (s *Store) read(name string) (*hubv1.NodeConfig, error) {
-	b, err := os.ReadFile(filepath.Join(s.dir, name))
+	b, err := s.readFile(s.dir, name)
 	if err != nil {
 		return nil, err
 	}

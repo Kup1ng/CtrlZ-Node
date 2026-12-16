@@ -96,8 +96,10 @@ func newUnitHost(t *testing.T, minVersion uint64) *unitHost {
 		"ctrlz-unbound-free.service": goodUnit(102), "ctrlz-agent.service": goodUnit(200),
 	}
 	uh.soa = func(string) error { return nil }
+	h.env.ResultFile = filepath.Join(uh.keep, "result.json")
+	h.env.InflightFile = filepath.Join(uh.keep, "inflight")
 	uh.u = UnitEnv{
-		Env: h.env, KeepDir: uh.keep, RequestBase: uh.base, ResultFile: filepath.Join(uh.keep, "result.json"),
+		Env: h.env, KeepDir: uh.keep, RequestBase: uh.base,
 		StartsFile: filepath.Join(uh.keep, "starts"), Watch: 12, ServedWithin: 4, DNSPort: "53",
 		Serving: func() (Serving, error) { return uh.sv, nil },
 		Units: func(_ context.Context, name string) (UnitState, error) {
@@ -347,14 +349,48 @@ func TestUnitReportsABundleThatDoesNotVerifyAsRefused(t *testing.T) {
 	}
 }
 
-func TestUnitReportsAFailedInstallAsFailedAndRollsNothingBack(t *testing.T) {
+// apply.sh that fails before keep_copy has changed nothing: there is no kept copy of the new build to go
+// back from, and the result is FAILED as it was.
+func TestUnitReportsAnInstallThatFailedBeforeAnythingChangedAsFailed(t *testing.T) {
 	uh := newUnitHost(t, 1)
+	if err := os.RemoveAll(filepath.Join(uh.keep, "node", "4")); err != nil {
+		t.Fatal(err)
+	}
 	uh.runner.onApply = func(call) error { return errors.New("apply.sh failed") }
 	uh.request("node 4\n")
 	uh.run()
 	uh.wantResult(StateFailed, ErrApply, 4)
 	if uh.applied("rollback") != 0 {
-		t.Fatal("a rollback ran after an install that never finished")
+		t.Fatal("a rollback ran after an install that never changed the host")
+	}
+	if _, ok := uh.u.readInflight(); ok {
+		t.Fatal("the note of the run was left behind")
+	}
+}
+
+// apply.sh that fails after keep_copy may have changed binaries, units or files and restarted the units
+// on the mix: both kept copies are whole, so the node goes back (p7C2N-r1-2).
+func TestUnitRollsBackAnInstallThatFailedAfterTheCopyWasKept(t *testing.T) {
+	uh := newUnitHost(t, 1)
+	uh.runner.onApply = func(c call) error {
+		if c.args[1] == "upgrade" {
+			return errors.New("apply.sh died in apply_files")
+		}
+		return nil
+	}
+	uh.request("node 4\n")
+	if code := uh.run(); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	uh.wantResult(StateRolledBack, ErrApply, 4)
+	if uh.applied("rollback") != 1 {
+		t.Fatalf("calls %v", uh.runner.names())
+	}
+	if uh.u.isFailed(4) {
+		t.Fatal("a version was listed as failed for an install that died, which no unit judged")
+	}
+	if _, ok := uh.u.readInflight(); ok {
+		t.Fatal("the note of the run was left behind")
 	}
 }
 

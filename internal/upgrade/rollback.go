@@ -135,6 +135,8 @@ func (u UnitEnv) Rollback(ctx context.Context) error {
 	// The agent reads this to report ROLLED_BACK, and to stop asking for the version it was told to
 	// install while the target stands.
 	u.writeResult(Result{Target: running, State: StateRolledBack, Error: ErrManual, At: u.now().Unix()})
+	// A note of a cut run is settled by this: the operator has looked at the node.
+	u.clearInflight()
 	fmt.Fprintf(u.Stdout, "ctrlz-node rollback: version %d runs again; version %d is on the list of failed versions, and `ctrlz-node upgrade %d` installs it again\n", to, running, running)
 	return nil
 }
