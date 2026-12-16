@@ -1,0 +1,17 @@
+# Starts the node's self-upgrade when the agent asks for one (p7-admin-ops 10.3).
+#
+# The agent writes /var/lib/ctrlz/upgrade/request, and that is all it can do: it has no right to
+# install anything (R16). This path unit is root's and only starts ctrlz-upgrade.service, which reads
+# the request without following a link and installs only a bundle that was signed offline, is newer
+# than the running version and is not below the floor.
+[Unit]
+Description=Ctrl Z node upgrade request
+
+[Path]
+PathExists=/var/lib/ctrlz/upgrade/request
+Unit=ctrlz-upgrade.service
+# The request directory is the install's (dirs.conf); a path unit that made it would make it as root.
+MakeDirectory=no
+
+[Install]
+WantedBy=multi-user.target

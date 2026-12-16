@@ -1,0 +1,24 @@
+# The root one-shot behind ctrlz-upgrade.path (p7-admin-ops 10.3): it takes the agent's request,
+# runs the existing upgrade (root-owned verifier and copies, only an offline-signed bundle passes),
+# watches the new build for 60 s and takes the previous one back when DNS does not serve.
+#
+# It is root because installing a node is root's work, and it is started only by the path unit or by an
+# operator. At most 10 starts an hour are acted on: the unit counts them itself (starts under
+# /var/lib/ctrlz-upgrade) and answers the others REFUSED, because systemd's start limit, once hit, leaves
+# the path unit failed and the node unable to upgrade until someone restarts it.
+[Unit]
+Description=Ctrl Z node upgrade (root one-shot)
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/bin/ctrlz-node upgrade-unit
+# The upgrade copies a bundle, installs it, and then watches; apply.sh can run for minutes.
+TimeoutStartSec=30min
+# A stop of this unit must reach apply.sh as a TERM (its exit trap starts the units it stopped) and
+# nothing else of the node: the units it restarts are not its children.
+KillMode=mixed
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateTmp=yes
