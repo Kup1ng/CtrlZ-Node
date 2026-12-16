@@ -354,6 +354,10 @@ func (u UnitEnv) Run(ctx context.Context) int {
 	// nothing could.
 	if err := u.setInflight(inflight{Phase: phaseApply, From: running, To: v}); err != nil {
 		fmt.Fprintf(u.Stderr, "ctrlz-upgrade: the note of the run was not written: %v\n", err)
+		// The rename may have happened and only the sync of the directory failed (P7C2N-r3-5). A note
+		// left behind would start this unit again at once and be resumed into FAILED interrupted, a word
+		// that blocks the target, for a run that never began.
+		u.clearInflight()
 		return u.done(v, StateRefused, ErrNoNote)
 	}
 	u.writeResult(Result{Target: v, State: StateRunning, At: now.Unix()})
@@ -453,14 +457,26 @@ func (u UnitEnv) resume(ctx context.Context) (code int, found, stop bool) {
 	// A note that was resumed over and over and never settled is given up: the path unit starts the unit
 	// again as long as a note exists, and the host is not going to get better by a fourth watch.
 	if f.Tries >= 2*maxResumes {
-		if f.Phase == phaseRollback {
-			return u.end(f.From, StateFailed, ErrRollbackFailed), true, false
-		}
-		return u.end(f.To, StateFailed, ErrInterrupted), true, false
+		return u.giveUp(ctx, f, running), true, false
 	}
 	f.Tries++
 	if err := u.setInflight(f); err != nil {
+		// The count is the only brake on the loop that the path unit drives. With a count that cannot be
+		// kept, anything that stops and starts the node's units would run for ever on a full or read-only
+		// disk, so nothing that changes the host runs: the run ends (P7C2N-r3-2, r3-5).
 		fmt.Fprintf(u.Stderr, "ctrlz-upgrade: the count of the resume was not written: %v\n", err)
+		from, word := f.To, ErrInterrupted
+		if f.Phase == phaseRollback {
+			from, word = f.From, ErrRollbackFailed
+		}
+		code = u.end(from, StateFailed, word)
+		// A note that cannot be removed either would start this unit at once again: wait, as the lock
+		// branch of Run does, so that the loop costs nothing.
+		_, still := u.readInflight()
+		if still {
+			u.sleep(10 * time.Second)
+		}
+		return code, true, still
 	}
 	switch f.Phase {
 	case phaseApply:
@@ -484,7 +500,12 @@ func (u UnitEnv) resume(ctx context.Context) (code int, found, stop bool) {
 			code = u.end(f.To, StateFailed, ErrInterrupted)
 		}
 	default: // phaseRollback
-		if running == f.To {
+		// node.running alone says nothing: after a bad apply.sh upgrade it never left the version that the
+		// rollback restores, so it names the target before the rollback has done anything (P7C2N-r3-1,
+		// r3-3). The last thing apply.sh rollback does is remove the kept copy of the version it leaves,
+		// and that is what shows it got to its end; a cut before that runs the script again, which is
+		// idempotent.
+		if running == f.To && !isDir(u.keptDir(f.From)) {
 			// apply.sh rollback got to its last step; only the result was missing.
 			code = u.end(f.From, StateRolledBack, f.Word)
 		} else {
@@ -493,6 +514,26 @@ func (u UnitEnv) resume(ctx context.Context) (code int, found, stop bool) {
 	}
 	_, still := u.readInflight()
 	return code, true, still
+}
+
+// giveUp ends a note that was resumed 2*maxResumes times. A build that was installed and never judged is
+// not kept on the strength of that: six cut watches in a row are a sign that the build hurts the host, so
+// it goes back when the way back exists. The rollback is tried once more (its own count is already past
+// its bound, so a failure ends the run) (P7C2N-r3-4).
+func (u UnitEnv) giveUp(ctx context.Context, f inflight, running uint64) int {
+	if f.Phase == phaseRollback {
+		return u.end(f.From, StateFailed, ErrRollbackFailed)
+	}
+	if running == f.To {
+		if code, ok := u.reported(f.To); ok {
+			u.clearInflight()
+			return code
+		}
+	}
+	if isDir(u.keptDir(f.To)) && isDir(u.keptDir(f.From)) {
+		return u.rolledBack(ctx, f.To, f.From, false, ErrInterrupted)
+	}
+	return u.end(f.To, StateFailed, ErrInterrupted)
 }
 
 // reported says result.json already holds the end of a run of version v that was installed: OK, or a

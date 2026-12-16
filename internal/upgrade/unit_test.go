@@ -45,6 +45,9 @@ func (r *unitRunner) Run(ctx context.Context, stdout, stderr io.Writer, name str
 		}
 		// What apply.sh rollback writes: node.running alone, never the floor.
 		write(r.h.t, r.h.env.runningFile(), args[5]+"\n")
+		// ...and, last, the kept copy of the version it leaves (apply_rollback_version): the mark that a
+		// rollback got to its end, which the resume of a cut one reads (P7C2N-r3-1).
+		_ = os.RemoveAll(filepath.Join(r.h.keep, "node", args[7]))
 		return nil
 	}
 	return r.fakeRunner.Run(ctx, stdout, stderr, name, args...)

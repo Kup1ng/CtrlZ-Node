@@ -172,3 +172,44 @@ func TestRunsBinaryNamesTheFileTheProcessRuns(t *testing.T) {
 		t.Fatal("no process was taken for one")
 	}
 }
+
+// A count of resumes that cannot be written must not leave the unit running apply.sh in a loop: the note
+// stays (the directory refuses root's removals too), the run changes nothing, and the start waits so that
+// the loop the path unit drives costs nothing (P7C2N-r3-2, r3-5).
+func TestUnitChangesNothingWhenTheCountOfAResumeCannotBeKept(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into a directory that is read-only for others")
+	}
+	for _, phase := range []string{phaseRollback, phaseApply} {
+		t.Run(phase, func(t *testing.T) {
+			uh := newUnitHost(t, 1)
+			write(t, uh.u.VersionFile, "4\n")
+			write(t, uh.u.runningFile(), "4\n")
+			note := inflight{Phase: phase, From: 4, To: 3}
+			if phase == phaseApply {
+				note = inflight{Phase: phase, From: 3, To: 4}
+			}
+			if err := uh.u.setInflight(note); err != nil {
+				t.Fatal(err)
+			}
+			var slept []time.Duration
+			uh.u.Sleep = func(d time.Duration) { slept = append(slept, d) }
+			if err := os.Chmod(uh.keep, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(uh.keep, 0o700) })
+			if uh.run() == 0 {
+				t.Fatal("a run whose count could not be kept ended well")
+			}
+			if n := len(uh.ur.rolled) + uh.applied("upgrade"); n != 0 {
+				t.Fatalf("apply.sh ran %d times on a count that could not be kept", n)
+			}
+			if len(slept) != 1 || slept[0] != 10*time.Second {
+				t.Fatalf("sleeps %v: the start must wait when the note cannot be removed", slept)
+			}
+			if _, ok := uh.u.readInflight(); !ok {
+				t.Fatal("the note went from a directory that cannot be written")
+			}
+		})
+	}
+}

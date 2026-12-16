@@ -2,6 +2,7 @@ package upgrade
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -146,6 +147,10 @@ func TestUnitResumeOfARollbackThatFinished(t *testing.T) {
 	uh := newUnitHost(t, 1)
 	write(t, uh.u.VersionFile, "4\n")
 	write(t, uh.u.runningFile(), "3\n")
+	// apply.sh rollback removes the kept copy of the version it leaves as its very last step.
+	if err := os.RemoveAll(filepath.Join(uh.keep, "node", "4")); err != nil {
+		t.Fatal(err)
+	}
 	if err := uh.u.setInflight(inflight{Phase: phaseRollback, From: 4, To: 3, Word: ErrNotServing}); err != nil {
 		t.Fatal(err)
 	}
@@ -316,6 +321,11 @@ func TestUnitGivesUpANoteThatNeverSettles(t *testing.T) {
 	uh := newUnitHost(t, 1)
 	write(t, uh.u.VersionFile, "4\n")
 	write(t, uh.u.runningFile(), "4\n")
+	// With no kept copy of the build that ran before there is no way back to take (with one, the build
+	// goes back, see TestUnitGivingUpANoteRollsAnUnjudgedBuildBack).
+	if err := os.RemoveAll(filepath.Join(uh.keep, "node", "3")); err != nil {
+		t.Fatal(err)
+	}
 	if err := uh.u.setInflight(inflight{Phase: phaseApply, From: 3, To: 4, Tries: 2 * maxResumes}); err != nil {
 		t.Fatal(err)
 	}
@@ -406,5 +416,99 @@ func TestUnitResumeDoesNotWatchABuildThatWasAlreadyReported(t *testing.T) {
 				t.Fatalf("a build that was reported was judged again: %+v", uh.result())
 			}
 		})
+	}
+}
+
+// ---- round 3 of the review of P7 C2 (node half)
+
+// After a bad apply.sh upgrade node.running never left the version the rollback restores, so a rollback
+// that fails or is cut is not over because running already names the target: the next start runs apply.sh
+// rollback again, and only a kept copy that is gone shows it finished (P7C2N-r3-1, r3-3).
+func TestUnitRedoesARollbackAfterABadApplyThatFailedPartWay(t *testing.T) {
+	uh := newUnitHost(t, 1)
+	uh.runner.onApply = func(c call) error {
+		if c.args[1] == "upgrade" {
+			return errors.New("apply.sh died in apply_services")
+		}
+		return nil
+	}
+	uh.failRollbackScript()
+	uh.request("node 4\n")
+	if uh.run() == 0 {
+		t.Fatal("a rollback that failed ended well")
+	}
+	uh.wantResult(StateFailed, ErrRollbackFailed, 4)
+	if _, ok := uh.u.readInflight(); !ok {
+		t.Fatal("the note went with a rollback that did not finish")
+	}
+	// The path unit starts the unit again; apply.sh rollback works this time.
+	uh.ur.rollbackErr = nil
+	if code := uh.run(); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	uh.wantResult(StateRolledBack, ErrApply, 4)
+	if got := uh.applied("rollback"); got != 2 {
+		t.Fatalf("%d rollbacks, want the one that failed and the one that was redone", got)
+	}
+	if _, err := os.Lstat(filepath.Join(uh.keep, "node", "4")); err == nil {
+		t.Fatal("the kept copy of the version that was left stayed")
+	}
+	if _, ok := uh.u.readInflight(); ok {
+		t.Fatal("the note stayed")
+	}
+}
+
+// The same cut at the other end: a note that says rollback, node.running at the target, the left copy still
+// there. Nothing proves apply.sh rollback finished.
+func TestUnitRedoesARollbackWhoseLeftCopyIsStillThere(t *testing.T) {
+	uh := newUnitHost(t, 1)
+	write(t, uh.u.VersionFile, "4\n")
+	write(t, uh.u.runningFile(), "3\n")
+	if err := uh.u.setInflight(inflight{Phase: phaseRollback, From: 4, To: 3, Word: ErrApply}); err != nil {
+		t.Fatal(err)
+	}
+	if code := uh.run(); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	uh.wantResult(StateRolledBack, ErrApply, 4)
+	if uh.applied("rollback") != 1 {
+		t.Fatal("a rollback with nothing to show it finished was taken for finished")
+	}
+}
+
+// A build that was installed and never judged is not kept because the note was resumed too often: it goes
+// back (P7C2N-r3-4).
+func TestUnitGivingUpANoteRollsAnUnjudgedBuildBack(t *testing.T) {
+	uh := newUnitHost(t, 1)
+	write(t, uh.u.VersionFile, "4\n")
+	write(t, uh.u.runningFile(), "4\n")
+	if err := uh.u.setInflight(inflight{Phase: phaseApply, From: 3, To: 4, Tries: 2 * maxResumes}); err != nil {
+		t.Fatal(err)
+	}
+	if code := uh.run(); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	uh.wantResult(StateRolledBack, ErrInterrupted, 4)
+	uh.rolledBackTo3()
+	if _, ok := uh.u.readInflight(); ok {
+		t.Fatal("the note stayed")
+	}
+}
+
+// ...and when that rollback fails too, the run ends at once: no further loop.
+func TestUnitGivingUpANoteEndsEvenWhenTheRollbackFails(t *testing.T) {
+	uh := newUnitHost(t, 1)
+	write(t, uh.u.VersionFile, "4\n")
+	write(t, uh.u.runningFile(), "4\n")
+	uh.failRollbackScript()
+	if err := uh.u.setInflight(inflight{Phase: phaseApply, From: 3, To: 4, Tries: 2 * maxResumes}); err != nil {
+		t.Fatal(err)
+	}
+	if uh.run() == 0 {
+		t.Fatal("a rollback that failed ended well")
+	}
+	uh.wantResult(StateFailed, ErrRollbackFailed, 4)
+	if _, ok := uh.u.readInflight(); ok {
+		t.Fatal("the note stayed: the path unit would start the unit in a loop")
 	}
 }

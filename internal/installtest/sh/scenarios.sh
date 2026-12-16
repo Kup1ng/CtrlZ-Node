@@ -1594,6 +1594,11 @@ sc_unit_resume() {
 	# The power went after node.running was written: the note says the run was in its watch.
 	printf 'apply 3 4 0 -\n' >/var/lib/ctrlz-upgrade/inflight
 	chmod 0600 /var/lib/ctrlz-upgrade/inflight
+	# The first run ended OK and wrote that, and a build that was reported is not judged again (that is
+	# what the unit does for a cut between the last result and the removal of the note). A cut in the
+	# watch left result.json at "running", so that is what the scenario must put back.
+	printf '{"target":4,"state":"running","at":1}\n' >/var/lib/ctrlz-upgrade/result.json
+	chmod 0644 /var/lib/ctrlz-upgrade/result.json
 	: >/stubcfg/unit-fail.ctrlz-dns.service
 	rm -f /var/lib/ctrlz/upgrade/request
 	"$W/bin/upgradeshim" unit >/tmp/out 2>&1 || {
