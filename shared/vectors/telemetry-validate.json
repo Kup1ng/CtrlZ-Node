@@ -90,6 +90,26 @@
     {"id":"tv-085","why":"An upgrade the node reports as blocked (G-PG1-19)","op":"heartbeat","input":{"upgrade":{"version":"v26.11.9","blocked":true}},"expect":{"ok":true}},
     {"id":"tv-086","why":"A blocked upgrade that is also ok","op":"heartbeat","input":{"upgrade":{"version":"v26.11.9","ok":true,"blocked":true}},"expect":{"error":true,"error_contains":"blocked with ok set or with no version"}},
     {"id":"tv-087","why":"A blocked upgrade with no version","op":"heartbeat","input":{"upgrade":{"blocked":true}},"expect":{"error":true,"error_contains":"blocked with ok set or with no version"}},
-    {"id":"tv-088","why":"128 locations: the union of 64 running configs and 64 newly wanted ones in other places (SH14-r1-6)","op":"heartbeat","input":{"locations":128},"expect":{"ok":true}}
+    {"id":"tv-088","why":"128 locations: the union of 64 running configs and 64 newly wanted ones in other places (SH14-r1-6)","op":"heartbeat","input":{"locations":128},"expect":{"ok":true}},
+    {"id":"tv-089","why":"No node_upgrade: a node of an earlier build sends none (P7 C2)","op":"heartbeat","input":{},"expect":{"ok":true}},
+    {"id":"tv-090","why":"IDLE with no target","op":"heartbeat","input":{"node_upgrade":{"state":1}},"expect":{"ok":true}},
+    {"id":"tv-091","why":"REQUESTED for a version","op":"heartbeat","input":{"node_upgrade":{"target":"202612160100","state":2}},"expect":{"ok":true}},
+    {"id":"tv-092","why":"OK","op":"heartbeat","input":{"node_upgrade":{"target":"202612160100","state":3}},"expect":{"ok":true}},
+    {"id":"tv-093","why":"ROLLED_BACK with a short code","op":"heartbeat","input":{"node_upgrade":{"target":"202612160100","state":4,"error":"dns_unit_failed"}},"expect":{"ok":true}},
+    {"id":"tv-094","why":"FAILED with a code","op":"heartbeat","input":{"node_upgrade":{"target":"202612160100","state":5,"error":"soa_timeout"}},"expect":{"ok":true}},
+    {"id":"tv-095","why":"REFUSED, the last state this shared defines","op":"heartbeat","input":{"node_upgrade":{"target":"202612160100","state":6,"error":"below_floor"}},"expect":{"ok":true}},
+    {"id":"tv-096","why":"A present report with state UNSPECIFIED is a broken node","op":"heartbeat","input":{"node_upgrade":{"target":"1","state":0}},"expect":{"error":true,"error_contains":"node_upgrade state 0"}},
+    {"id":"tv-097","why":"A negative state is refused","op":"heartbeat","input":{"node_upgrade":{"state":-1}},"expect":{"error":true,"error_contains":"node_upgrade state -1"}},
+    {"id":"tv-098","why":"A state a later shared added passes: the hub skips and counts it (G-XG-32) and keeps the rest of the Heartbeat","op":"heartbeat","input":{"node_upgrade":{"target":"1","state":7}},"expect":{"ok":true}},
+    {"id":"tv-099","why":"A target of 2^53 is the largest","op":"heartbeat","input":{"node_upgrade":{"target":"9007199254740992","state":2}},"expect":{"ok":true}},
+    {"id":"tv-100","why":"A target one past 2^53","op":"heartbeat","input":{"node_upgrade":{"target":"9007199254740993","state":2}},"expect":{"error":true,"error_contains":"node_upgrade target"}},
+    {"id":"tv-101","why":"An error of 64 bytes is at the cap","op":"heartbeat","input":{"node_upgrade":{"state":5,"error_len":64}},"expect":{"ok":true}},
+    {"id":"tv-102","why":"An error of 65 bytes is one past it","op":"heartbeat","input":{"node_upgrade":{"state":5,"error_len":65}},"expect":{"error":true,"error_contains":"node_upgrade error"}},
+    {"id":"tv-103","why":"An error with a tab is not printable ASCII","op":"heartbeat","input":{"node_upgrade":{"state":5,"error":"a\tb"}},"expect":{"error":true,"error_contains":"node_upgrade error"}},
+    {"id":"tv-104","why":"An error with a non-ASCII letter","op":"heartbeat","input":{"node_upgrade":{"state":5,"error":"caf\u00e9"}},"expect":{"error":true,"error_contains":"node_upgrade error"}},
+    {"id":"tv-105","why":"A NodeConfig with no node_target_version (no target)","op":"node_config","input":{},"expect":{"ok":true}},
+    {"id":"tv-106","why":"A NodeConfig with a target","op":"node_config","input":{"node_target_version":"202612160100"},"expect":{"ok":true}},
+    {"id":"tv-107","why":"A target of 2^53 is the largest","op":"node_config","input":{"node_target_version":"9007199254740992"},"expect":{"ok":true}},
+    {"id":"tv-108","why":"A target one past 2^53","op":"node_config","input":{"node_target_version":"9007199254740993"},"expect":{"error":true,"error_contains":"node_target_version"}}
   ]
 }

@@ -16,6 +16,9 @@
 #     final commit of B0 goes to ci/p4b-b0, where all seven run. The rule is removed with the job when B0 is recorded;
 #   - the job xray-lab runs the Xray fault tests (build tag ctrlz_xraylab) against the pinned release and skips on the
 #     experiment branches like the other six;
+#   - the job xray-vuln (srvtest-p6 step 16; Plan.md D69) runs only for branches named ci/xray-vuln*, and the other seven jobs
+#     skip there: the run exists to print one govulncheck record of the pinned Xray binary, so nothing else is worth a runner
+#     or a queue place. It is removed with .github/ci/xray-vuln.sh when the next Xray bump has its own record;
 #   - seven jobs at once. The Panel's run peaks at 19, so both together are 26 and the last six queue
 #     on the 20 of the free account (a queued job waits, it does not fail).
 name: ci
@@ -40,7 +43,7 @@ jobs:
   # pin check, shared verify of the one copy, shared tests, gofmt, build, vet for both systems.
   static:
     name: static
-    if: startsWith(github.ref, 'refs/heads/ci/p4b-b0-x') == false
+    if: startsWith(github.ref, 'refs/heads/ci/p4b-b0-x') == false && startsWith(github.ref, 'refs/heads/ci/xray-vuln') == false
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -58,7 +61,7 @@ jobs:
 
   tests:
     name: tests
-    if: startsWith(github.ref, 'refs/heads/ci/p4b-b0-x') == false
+    if: startsWith(github.ref, 'refs/heads/ci/p4b-b0-x') == false && startsWith(github.ref, 'refs/heads/ci/xray-vuln') == false
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -83,7 +86,7 @@ jobs:
   # them; the cases that only a release build runs skip here, by design (shardrun, gofiles.sh).
   tests-lab:
     name: tests (lab)
-    if: startsWith(github.ref, 'refs/heads/ci/p4b-b0-x') == false
+    if: startsWith(github.ref, 'refs/heads/ci/p4b-b0-x') == false && startsWith(github.ref, 'refs/heads/ci/xray-vuln') == false
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -104,7 +107,7 @@ jobs:
   # the test skips.
   install:
     name: install
-    if: startsWith(github.ref, 'refs/heads/ci/p4b-b0-x') == false
+    if: startsWith(github.ref, 'refs/heads/ci/p4b-b0-x') == false && startsWith(github.ref, 'refs/heads/ci/xray-vuln') == false
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -126,7 +129,7 @@ jobs:
   # installs unbound from the runner's own Ubuntu archive and fails on a skip (.github/ci/unbound.sh, scripts/unbound-lab.sh).
   unbound:
     name: unbound
-    if: startsWith(github.ref, 'refs/heads/ci/p4b-b0-x') == false
+    if: startsWith(github.ref, 'refs/heads/ci/p4b-b0-x') == false && startsWith(github.ref, 'refs/heads/ci/xray-vuln') == false
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -147,7 +150,7 @@ jobs:
   # one) and with gitleaks:allow comments ignored. The history is scanned by the local run.
   scan:
     name: gitleaks and govulncheck
-    if: startsWith(github.ref, 'refs/heads/ci/p4b-b0-x') == false
+    if: startsWith(github.ref, 'refs/heads/ci/p4b-b0-x') == false && startsWith(github.ref, 'refs/heads/ci/xray-vuln') == false
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -197,7 +200,7 @@ jobs:
   # compiled from what another job saved.
   xray-lab:
     name: xray lab
-    if: startsWith(github.ref, 'refs/heads/ci/p4b-b0-x') == false
+    if: startsWith(github.ref, 'refs/heads/ci/p4b-b0-x') == false && startsWith(github.ref, 'refs/heads/ci/xray-vuln') == false
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -210,3 +213,31 @@ jobs:
           cache: false
       - name: Xray fault tests against the pinned binary
         run: sh .github/ci/xray-lab.sh
+
+  # The govulncheck record of the pinned Xray binary (srvtest-p6 step 16; docs/specs/p4b-proxy.md 7.1; Plan.md D69: the
+  # vulnerability database is not fetched on the owner's computer). It fetches the same release archive as xray-check and
+  # xray-lab from github.com over https against the same pinned hash, takes only bin/xray out of it against its pinned
+  # hash, installs govulncheck at the version of the scan job (module proxy and checksum database, no cache), scans the
+  # binary with -mode=binary and prints the record file between two marker lines (.github/ci/xray-vuln.sh). A finding is
+  # data and does not fail the job; a fetch, a hash or a scanner error does. Only branches ci/xray-vuln* run it. No cache:
+  # the scanner must not be compiled from anything another job saved (the reason of the scan job). Read-only token, and
+  # nothing here needs a credential.
+  xray-vuln:
+    name: xray vuln
+    if: startsWith(github.ref, 'refs/heads/ci/xray-vuln')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      # Same script as the scan job: it installs gitleaks too, which this job does not use, and keeps the govulncheck
+      # version in one place. It adds the GOPATH bin to the path of the later step.
+      - name: Install govulncheck
+        run: sh .github/ci/install-tools.sh
+      - name: Scan the pinned Xray binary
+        run: sh .github/ci/xray-vuln.sh

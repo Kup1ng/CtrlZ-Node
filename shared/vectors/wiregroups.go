@@ -410,6 +410,9 @@ func runTelemetryValidateGroup(t *testing.T, g *GroupFile) {
 }
 
 func runTelemetryValidate(c *TelemetryValidateCase) string {
+	if msg, ok := runNodeConfigP7(c); ok {
+		return msg
+	}
 	if msg, ok := runTelemetryP5(c); ok {
 		return msg
 	}

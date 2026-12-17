@@ -260,7 +260,10 @@ func ValidateHeartbeat(h *hubv1.Heartbeat) error {
 	if err := validateHeartbeatP4b(h); err != nil {
 		return err
 	}
-	return validateHeartbeatP6(h)
+	if err := validateHeartbeatP6(h); err != nil {
+		return err
+	}
+	return validateHeartbeatP7(h)
 }
 
 // ValidateApplyResult checks a node's answer about one applied entry.

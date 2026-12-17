@@ -300,6 +300,7 @@ func Check(root string) []Finding {
 		units[n] = ParseUnit(read("systemd/" + n + ".service"))
 	}
 	checkUnits(units, acc, dirs, bad)
+	checkUpgradeUnits(read("systemd/ctrlz-upgrade.path"), read("systemd/ctrlz-upgrade.service"), dirs, bad)
 	checkTmpfiles(read("tmpfiles/ctrlz.conf"), acc, bad)
 	checkPolkit(ParsePolkit(read("polkit/50-ctrlz-agent.rules")), bad)
 	checkHost(read("coredump/ctrlz.conf"), read("sysctl/60-ctrlz.conf"), read("chrony/chrony.conf"), bad)
@@ -759,6 +760,7 @@ func checkScripts(node, apply string, bad func(string, ...any)) {
 	}
 	// The dry run and the real run both wait for the dpkg lock, and the real run takes
 	// systemd-timesyncd out in the transaction that installs chrony (r5-1, r5-3, r5-8).
+	checkRollbackMode(apply, bad)
 	if strings.Count(apply, "DPkg::Lock::Timeout=300") < 2 {
 		bad("apply.sh: the dry run and the real apt run must both wait for the dpkg lock (DPkg::Lock::Timeout=300)")
 	}

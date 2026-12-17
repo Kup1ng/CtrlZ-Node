@@ -79,6 +79,9 @@ mkhub() {
 	sign=${4:-good}
 	rm -rf /tmp/debs /tmp/debbuild
 	mkdir -p /tmp/debs /hub/install/bundle
+	# The builder refuses an output directory that exists: a scenario that stages the same version
+	# twice (a retry after a rollback) must start from nothing.
+	rm -rf "/hub/install/bundle/$v"
 	mkdeb unbound "$uv"
 	mkdeb dns-root-data 2023010101
 	# Like the real package: it provides and conflicts with time-daemon, as does systemd-timesyncd.
@@ -262,6 +265,7 @@ sc_happy() {
 	check_token_only_in_keys
 	check_download_bounds 3
 	eq "$(cat /etc/ctrlz/versions/node)" 3 'installed version'
+	eq "$(cat /etc/ctrlz/versions/node.running)" 3 'running version'
 	grep -q -- '--pinnedpubkey' /var/log/stub/curl.args || fail 'no pin'
 	# The order of fetches: root.json first, then the CA, the verifier, the bundle.
 	eq "$(sed -n 1,3p /var/log/stub/fetch.log | tr '\n' ' ')" '/install/root.json /install/node_ca.pem /install/ctrlz-verify ' 'first fetches'
@@ -533,6 +537,7 @@ sc_upgrade() {
 	after=$(cat /usr/local/bin/ctrlz-node)
 	[ "$after" != "$before" ] || fail 'the binary did not change'
 	eq "$(cat /etc/ctrlz/versions/node)" 4 'version after the upgrade'
+	eq "$(cat /etc/ctrlz/versions/node.running)" 4 'running version after the upgrade'
 	grep -qE '^systemctl restart ctrlz-agent.service ctrlz-dns.service ctrlz-proxy.service ctrlz-block.service ctrlz-xrayctl.service' /var/log/stub/calls.log || fail 'units not restarted'
 	check_unbound_conf_reset 'an upgrade'
 	eq "$(dpkg-query -W -f='${Version}' unbound)" 1.20.0-1 'unbound after the upgrade'
@@ -550,7 +555,16 @@ sc_upgrade() {
 	done
 	eq "$(own_of /var/lib/ctrlz-upgrade/node/4)" root:root 'owner of the kept copy'
 	eq "$(mode_of /var/lib/ctrlz-upgrade/node/4)" 700 'mode of the kept copy'
-	eq "$(mode_of /var/lib/ctrlz-upgrade)" 700 'mode of the upgrade directory'
+	eq "$(mode_of /var/lib/ctrlz-upgrade)" 710 'mode of the upgrade directory'
+	eq "$(own_of /var/lib/ctrlz-upgrade)" root:ctrlz 'owner of the upgrade directory'
+	# Both copies are what a rollback may install from: nothing in them but the listed files (a scratch file of
+	# apply.sh in the staging directory would end up here and make every rollback refuse).
+	for kv in 3 4; do
+		/usr/local/sbin/ctrlz-verify kept --dir "/var/lib/ctrlz-upgrade/node/$kv" --version "$kv" >/tmp/out 2>&1 || {
+			cat /tmp/out
+			fail "ctrlz-verify kept refused the copy of bundle $kv after an upgrade"
+		}
+	done
 
 	# Not above the installed version: refused, nothing changes.
 	"$W/bin/upgradeshim" 4 >/tmp/out 2>&1 && fail 'an upgrade to the installed version ran'
@@ -1323,6 +1337,292 @@ SNAP
 	echo "PASS $SCEN"
 }
 
+# --- the node's own upgrade (p7-admin-ops 10.3) --------------------------------------------
+# The root unit behind ctrlz-upgrade.path, run as `upgradeshim unit`: the real request reading, lock,
+# ctrlz-verify, apply.sh and rollback; only systemd's answers and the SOA are scripted, from /stubcfg.
+
+# unit_host: an installed node at version 3.
+unit_host() {
+	setup_host
+	mkhub 3
+	run_install >/tmp/out 2>&1 || {
+		cat /tmp/out
+		fail 'install'
+	}
+	check_layout
+}
+
+# stage_bundle VERSION [UNBOUND]: the bundle as the agent leaves it after it fetched and verified it.
+stage_bundle() {
+	mkhub "$1" "$W/bin/verify-lab" "${2:-1.19.2-1ubuntu3.1}"
+	mkdir -p /var/lib/ctrlz/bundles/node
+	rm -rf "/var/lib/ctrlz/bundles/node/$1"
+	cp -r "/hub/install/bundle/$1" "/var/lib/ctrlz/bundles/node/$1"
+	chown -R ctrlz-agent:ctrlz /var/lib/ctrlz/bundles
+}
+
+# ask VERSION: the agent's request, in the form it writes it.
+ask() {
+	rm -rf /var/lib/ctrlz/upgrade/request
+	printf 'node %s\n' "$1" >/var/lib/ctrlz/upgrade/request
+	chown ctrlz-agent:ctrlz /var/lib/ctrlz/upgrade/request
+	chmod 0600 /var/lib/ctrlz/upgrade/request
+}
+
+# result_is TARGET STATE ERROR: what the unit left for the agent in result.json.
+result_is() {
+	r=$(cat /var/lib/ctrlz-upgrade/result.json)
+	case $r in *"\"target\":$1,"*) ;; *) fail "result.json: target is not $1: $r" ;; esac
+	case $r in *"\"state\":\"$2\""*) ;; *) fail "result.json: state is not $2: $r" ;; esac
+	if [ -n "$3" ]; then
+		case $r in *"\"error\":\"$3\""*) ;; *) fail "result.json: error is not $3: $r" ;; esac
+	else
+		case $r in *'"error"'*) fail "result.json: an error where none is expected: $r" ;; esac
+	fi
+}
+
+versions_are() { # floor running
+	eq "$(cat /etc/ctrlz/versions/node)" "$1" 'the floor (versions/node)'
+	eq "$(cat /etc/ctrlz/versions/node.running)" "$2" 'the running version (versions/node.running)'
+}
+
+sc_unit_upgrade() {
+	unit_host
+	grep -q '^systemctl enable ctrlz-upgrade.path' /var/log/stub/calls.log || fail 'the path unit was not enabled by the install'
+	grep -q '^systemctl restart ctrlz-upgrade.path' /var/log/stub/calls.log || fail 'the path unit was not started by the install'
+	versions_are 3 3
+	stage_bundle 4 1.20.0-1
+	before=$(cat /usr/local/bin/ctrlz-node)
+	ask 4
+	"$W/bin/upgradeshim" unit >/tmp/out 2>&1 || {
+		cat /tmp/out
+		fail 'the unit did not end well'
+	}
+	[ "$(cat /usr/local/bin/ctrlz-node)" != "$before" ] || fail 'the binary did not change'
+	result_is 4 ok ''
+	versions_are 4 4
+	[ ! -e /var/lib/ctrlz/upgrade/request ] || fail 'the request was left behind'
+	for kv in 3 4; do
+		[ -f "/var/lib/ctrlz-upgrade/node/$kv/manifest.json" ] || fail "no kept copy of bundle $kv"
+	done
+	for kv in 3 4; do
+		/usr/local/sbin/ctrlz-verify kept --dir "/var/lib/ctrlz-upgrade/node/$kv" --version "$kv" >/tmp/out 2>&1 || {
+			cat /tmp/out
+			fail "ctrlz-verify kept refused the copy of bundle $kv"
+		}
+	done
+	[ ! -e /var/lib/ctrlz-upgrade/inflight ] || fail 'the note of the run was left behind'
+	eq "$(mode_of /var/lib/ctrlz-upgrade/result.json)" 644 'mode of result.json'
+	eq "$(mode_of /var/lib/ctrlz-upgrade/starts)" 600 'mode of the start count'
+	check_layout
+	no_leak unit-upgrade
+
+	# What the agent may and may not do: write its request, read the result, and nothing of root's.
+	su -s /bin/sh ctrlz-agent -c 'cat /var/lib/ctrlz-upgrade/result.json' >/dev/null || fail 'the agent cannot read result.json'
+	su -s /bin/sh ctrlz-agent -c 'ls /var/lib/ctrlz-upgrade' >/dev/null 2>&1 && fail 'the agent can list the upgrade directory'
+	su -s /bin/sh ctrlz-agent -c 'ls /var/lib/ctrlz-upgrade/node' >/dev/null 2>&1 && fail 'the agent can list the kept copies'
+	su -s /bin/sh ctrlz-agent -c 'echo x >/var/lib/ctrlz-upgrade/x' >/dev/null 2>&1 && fail 'the agent can write in the upgrade directory'
+	su -s /bin/sh ctrlz-agent -c 'echo x >/var/lib/ctrlz-upgrade/result.json' >/dev/null 2>&1 && fail 'the agent can rewrite result.json'
+	su -s /bin/sh ctrlz-agent -c 'printf "node 9\n" >/var/lib/ctrlz/upgrade/request' || fail 'the agent cannot write its request'
+	rm -f /var/lib/ctrlz/upgrade/request
+	su -s /bin/sh ctrlz-dns -c 'ls /var/lib/ctrlz/upgrade' >/dev/null 2>&1 && fail 'dns can read the request directory'
+	su -s /bin/sh ctrlz-proxy -c 'ls /var/lib/ctrlz-upgrade' >/dev/null 2>&1 && fail 'the proxy can read the upgrade directory'
+	echo "PASS $SCEN"
+}
+
+# Everything an agent could put in the request directory that is not the one exact request: the unit reads
+# none of it as a request, removes it, and says so. Then the limit of ten starts an hour.
+sc_unit_refusals() {
+	unit_host
+	R=/var/lib/ctrlz/upgrade
+	sha256sum /etc/shadow >/tmp/shadow.before
+	for kind in link fifo dir big garbage old; do
+		rm -rf "$R/request"
+		case $kind in
+		link) ln -s /etc/shadow "$R/request" ;;
+		fifo) mkfifo "$R/request" ;;
+		dir)
+			mkdir -p "$R/request/sub"
+			: >"$R/request/sub/f"
+			;;
+		big) head -c 1048576 /dev/zero | tr '\0' 'a' >"$R/request" ;;
+		garbage) printf 'node 04\n' >"$R/request" ;;
+		old) printf 'node 3\n' >"$R/request" ;;
+		esac
+		"$W/bin/upgradeshim" unit >/tmp/out 2>&1 && fail "$kind: the unit took it as a request"
+		[ ! -e "$R/request" ] && [ ! -L "$R/request" ] || fail "$kind: the request was left in place and would start the unit again"
+		case $kind in
+		old) result_is 3 refused not_above ;;
+		*) result_is 0 refused bad_request ;;
+		esac
+		versions_are 3 3
+	done
+	sha256sum -c /tmp/shadow.before >/dev/null 2>&1 || fail 'a link in the request directory made the unit touch another file'
+	# Six starts so far. Four more are within the limit and the next one is not.
+	for i in 1 2 3 4; do
+		ask 3
+		"$W/bin/upgradeshim" unit >/tmp/out 2>&1
+		result_is 3 refused not_above
+	done
+	ask 3
+	"$W/bin/upgradeshim" unit >/tmp/out 2>&1 && fail 'the eleventh start in an hour ran'
+	result_is 3 refused rate_limit
+	# A start with no request at all (the path unit fired for a file a previous run took) is nothing.
+	rm -f "$R/request"
+	"$W/bin/upgradeshim" unit >/tmp/out 2>&1 || fail 'a start with no request failed'
+	result_is 3 refused rate_limit
+	versions_are 3 3
+	echo "PASS $SCEN"
+}
+
+# A unit of the node failed by itself on the new build: back to the kept copy, the version listed as failed,
+# the floor where it was; asking for it again is refused; a later version installs.
+sc_unit_rollback() {
+	unit_host
+	stage_bundle 4 1.20.0-1
+	node3=$(cat /usr/local/bin/ctrlz-node)
+	: >/stubcfg/unit-fail.ctrlz-dns.service
+	ask 4
+	"$W/bin/upgradeshim" unit >/tmp/out 2>&1 || {
+		cat /tmp/out
+		fail 'a rollback is a good end for the unit'
+	}
+	result_is 4 rolled_back unit_failed
+	versions_are 4 3
+	eq "$(cat /etc/ctrlz/versions/node.failed)" 4 'the failed list'
+	eq "$(cat /usr/local/bin/ctrlz-node)" "$node3" 'the binary after the rollback'
+	[ ! -e /var/lib/ctrlz-upgrade/node/4 ] || fail 'the kept copy of the version that was left stayed'
+	[ -d /var/lib/ctrlz-upgrade/node/3 ] || fail 'the kept copy of the version that runs went'
+	[ -e /var/lib/ctrlz/keys/enroll.token ] || fail 'a rollback removed the keys of the host'
+	check_layout
+	# The same version again: refused, and the bundle is not touched.
+	rm -f /stubcfg/unit-fail.ctrlz-dns.service
+	ask 4
+	"$W/bin/upgradeshim" unit >/tmp/out 2>&1 && fail 'a version that was rolled back was installed again'
+	result_is 4 refused failed_before
+	versions_are 4 3
+	# A later version is above the running one and not below the floor: it installs and lifts the floor.
+	stage_bundle 5 1.21.0-1
+	ask 5
+	"$W/bin/upgradeshim" unit >/tmp/out 2>&1 || {
+		cat /tmp/out
+		fail 'a later version after a rollback'
+	}
+	result_is 5 ok ''
+	versions_are 5 5
+	echo "PASS $SCEN"
+}
+
+# The verdicts that are not a rollback by a failed unit: a node that does not serve is rolled back and the
+# version is not listed; an agent that is not on the new binary, or a zone that does not answer, keeps the
+# build and reports FAILED.
+sc_unit_verdicts() {
+	unit_host
+	stage_bundle 4 1.20.0-1
+	: >/stubcfg/unit-down.ctrlz-dns.service
+	ask 4
+	"$W/bin/upgradeshim" unit >/tmp/out 2>&1 || fail 'a node that does not serve is rolled back, which ends well'
+	result_is 4 rolled_back not_serving
+	versions_are 4 3
+	[ ! -s /etc/ctrlz/versions/node.failed ] || fail 'a version was listed as failed for a node that merely did not answer'
+	rm -f /stubcfg/unit-down.ctrlz-dns.service
+
+	# The same version may be asked for again: it was not the unit's own failure.
+	: >/stubcfg/old.200
+	stage_bundle 4 1.20.0-1
+	ask 4
+	"$W/bin/upgradeshim" unit >/tmp/out 2>&1 && fail 'an agent on the old binary ended well'
+	result_is 4 failed agent
+	versions_are 4 4
+	rm -f /stubcfg/old.200
+
+	stage_bundle 5 1.21.0-1
+	: >/stubcfg/soa-fail
+	ask 5
+	"$W/bin/upgradeshim" unit >/tmp/out 2>&1 && fail 'a zone that does not answer ended well'
+	result_is 5 failed soa
+	versions_are 5 5
+	echo "PASS $SCEN"
+}
+
+# `sudo ctrlz-node rollback` by hand, and what the kept copies are held to.
+sc_unit_manual_rollback() {
+	unit_host
+	stage_bundle 4 1.20.0-1
+	# The copy of 3 as an apply.sh from before P7 left it: the scratch file of the staging directory is in it.
+	# The upgrade that makes 3 the way back must clean it, or the first rollback is refused as kept_copy.
+	echo old >/var/lib/ctrlz-upgrade/node/3/chrony.conf.prev
+	ask 4
+	"$W/bin/upgradeshim" unit >/tmp/out 2>&1 || fail 'the upgrade'
+	node4=$(cat /usr/local/bin/ctrlz-node)
+	[ ! -e /var/lib/ctrlz-upgrade/node/3/chrony.conf.prev ] || fail "the upgrade left the scratch file of an old apply.sh in the copy that is the way back"
+	/usr/local/sbin/ctrlz-verify kept --dir /var/lib/ctrlz-upgrade/node/3 --version 3 >/dev/null 2>&1 || fail "ctrlz-verify kept refused the copy of 3 that an old apply.sh made"
+
+	# A kept copy that was changed after it was kept is not installed.
+	cp -p /var/lib/ctrlz-upgrade/node/3/bin/ctrlz-node /tmp/node3.kept
+	printf 'evil' >>/var/lib/ctrlz-upgrade/node/3/bin/ctrlz-node
+	/usr/local/sbin/ctrlz-verify kept --dir /var/lib/ctrlz-upgrade/node/3 --version 3 >/dev/null 2>&1 && fail 'ctrlz-verify kept took a changed copy'
+	"$W/bin/upgradeshim" rollback >/tmp/out 2>&1 && fail 'a rollback to a changed copy ran'
+	eq "$(cat /usr/local/bin/ctrlz-node)" "$node4" 'the binary after a refused rollback'
+	versions_are 4 4
+	cp -p /tmp/node3.kept /var/lib/ctrlz-upgrade/node/3/bin/ctrlz-node
+	/usr/local/sbin/ctrlz-verify kept --dir /var/lib/ctrlz-upgrade/node/3 --version 3 >/dev/null 2>&1 || fail 'ctrlz-verify kept refused a good copy'
+	# A copy that the agent could write is not trusted either.
+	chmod 0770 /var/lib/ctrlz-upgrade/node/3
+	/usr/local/sbin/ctrlz-verify kept --dir /var/lib/ctrlz-upgrade/node/3 --version 3 >/dev/null 2>&1 && fail 'ctrlz-verify kept took a group-writable copy'
+	chmod 0700 /var/lib/ctrlz-upgrade/node/3
+
+	"$W/bin/upgradeshim" rollback >/tmp/out 2>&1 || {
+		cat /tmp/out
+		fail 'the rollback'
+	}
+	versions_are 4 3
+	eq "$(cat /etc/ctrlz/versions/node.failed)" 4 'the failed list after a manual rollback'
+	result_is 4 rolled_back manual
+	[ ! -e /var/lib/ctrlz-upgrade/node/4 ] || fail 'the kept copy of the version that was left stayed'
+	check_layout
+	# A second one has nothing to go back to.
+	"$W/bin/upgradeshim" rollback >/tmp/out 2>&1 && fail 'a second rollback ran'
+	versions_are 4 3
+	echo "PASS $SCEN"
+}
+
+# A run of the unit that was cut after apply.sh finished and before the watch ended: the next start of the
+# unit, with no request, judges the build and takes it back (p7-admin-ops 10.3.1, the note `inflight`).
+sc_unit_resume() {
+	unit_host
+	stage_bundle 4 1.20.0-1
+	node3=$(cat /usr/local/bin/ctrlz-node)
+	ask 4
+	"$W/bin/upgradeshim" unit >/tmp/out 2>&1 || fail 'the upgrade'
+	versions_are 4 4
+	# The power went after node.running was written: the note says the run was in its watch.
+	printf 'apply 3 4 0 -\n' >/var/lib/ctrlz-upgrade/inflight
+	chmod 0600 /var/lib/ctrlz-upgrade/inflight
+	# The first run ended OK and wrote that, and a build that was reported is not judged again (that is
+	# what the unit does for a cut between the last result and the removal of the note). A cut in the
+	# watch left result.json at "running", so that is what the scenario must put back.
+	printf '{"target":4,"state":"running","at":1}\n' >/var/lib/ctrlz-upgrade/result.json
+	chmod 0644 /var/lib/ctrlz-upgrade/result.json
+	: >/stubcfg/unit-fail.ctrlz-dns.service
+	rm -f /var/lib/ctrlz/upgrade/request
+	"$W/bin/upgradeshim" unit >/tmp/out 2>&1 || {
+		cat /tmp/out
+		fail 'the resumed run did not end in a rollback'
+	}
+	result_is 4 rolled_back unit_failed
+	versions_are 4 3
+	eq "$(cat /etc/ctrlz/versions/node.failed)" 4 'the failed list'
+	eq "$(cat /usr/local/bin/ctrlz-node)" "$node3" 'the binary after the resumed rollback'
+	[ ! -e /var/lib/ctrlz-upgrade/inflight ] || fail 'the note was left after the end'
+	check_layout
+	# Nothing is left to do: a start with no note and no request changes nothing.
+	rm -f /stubcfg/unit-fail.ctrlz-dns.service
+	"$W/bin/upgradeshim" unit >/tmp/out 2>&1 || fail 'a start with nothing to resume failed'
+	versions_are 4 3
+	echo "PASS $SCEN"
+}
+
 case $SCEN in
 happy) sc_happy ;;
 apt-purge) sc_apt_purge ;;
@@ -1354,6 +1654,12 @@ upgrade-failure) sc_upgrade_failure ;;
 newer-package) sc_newer_package ;;
 resolver) sc_resolver ;;
 host-downloads) sc_host_downloads ;;
+unit-upgrade) sc_unit_upgrade ;;
+unit-refusals) sc_unit_refusals ;;
+unit-rollback) sc_unit_rollback ;;
+unit-verdicts) sc_unit_verdicts ;;
+unit-manual-rollback) sc_unit_manual_rollback ;;
+unit-resume) sc_unit_resume ;;
 *)
 	echo "unknown scenario" >&2
 	exit 2

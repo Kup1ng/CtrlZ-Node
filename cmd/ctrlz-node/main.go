@@ -5,7 +5,8 @@
 //
 // Roles: dns serves queries, agent holds the panel link and the host side, proxy
 // is idle in P4 and binds nothing, block serves the branded block page (internal/blockpage), upgrade is the root one-shot that installs a
-// downloaded node bundle (internal/upgrade), version prints the version.
+// downloaded node bundle (internal/upgrade), upgrade-unit and rollback are its two other roots (the unit the agent's
+// request starts, and the way back), version prints the version.
 package main
 
 import (
@@ -61,7 +62,7 @@ func main() {
 
 func run(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: ctrlz-node dns|proxy|agent|block|xrayctl|xray-run <slot>|upgrade <version>|upgrade xray <version>|upgrade unbound <version> [--serving]|upgrade os <version> [--serving]|grants-stats|version")
+		fmt.Fprintln(os.Stderr, "usage: ctrlz-node dns|proxy|agent|block|xrayctl|xray-run <slot>|upgrade <version>|upgrade-unit|rollback|upgrade xray <version>|upgrade unbound <version> [--serving]|upgrade os <version> [--serving]|grants-stats|version")
 		return 2
 	}
 	if args[0] == "version" {
@@ -87,6 +88,14 @@ func run(args []string) int {
 	}
 	if args[0] == "upgrade" {
 		return upgrade.Run(args[1:])
+	}
+	// upgrade-unit is what ctrlz-upgrade.service runs when the agent asked for a version (p7-admin-ops 10.3),
+	// and rollback is the same step 4 by hand. Both are root, and both handle the signals themselves.
+	if args[0] == "upgrade-unit" {
+		return upgrade.RunUnit()
+	}
+	if args[0] == "rollback" {
+		return upgrade.RunRollback(args[1:])
 	}
 	// grants-stats is a one-shot for root (p4b 4.3): it reads the counters from dns.
 	if args[0] == "grants-stats" {

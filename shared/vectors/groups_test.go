@@ -47,7 +47,7 @@ var extraGroups = map[string]int{
 	// P3 (SC 14 and 15): the Apple DNS profile request, its stored form and its identity.
 	"appleprofile": 31,
 	// P4 W1b: the activity entry of three forms and the free part of a counters batch.
-	"telemetry-validate": 88,
+	"telemetry-validate": 108,
 	// P4 W1b (D42, T-524): a Redirect for an Iranian name is a Bypass at every stage.
 	"iranian-redirect": 26,
 }

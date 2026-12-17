@@ -370,6 +370,9 @@ func ValidateNodeConfig(c *hubv1.NodeConfig) error {
 	if err := validateNodeConfigP4b(c); err != nil {
 		return err
 	}
+	if err := validateNodeConfigP7(c); err != nil {
+		return err
+	}
 	if err := validateNodeConfigP6(c); err != nil {
 		return err
 	}

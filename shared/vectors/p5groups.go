@@ -468,6 +468,8 @@ type HeartbeatInput struct {
 	Locations int `json:"locations"`
 	// Upgrade is the xray_upgrade of the Heartbeat; nil leaves it out (G-PG1-19).
 	Upgrade *UpgradeInput `json:"upgrade"`
+	// NodeUpgrade is the node_upgrade of the Heartbeat; nil leaves it out (P7 C2). ErrorLen, when above 0, makes the error that many letters a.
+	NodeUpgrade *NodeUpgradeInput `json:"node_upgrade"`
 }
 
 // UpgradeInput is a Heartbeat's XrayUpgradeState.
@@ -518,6 +520,13 @@ func runTelemetryP5(c *TelemetryValidateCase) (string, bool) {
 		}
 		if u := in.Upgrade; u != nil {
 			h.XrayUpgrade = &hubv1.XrayUpgradeState{Version: u.Version, Ok: u.Ok, Blocked: u.Blocked}
+		}
+		if u := in.NodeUpgrade; u != nil {
+			nu, err := u.message()
+			if err != nil {
+				return "input: " + err.Error(), true
+			}
+			h.NodeUpgrade = nu
 		}
 		var err error
 		if h.SpoolBytes, err = parseCount(in.SpoolBytes); err != nil {
@@ -684,4 +693,49 @@ func decisionRefOp(c *TextCase) (string, error) {
 		return fmt.Sprintf("kind %d", r.Kind), nil
 	}
 	return "", errUnknownOp
+}
+
+// ---- node upgrade (P7 C2, p7-admin-ops 10.3) ---------------------------------------------
+
+// NodeUpgradeInput is a Heartbeat's NodeUpgrade. Target is a decimal string so 2^53 and one past it are
+// exact in JSON. State is the raw enum number, so a case can send one this shared does not define.
+type NodeUpgradeInput struct {
+	Target   string `json:"target"`
+	State    int32  `json:"state"`
+	Error    string `json:"error"`
+	ErrorLen int    `json:"error_len"`
+}
+
+func (u *NodeUpgradeInput) message() (*hubv1.NodeUpgrade, error) {
+	target, err := parseCount(u.Target)
+	if err != nil {
+		return nil, err
+	}
+	e := u.Error
+	if u.ErrorLen > 0 {
+		e = strings.Repeat("a", u.ErrorLen)
+	}
+	return &hubv1.NodeUpgrade{Target: target, State: hubv1.NodeUpgradeState(u.State), Error: e}, nil
+}
+
+// NodeConfigInput: wire.ValidateNodeConfig on a minimal valid NodeConfig with node_target_version set.
+type NodeConfigInput struct {
+	NodeTargetVersion string `json:"node_target_version"`
+}
+
+func runNodeConfigP7(c *TelemetryValidateCase) (string, bool) {
+	if c.Op != "node_config" {
+		return "", false
+	}
+	var in NodeConfigInput
+	if err := decodeStrict(c.Input, &in); err != nil {
+		return "input: " + err.Error(), true
+	}
+	v, err := parseCount(in.NodeTargetVersion)
+	if err != nil {
+		return "input: " + err.Error(), true
+	}
+	ip := []byte{10, 0, 0, 1}
+	cfg := &hubv1.NodeConfig{DnsBindIp: ip, DnsAdvertisedIp: ip, ProxyBindIp: ip, ProxyAdvertisedIp: ip, Zones: []string{"dns.ctrlz.test"}, Mode: 1, NodeTargetVersion: v}
+	return wireVerdict(c.Expect, wire.ValidateNodeConfig(cfg)), true
 }

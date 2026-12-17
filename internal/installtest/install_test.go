@@ -28,6 +28,7 @@ var scenarios = []string{
 	"happy", "os-release", "wrong-root", "wrong-verify", "wrong-script", "outside-grant", "one-signature",
 	"file-tampered", "file-not-listed", "lab-root-in-production", "old-unbound", "group-drift",
 	"token-arguments", "bad-addresses", "upgrade", "upgrade-tampered", "timesyncd", "planted-links", "agent-running", "account-drift", "oversized", "host-quirks", "upgrade-failure", "newer-package", "unbound-restart", "apt-purge", "apt-partial", "apply-debs", "resolver", "host-downloads",
+	"unit-upgrade", "unit-refusals", "unit-rollback", "unit-verdicts", "unit-manual-rollback", "unit-resume",
 }
 
 func repoRoot(t *testing.T) string {

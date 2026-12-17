@@ -85,6 +85,15 @@ type Env struct {
 	Bundles string
 	// VersionFile, RootJSON and Verify are root-owned.
 	VersionFile, RootJSON, Verify string
+	// RunningFile and FailedFile are node.running and node.failed (versions.go); empty derives them from
+	// VersionFile, which is what production does and what the older tests rely on.
+	RunningFile, FailedFile string
+	// LockFile serialises the root runs that change the node bundle: the unit, `upgrade` and `rollback`.
+	// Empty takes no lock, which only a test wants.
+	LockFile string
+	// ResultFile is result.json, which the unit writes for the agent and `ctrlz-node upgrade` writes when it
+	// succeeds; InflightFile is the unit's note of a run that is not over (inflight.go). Empty writes none.
+	ResultFile, InflightFile string
 	// StageParent is a root-owned directory in which the staging directory is made.
 	StageParent string
 	// ChainDir is the agent's keys/roots. Before a manifest is verified, the root-owned root.json is
@@ -95,6 +104,10 @@ type Env struct {
 	Geteuid  func() int
 	Stdout   io.Writer
 	Stderr   io.Writer
+
+	// writeNote replaces the write of the note of a run. Only a test sets it: the failure that matters
+	// (the rename happened and the sync of the directory did not) cannot be made on a real disk.
+	writeNote func(path string, b []byte) error
 }
 
 // Default is the production environment.
@@ -102,6 +115,7 @@ func Default() Env {
 	return Env{
 		Bundles: DefaultBundles, VersionFile: DefaultVersion, RootJSON: DefaultRoot, Verify: DefaultVerify,
 		StageParent: DefaultStage, ChainDir: DefaultChain, Runner: ExecRunner{}, Geteuid: os.Geteuid, Stdout: os.Stdout, Stderr: os.Stderr,
+		LockFile: DefaultKeep + "/node.lock", ResultFile: DefaultResult, InflightFile: DefaultInflight,
 	}
 }
 
@@ -141,34 +155,56 @@ func (e Env) Main(ctx context.Context, args []string) int {
 // change nothing, and a half-run that looks like a success is worse than a refusal.
 var ErrNotRoot = errors.New("must run as root")
 
-// Installed reads the highest installed version. A host with none has no install
-// to upgrade.
-func (e Env) Installed() (uint64, error) {
-	b, err := os.ReadFile(e.VersionFile)
-	if err != nil {
-		return 0, errors.New("no installed version found; this host was not installed by node.sh")
-	}
-	s := strings.TrimSpace(string(b))
-	v, err := strconv.ParseUint(s, 10, 64)
-	if err != nil {
-		return 0, errors.New("the installed version file is not a number")
-	}
-	return v, nil
-}
+// errApply marks the failure of apply.sh itself, as opposed to a bundle that did not verify: the first
+// leaves the host possibly half changed, the second changed nothing. The unit reports them apart.
+var errApply = errors.New("the install of the bundle failed; see the messages above")
 
-// Do upgrades to the bundle of version v.
+// errNoBundle is the refusal when the agent has not downloaded the version.
+var errNoBundle = errors.New("no downloaded bundle of that version")
+
+// Do is `ctrlz-node upgrade <version>` by hand: the same install as the unit's, except that node.failed
+// does not stop it (an operator who asks for a version has looked at it), and that it takes the
+// version out of that file when it succeeds.
 func (e Env) Do(ctx context.Context, v uint64) error {
 	if e.Geteuid() != 0 {
 		return ErrNotRoot
 	}
-	installed, err := e.Installed()
+	// The lock first: the unit or a rollback may be finishing, and the running version and the floor
+	// that this run holds the bundle to are what they leave. Read before the lock, a floor that has
+	// just risen would be missed and an older signed bundle would be installed over a newer one.
+	unlock, err := e.lockNode(ctx, false)
 	if err != nil {
 		return err
 	}
-	if v <= installed {
-		return fmt.Errorf("version %d is not above the installed version %d", v, installed)
+	defer unlock()
+	running, err := e.Installed()
+	if err != nil {
+		return err
 	}
+	floor, err := e.Floor()
+	if err != nil {
+		return err
+	}
+	if v <= running {
+		return fmt.Errorf("version %d is not above the installed version %d", v, running)
+	}
+	if err := e.install(ctx, v, floor); err != nil {
+		return err
+	}
+	e.clearFailed(v)
+	// This run ended well and supersedes whatever an earlier run of the unit left: a result that says
+	// this version was rolled back or failed would keep the agent, and so the rollout, stopped on a
+	// version that now runs, and a note of a cut run would be resumed over this install.
+	e.writeResult(Result{Target: v, State: StateOK, At: time.Now().Unix()})
+	e.clearInflight()
+	return nil
+}
 
+// install stages, verifies and installs the downloaded bundle of version v. floor is the highest version
+// ever installed: the verifier holds the manifest to it, and demands a version strictly above it only
+// when v is above it, because after a rollback the version that was rolled back from equals the floor
+// and may be asked for again (the floor itself is verified without --above).
+func (e Env) install(ctx context.Context, v, floor uint64) error {
 	e.sweepStaleStages()
 	stage, err := os.MkdirTemp(e.StageParent, "ctrlz-upgrade-")
 	if err != nil {
@@ -181,16 +217,21 @@ func (e Env) Do(ctx context.Context, v uint64) error {
 
 	src, err := openPlainRoot(e.Bundles, "node", strconv.FormatUint(v, 10))
 	if err != nil {
-		return errors.New("no downloaded bundle of that version")
+		return errNoBundle
 	}
 	defer src.Close()
 
-	if _, err := e.stageBundle(ctx, src, stage, []string{"--installed", strconv.FormatUint(installed, 10), "--above", "--version", strconv.FormatUint(v, 10)}); err != nil {
+	flags := []string{"--installed", strconv.FormatUint(floor, 10)}
+	if v > floor {
+		flags = append(flags, "--above")
+	}
+	flags = append(flags, "--version", strconv.FormatUint(v, 10))
+	if _, err := e.stageBundle(ctx, src, stage, flags); err != nil {
 		return err
 	}
 	apply := filepath.Join(stage, "packaging", "install", "apply.sh")
 	if err := e.Runner.Run(ctx, e.Stdout, e.Stderr, "sh", apply, "upgrade", "--stage", stage, "--version", strconv.FormatUint(v, 10)); err != nil {
-		return errors.New("the install of the bundle failed; see the messages above")
+		return errApply
 	}
 	return nil
 }

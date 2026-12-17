@@ -128,16 +128,41 @@ message Heartbeat {
   repeated NodeFault faults = 18;             // no value twice; a value stays while its condition holds
   XrayUpgradeState xray_upgrade = 19;
   BindError bind_error = 20;
-  // P5 additions (p5-analytics 3.2 item 7). 23 to 27 are P6's and 28 is P7's. Both are
-  // counted since the agent's start, and a node of an earlier build sends neither.
+  // P5 additions (p5-analytics 3.2 item 7). 23 to 27 are P6's and 28 is P7's (node_upgrade, below).
+  // Both are counted since the agent's start, and a node of an earlier build sends neither.
   uint64 spool_bytes = 21;        // bytes of sealed files waiting in the node's spool
   uint64 spool_dropped_rows = 22; // log rows the agent deleted over its spool cap
-  // P6 additions (p6-ops 7.4). A node of an earlier build sends none of them. 28 is P7's.
+  // P6 additions (p6-ops 7.4). A node of an earlier build sends none of them.
   repeated BundleReport bundles = 23;
   uint64 root_version = 24;
   RootZoneReport root_zone = 25;
   bool reboot_required = 26;
   string os_version = 27;
+  // P7 addition (p7-admin-ops 10.3, shared 1.15.0): where the node's last self-upgrade stands. Nil is "not
+  // reported", which a node of an earlier build is; a present message with state UNSPECIFIED is refused.
+  NodeUpgrade node_upgrade = 28;
+}
+
+// NodeUpgradeState is where the root upgrade unit of a node stands on the version the hub asked for
+// (p7-admin-ops 10.3). The hub stores it under node_upgrade of nodes.version_info and reads it to
+// decide when a step of the rolling upgrade has ended. A number above REFUSED is a later shared's: the
+// validator lets it pass and the hub skips and counts the report (wire.KnownNodeUpgradeState, G-XG-32).
+enum NodeUpgradeState {
+  NODE_UPGRADE_STATE_UNSPECIFIED = 0;
+  NODE_UPGRADE_STATE_IDLE = 1;        // no request open and no result to report
+  NODE_UPGRADE_STATE_REQUESTED = 2;   // the agent wrote the request; the root unit has not finished
+  NODE_UPGRADE_STATE_OK = 3;          // the new build passed its 60 s watch and runs
+  NODE_UPGRADE_STATE_ROLLED_BACK = 4; // the new build failed and the kept copy of the old one runs again
+  NODE_UPGRADE_STATE_FAILED = 5;      // the new build stays and failed its watch, or the old one is not allowed back
+  NODE_UPGRADE_STATE_REFUSED = 6;     // the unit refused the request (floor, node.failed, not above the running version)
+}
+
+// NodeUpgrade is the report of that unit. target is the version asked for (0 with IDLE); error is a short
+// printable-ASCII code or message, empty unless the state is ROLLED_BACK, FAILED or REFUSED.
+message NodeUpgrade {
+  uint64 target = 1;
+  NodeUpgradeState state = 2;
+  string error = 3;
 }
 
 // BundleReportState is where one fetch of a signed bundle stands on the node.
@@ -466,8 +491,12 @@ message NodeConfig {
   // empty when the node has none, both set otherwise.
   bytes free_bind_ip = 20;
   bytes free_advertised_ip = 21;
-  // 22 is P7's (node_target_version, p7-admin-ops 10.3). p6-ops 7.4 counted on 20 and 21
+  // 22 is P7's (node_target_version, below). p6-ops 7.4 counted on 20 and 21
   // for these two, which D82 took first, so they follow P7's number.
+  // node_target_version is the version the admin asked this node to run (p7-admin-ops 10.3), 0 for none. The hub
+  // also lists it as the node's wanted_bundles entry of kind NODE, which carries the fetch; this field is the
+  // order to install it. A node of an earlier build drops the field as an unknown one and never upgrades itself.
+  uint64 node_target_version = 22;
   // root_chain is the marshalled Envelopes of the newest 16 root versions from 2 up (p6-ops 4.2).
   repeated bytes root_chain = 23;
   // wanted_bundles replaced xray_fetch_version (p6-ops 7.1); its number 18 is reserved above.

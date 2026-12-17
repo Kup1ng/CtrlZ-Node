@@ -245,13 +245,36 @@ func (m *Manager) Heartbeat(hb *hubv1.Heartbeat) {
 	}
 }
 
+// installed is what runs. For the node it is node.running, which root writes next to the floor in
+// "node" and which falls below it after a rollback (p7-admin-ops 10.3); a host from before that file
+// has the floor alone, and the floor is then what runs.
 func (m *Manager) installed(name string) uint64 {
+	if name == "node" {
+		if v, ok := m.versionFile("node.running"); ok {
+			return v
+		}
+	}
+	v, _ := m.versionFile(name)
+	return v
+}
+
+func (m *Manager) versionFile(name string) (uint64, bool) {
 	b, err := os.ReadFile(filepath.Join(m.cfg.Versions, name))
 	if err != nil {
-		return 0
+		return 0, false
 	}
-	v, _ := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
-	return v
+	v, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+	return v, err == nil
+}
+
+// NodeReady says the node bundle of this version is the wanted one and is on disk, verified: what the
+// upgrade part needs before it writes a request. It is false while the bundle is being fetched, after a
+// failure, and for any version the hub does not want now.
+func (m *Manager) NodeReady(version uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e := m.wanted[signv1.Kind_KIND_NODE]
+	return e != nil && version != 0 && e.version == version && e.state == hubv1.BundleReportState_BUNDLE_REPORT_STATE_READY
 }
 
 // Run works until ctx ends: a pass over the wanted list on each change and when a backoff ends.
@@ -436,6 +459,9 @@ func readManifest(dir string) (*signv1.Manifest, error) {
 func (m *Manager) highest(k signv1.Kind) uint64 {
 	name, _ := KindDir(k)
 	hi := m.installed(name)
+	if f, ok := m.versionFile(name); ok {
+		hi = max(hi, f) // after a rollback the floor is above what runs
+	}
 	for v := range m.held(k) {
 		hi = max(hi, v)
 	}

@@ -112,7 +112,11 @@ func pub(k ed25519.PrivateKey) *signv1.PublicKey {
 
 // newHost makes a host at installed version 3 with a signed bundle of version 4
 // in the agent's download directory.
-func newHost(t *testing.T, signers int) *host {
+func newHost(t *testing.T, signers int) *host { return newHostMin(t, signers, 1) }
+
+// newHostMin is newHost with the min_version the bundle of version 4 carries, which is what a
+// rollback from it is held to.
+func newHostMin(t *testing.T, signers int, minVersion uint64) *host {
 	t.Helper()
 	d := t.TempDir()
 	h := &host{}
@@ -137,7 +141,7 @@ func newHost(t *testing.T, signers int) *host {
 	write(t, filepath.Join(d, "verify"), "VERIFY")
 	write(t, filepath.Join(d, "debs/a_1_all.deb"), string(bundletest.Deb("a", map[string]string{"usr/share/a": "a"})))
 	out := filepath.Join(d, "build")
-	m, err := bundle.Build(bundle.Options{Out: out, Version: 4, MinVersion: 1, CreatedAt: 1, ExpiresAt: exp,
+	m, err := bundle.Build(bundle.Options{Out: out, Version: 4, MinVersion: minVersion, CreatedAt: 1, ExpiresAt: exp,
 		Packaging: filepath.Join(d, "pkg"), NodeBin: filepath.Join(d, "node"), VerifyBin: filepath.Join(d, "verify"), Debs: filepath.Join(d, "debs")})
 	if err != nil {
 		t.Fatal(err)

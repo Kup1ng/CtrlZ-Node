@@ -20,6 +20,7 @@ const usage = `usage: ctrlz-verify list  --root FILE --manifest FILE [--installe
        ctrlz-verify check --root FILE --manifest FILE --dir DIR [--installed N] [--above] [--version N] [--kind node|xray|unbound|os_debs] [--tag vX.Y.Z]
        ctrlz-verify addr ADDRESS...
        ctrlz-verify root  --root FILE --chain DIR
+       ctrlz-verify kept  --dir DIR --version N
 
 list prints the file paths of a manifest that verifies, sizes the signed size and
 path of each ("SIZE PATH"). check also checks every file of DIR against it.
@@ -27,8 +28,11 @@ addr exits 0 when every argument is an address agent.conf can hold.
 root moves the root-owned root.json forward through the envelopes of DIR (the
 agent's keys/roots, files <version>.json) and prints the version held afterwards;
 an envelope that is refused stops the walk, and what was applied before it stays.
+kept checks a root-owned kept copy of an installed node bundle before a rollback installs from it:
+that only root owns and may write it, and that its files match its own manifest. It checks no
+signature, expiry or floor, which passed when the copy was made.
 Exit codes: 0 ok, 2 usage, 10 root, 11 manifest,
-12 freshness or version, 13 files, 14 address, 15 root chain.`
+12 freshness or version, 13 files, 14 address, 15 root chain, 16 kept copy.`
 
 // Main is the command: ctrlz-verify <list|check> flags. It returns the exit code.
 func Main(args []string, stdout, stderr io.Writer) int {
@@ -40,6 +44,9 @@ func Main(args []string, stdout, stderr io.Writer) int {
 func mainWith(args []string, stdout, stderr io.Writer, deny func(*signv1.Root) error) int {
 	if len(args) > 0 && args[0] == "addr" {
 		return addrMain(args[1:], stderr)
+	}
+	if len(args) > 0 && args[0] == "kept" {
+		return keptMain(args[1:], stderr)
 	}
 	if len(args) > 0 && args[0] == "root" {
 		return rootMain(args[1:], stdout, stderr, deny)
@@ -158,6 +165,29 @@ func rootMain(args []string, stdout, stderr io.Writer, deny func(*signv1.Root) e
 		}
 		fmt.Fprintln(stderr, "ctrlz-verify: check failed")
 		return ExitChain
+	}
+	return ExitOK
+}
+
+// keptMain is `ctrlz-verify kept`. It prints nothing on success: the caller reads the exit code.
+func keptMain(args []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("kept", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var o KeptOptions
+	fs.StringVar(&o.Dir, "dir", "", "")
+	fs.Uint64Var(&o.Version, "version", 0, "")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || o.Dir == "" || o.Version == 0 {
+		fmt.Fprintln(stderr, usage)
+		return ExitUsage
+	}
+	if _, err := Kept(o); err != nil {
+		var f *Failure
+		if errors.As(err, &f) {
+			fmt.Fprintf(stderr, "ctrlz-verify: %s\n", f.Error())
+			return f.Code
+		}
+		fmt.Fprintln(stderr, "ctrlz-verify: check failed")
+		return ExitKept
 	}
 	return ExitOK
 }

@@ -364,13 +364,12 @@ func (e DebsEnv) previousSet(installed uint64) (string, error) {
 			return d, nil
 		}
 	}
-	b, err := readNoLink(e.VersionFile, 64)
-	if err == nil && b != nil {
-		if n, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64); err == nil {
-			d := filepath.Join(e.KeepDir, "node", strconv.FormatUint(n, 10))
-			if fi, err := os.Lstat(filepath.Join(d, "debs")); err == nil && fi.IsDir() {
-				return d, nil
-			}
+	// The running version, not the floor: after a rollback the floor is the build that was left, whose kept
+	// copy is gone.
+	if n, err := e.Env.Installed(); err == nil {
+		d := filepath.Join(e.KeepDir, "node", strconv.FormatUint(n, 10))
+		if fi, err := os.Lstat(filepath.Join(d, "debs")); err == nil && fi.IsDir() {
+			return d, nil
 		}
 	}
 	return "", errors.New("no kept set of the Unbound that runs now to go back to; nothing was changed")

@@ -46,6 +46,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/freefacts"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/hubconn"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/nft"
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/nodeupgrade"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/probe"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/rootzone"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
@@ -191,6 +192,7 @@ type Agent struct {
 	// bundles and rz are the P6 parts (bundleparts.go), also listed in cfg.Parts.
 	bundles *bundles.Manager
 	rz      *rootzone.Manager
+	nup     *nodeupgrade.Part
 	al      alert.Alerter
 
 	// dtest is the rate and the waiting set of the Domain Tests handed to dns (domaintest.go);

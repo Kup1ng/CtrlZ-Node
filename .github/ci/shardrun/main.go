@@ -146,6 +146,13 @@ func labBuild(dir string) bool {
 //     is named with the reason it prints and the build it holds in.
 //   - TestInstallInContainer of internal/installtest needs Docker and the image, and runs in the job
 //     "install" with CTRLZ_INSTALL_TEST=1, where this rule is off, so that a skip there fails the job.
+//   - TestLinuxScriptOnADistribution of internal/clientdistro runs the real Linux client script in a systemd
+//     container of a pinned distribution image against a lab. It needs Docker, the image and a root host
+//     setup, so it skips in a shard; with CTRLZ_DISTRO_TEST=1 (the distro job) this rule is off, so that a
+//     skip there fails the job, as with the install test.
+//   - TestVMLab of internal/vmlab (P6 O15) judges the logs of a vmlab run on KVM machines with no route out. It
+//     runs only in the vmlab job (CTRLZ_VMLAB=1, with its log directory); in a shard it skips. The pure judge
+//     tests of the package never skip, so this is the only skip accepted there.
 //   - TestAcceptedCorpusPassesXrayRunTest of internal/xraycorpus needs a real Xray binary (CTRLZ_XRAY_BIN), which a
 //     shard does not fetch. It runs in the job "xray corpus" with the pinned release, which does not go through this
 //     runner and fails on its skip. Only that test, with the reason it prints when the variable is empty.
@@ -162,6 +169,8 @@ func expectedSkips() []skipRule {
 		{pkgs: []string{"CtrlZ-Shared/blob", "CtrlZ-Shared/gtable", "CtrlZ-Shared/wire"}, tests: []string{"TestWriteCorpus"}},
 		{pkgs: []string{"CtrlZ-Shared/vectors"}, tests: []string{"TestGenerate"}},
 		{pkgs: []string{"internal/installtest"}, tests: []string{"TestInstallInContainer"}, unless: "CTRLZ_INSTALL_TEST=1"},
+		{pkgs: []string{"internal/clientdistro"}, tests: []string{"TestLinuxScriptOnADistribution"}, unless: "CTRLZ_DISTRO_TEST=1"},
+		{pkgs: []string{"internal/vmlab"}, tests: []string{"TestVMLab"}, unless: "CTRLZ_VMLAB=1"},
 		{pkgs: []string{"internal/xraycorpus"}, reason: "CTRLZ_XRAY_BIN names no Xray binary", cases: []string{"TestAcceptedCorpusPassesXrayRunTest"}},
 		{pkgs: []string{"internal/policy"}, build: "release", reason: "a lab case, and this is not a lab build", cases: pairLabCases("TestGoldenVectors")},
 		{pkgs: []string{"internal/dns"}, build: "release", reason: "a lab case, and this is not a lab build", cases: pairLabCases("TestGoldenVectorsThroughTheGlue")},

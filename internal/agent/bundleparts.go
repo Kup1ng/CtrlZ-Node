@@ -13,6 +13,7 @@ import (
 	signv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/sign/v1"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/bundles"
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/nodeupgrade"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/rootzone"
 )
 
@@ -53,7 +54,14 @@ func (a *Agent) startBundleParts() {
 		Ready:    a.bundleReady,
 		Alert:    a.al,
 	})
-	a.cfg.Parts = append(slices.Clone(cfg.Parts), a.rz, a.bundles)
+	// The upgrade part decides from the same version files as the bundles part and writes its request
+	// under the same root, so a harness that moves them moves both; empty values keep the production paths.
+	nup := nodeupgrade.Config{Versions: cfg.VersionsDir, Ready: a.bundles.NodeReady}
+	if cfg.Root != "" {
+		nup.RequestDir = filepath.Join(cfg.Root, "upgrade")
+	}
+	a.nup = nodeupgrade.New(nup)
+	a.cfg.Parts = append(slices.Clone(cfg.Parts), a.rz, a.bundles, a.nup)
 }
 
 // bundleReady is the step after the rename of a data bundle (p6-ops 7.2): the geoip pair goes to

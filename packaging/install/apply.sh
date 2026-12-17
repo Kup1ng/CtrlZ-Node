@@ -5,6 +5,15 @@
 #   node.sh                  apply.sh install --stage DIR --version N ...   (first install)
 #   ctrlz-node upgrade       apply.sh upgrade --stage DIR --version N       (root one-shot)
 #
+# and one more, for going back (p7-admin-ops 10.3), run by the root upgrade unit and by
+# `ctrlz-node rollback` from the kept copy of the build that is being left:
+#
+#   apply.sh rollback --stage DIR --version N --leaving M
+#
+# DIR is the kept copy of version N, the one that ran before M. It installs the binaries, the units and
+# the files of that copy and nothing else of it: no package, no account, never root.json or the keys,
+# and never the floor. It writes node.running alone and removes the kept copy of M.
+#
 # Both hand it a root-owned staging directory whose every file matched the signed
 # manifest. The script is in the bundle, so it is itself under the signature, and
 # it is the one place the install steps live: an upgrade is an install that keeps
@@ -131,7 +140,7 @@ trap 'exit 1' HUP INT TERM
 [ $# -ge 1 ] || die 'usage: apply.sh install|upgrade --stage DIR --version N [options]'
 MODE=$1
 shift
-case $MODE in install | upgrade) ;; *) die "unknown mode" ;; esac
+case $MODE in install | upgrade | rollback) ;; *) die "unknown mode" ;; esac
 
 STAGE=
 VERSION=
@@ -148,6 +157,7 @@ FREE_BIND=
 FREE_ADV=
 FREE_OUT=
 PANEL_ADDRS=
+LEAVING=
 
 while [ $# -gt 0 ]; do
 	[ $# -ge 2 ] || die "option $1 needs a value"
@@ -167,6 +177,7 @@ while [ $# -gt 0 ]; do
 	--free-advertised-ip) FREE_ADV=$2 ;;
 	--free-outgoing-ip) FREE_OUT=$2 ;;
 	--panel-addrs) PANEL_ADDRS=$2 ;;
+	--leaving) LEAVING=$2 ;;
 	*) die "unknown option" ;;
 	esac
 	shift 2
@@ -176,6 +187,13 @@ done
 # apt installs a local file only by an absolute path.
 case $STAGE in /*) ;; *) die 'the staging directory must be an absolute path' ;; esac
 case $VERSION in '' | *[!0-9]*) die 'bad version' ;; esac
+if [ "$MODE" = rollback ]; then
+	case $LEAVING in '' | *[!0-9]*) die 'a rollback needs --leaving, the version it leaves' ;; esac
+	[ "$LEAVING" != "$VERSION" ] || die 'a rollback leaves another version than the one it installs'
+	[ -z "$HUB$PIN$ROOT_JSON$NODE_CA$TOKEN_FILE$DNS_BIND$PROXY_BIND$FREE_BIND$PANEL_ADDRS" ] || die 'a rollback takes no identity or address'
+elif [ -n "$LEAVING" ]; then
+	die '--leaving is for a rollback'
+fi
 for f in accounts.conf dirs.conf files.conf; do
 	[ -f "$STAGE/packaging/$f" ] || die "the bundle has no packaging/$f"
 done
@@ -697,6 +715,19 @@ apply_services() {
 	# what dns bound (7.3).
 	# shellcheck disable=SC2086
 	systemctl restart $ENABLED_UNITS || die 'starting the units failed'
+	# The path unit of the node's own upgrade is root's and only starts ctrlz-upgrade.service, which may
+	# be the very process running this script: only the path unit is restarted, so a changed unit file
+	# takes effect, and the service is never stopped. A rollback to a build that never installed the unit
+	# leaves things as they are.
+	if [ -e /etc/systemd/system/ctrlz-upgrade.path ]; then
+		systemctl enable ctrlz-upgrade.path >/dev/null 2>&1 || die 'enabling the upgrade path unit failed'
+		systemctl restart ctrlz-upgrade.path || die 'starting the upgrade path unit failed'
+	fi
+	# Enabled for the resume at boot of a run that was cut; it is never started or restarted here, and
+	# its conditions make a boot with no note of a cut run start nothing.
+	if [ -e /etc/systemd/system/ctrlz-upgrade.service ]; then
+		systemctl enable ctrlz-upgrade.service >/dev/null 2>&1 || die 'enabling the upgrade unit failed'
+	fi
 }
 
 # The root-owned copies of node bundles that `ctrlz-node upgrade` and P7's rollback install from
@@ -708,21 +739,39 @@ KEEP=/var/lib/ctrlz-upgrade/node
 PREV_VERSION=
 
 keep_copy() {
-	if [ -f /etc/ctrlz/versions/node ]; then
-		PREV_VERSION=$(sed -n '1p' /etc/ctrlz/versions/node)
-		case $PREV_VERSION in '' | *[!0-9]*) PREV_VERSION= ;; esac
-	fi
+	# The version that ran before is the running one, which after a rollback is below the floor.
+	for f in /etc/ctrlz/versions/node.running /etc/ctrlz/versions/node; do
+		if [ -f "$f" ]; then
+			PREV_VERSION=$(sed -n '1p' "$f")
+			case $PREV_VERSION in '' | *[!0-9]*) PREV_VERSION= ;; esac
+			break
+		fi
+	done
 	for d in /var/lib/ctrlz-upgrade "$KEEP"; do
 		[ ! -L "$d" ] || die "$d is a symbolic link; refusing to follow it"
 		[ ! -e "$d" ] || [ -d "$d" ] || die "$d is not a directory"
 	done
-	install -d -m 0700 -o root -g root /var/lib/ctrlz-upgrade "$KEEP" || die 'the directory of the kept bundles could not be made'
+	# The directory above is 0710 with group ctrlz, as dirs.conf has it: the agent passes through it to read
+	# result.json (p7-admin-ops 10.3). The kept copies are 0700 and nobody's but root's.
+	install -d -m 0710 -o root -g ctrlz /var/lib/ctrlz-upgrade || die 'the directory of the kept bundles could not be made'
+	install -d -m 0700 -o root -g root "$KEEP" || die 'the directory of the kept bundles could not be made'
 	[ -f "$STAGE/manifest.json" ] || die 'the staging directory holds no manifest to keep'
 	rm -rf "$KEEP/$VERSION.new"
 	mkdir -m 0700 "$KEEP/$VERSION.new" || die 'the copy of the bundle could not be made'
 	cp -a "$STAGE/." "$KEEP/$VERSION.new/" || { rm -rf "$KEEP/$VERSION.new"; die 'the copy of the bundle could not be kept'; }
+	# The script's own scratch in the staging directory is not part of the bundle: ctrlz-verify kept holds a
+	# copy to its manifest and refuses any file the manifest does not list, so a copy that carried
+	# chrony.conf.prev could never be rolled back to.
+	rm -f "$KEEP/$VERSION.new/chrony.conf.prev"
 	rm -rf "$KEEP/$VERSION"
 	mv "$KEEP/$VERSION.new" "$KEEP/$VERSION"
+	# The copy of the build that ran before is the way back, and a copy that a script from before P7 made
+	# still holds the same scratch file (that script copied the whole staging directory and never removed
+	# it), so the first rollback onto it would be refused as not what root installed. The name is this
+	# script's own, and the directory is root's (0700); a link is never followed.
+	if [ -n "$PREV_VERSION" ] && [ "$PREV_VERSION" != "$VERSION" ] && [ -d "$KEEP/$PREV_VERSION" ] && [ ! -L "$KEEP/$PREV_VERSION" ]; then
+		rm -f "$KEEP/$PREV_VERSION/chrony.conf.prev"
+	fi
 }
 
 # prune_copies keeps this version and the one that ran before it, and removes every other name.
@@ -737,20 +786,60 @@ prune_copies() {
 	done
 }
 
+# write_version FILE VERSION: a version file by a rename, so a reader sees the old number or the new one.
+write_version() {
+	printf '%s\n' "$2" >"$1.new"
+	chmod 0644 "$1.new"
+	mv -f "$1.new" "$1"
+}
+
 apply_version() {
-	# Written last, so a failed run leaves the old version and can be run again. The
-	# upgrade reads it to refuse anything not above it, and ctrlz-verify to refuse a
-	# rollback (SC 13).
-	printf '%s\n' "$VERSION" >/etc/ctrlz/versions/node.new
-	chmod 0644 /etc/ctrlz/versions/node.new
-	mv -f /etc/ctrlz/versions/node.new /etc/ctrlz/versions/node
+	# Written last, so a failed run leaves the old version and can be run again. The floor is
+	# written first and the running version after it, so the floor is never below what runs. The
+	# upgrade reads the running one to refuse anything not above it, and ctrlz-verify the floor to
+	# refuse a rollback (SC 13, p7-admin-ops 10.3).
+	write_version /etc/ctrlz/versions/node "$VERSION"
+	write_version /etc/ctrlz/versions/node.running "$VERSION"
 	prune_copies
+}
+
+# apply_rollback_version records that the node runs VERSION again. The floor stays where it is: a
+# build that was rolled back from must not be replaced by an older signed bundle that a later root
+# would still take. The kept copy of the version that was left goes, so that a second rollback finds
+# none, and nothing else is pruned: the copy of VERSION is the one in use.
+apply_rollback_version() {
+	write_version /etc/ctrlz/versions/node.running "$VERSION"
+	[ ! -L "$KEEP/$LEAVING" ] || return 0
+	# The copy leaves its name by one rename and is deleted after that: the unit takes "the copy is gone"
+	# as proof that the rollback finished, and a plain rm -rf cut half way would leave a partial copy that
+	# fails ctrlz-verify kept and turns a finished rollback into FAILED kept_copy. A half-deleted dot name
+	# is removed by prune_copies at the next upgrade.
+	[ -e "$KEEP/$LEAVING" ] || return 0
+	rm -rf "${KEEP:?}/.$LEAVING.gone"
+	mv "$KEEP/$LEAVING" "$KEEP/.$LEAVING.gone"
+	rm -rf "${KEEP:?}/.$LEAVING.gone"
 }
 
 # The order matters: accounts and packages first, with the services still running (a
 # failure there leaves the node as it was); then the services stop and the agent's tree
 # is touched; accounts before the directories that name them, packages
 # before the files that overwrite their conffiles, everything before the services.
+if [ "$MODE" = rollback ]; then
+	# The accounts and packages of the build that is left stay: nothing a later build added is
+	# removed by going back, and nothing is installed from the network or the packages. The kept
+	# copy is the stage, and was checked by ctrlz-verify kept before this ran.
+	quiesce
+	plain_dirs
+	apply_binaries
+	apply_dirs
+	apply_files
+	reset_unbound_conf
+	apply_kernel
+	apply_services
+	apply_rollback_version
+	printf 'ctrlz-install: node bundle %s rollback\n' "$VERSION"
+	exit 0
+fi
 apply_accounts
 apply_packages
 keep_copy

@@ -891,3 +891,57 @@ func TestKindDirectoryIsTightened(t *testing.T) {
 		t.Fatalf("bundles/node: %v %v", st, err)
 	}
 }
+
+// After a rollback the floor ("node") is above what runs ("node.running"). What runs is the installed
+// version: it is reported, and it decides what is fetched; the floor stays the rollback bar for a manifest
+// (p7-admin-ops 10.3).
+func TestNodeRunningVersionIsTheInstalledOne(t *testing.T) {
+	r := newRig(t)
+	must(t, os.WriteFile(filepath.Join(r.vers, "node"), []byte("24\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(r.vers, "node.running"), []byte("22\n"), 0o644))
+	s := spec{kind: kNode, version: 25, files: map[string]string{"bin/ctrlz-node": "NODE"}}
+	r.hub.put(s, r.fx.build(t, s))
+	r.m.Config(want(w(kNode, 25)))
+	if r.m.NodeReady(25) {
+		t.Fatal("ready before anything was fetched")
+	}
+	r.pass()
+	rep := r.report(kNode)
+	if rep.State != hubv1.BundleReportState_BUNDLE_REPORT_STATE_READY || rep.InstalledVersion != 22 {
+		t.Fatalf("report %v: the installed version must be what runs, not the floor", rep)
+	}
+	if !r.m.NodeReady(25) || r.m.NodeReady(24) || r.m.NodeReady(0) {
+		t.Fatal("NodeReady must hold for the wanted version once it is on disk, and for no other")
+	}
+	if len(r.hub.requests()) == 0 {
+		t.Fatal("version 25 is above what runs and must have been fetched")
+	}
+	// A version below the floor is refused even though it is above what runs.
+	r2 := newRig(t)
+	must(t, os.WriteFile(filepath.Join(r2.vers, "node"), []byte("24\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(r2.vers, "node.running"), []byte("22\n"), 0o644))
+	low := spec{kind: kNode, version: 23, files: map[string]string{"bin/ctrlz-node": "NODE"}}
+	r2.hub.put(low, r2.fx.build(t, low))
+	r2.m.Config(want(w(kNode, 23)))
+	r2.pass()
+	if r2.m.NodeReady(23) {
+		t.Fatal("a bundle below the floor was taken")
+	}
+	r2.requireFailed(kNode, CodeNotFresh)
+}
+
+func TestNodeReadyIsFalseForAnotherKindAndAfterAFailure(t *testing.T) {
+	r := newRig(t)
+	s := spec{kind: kXray, version: 4, tag: "v26.11.9", files: map[string]string{"bin/xray": "X"}}
+	r.hub.put(s, r.fx.build(t, s))
+	r.m.Config(want(w(kXray, 4)))
+	r.pass()
+	if r.m.NodeReady(4) {
+		t.Fatal("an Xray bundle is not a node bundle")
+	}
+	r.m.Config(want(w(kNode, 9))) // not on the hub
+	r.pass()
+	if r.m.NodeReady(9) {
+		t.Fatal("ready after a failed fetch")
+	}
+}
