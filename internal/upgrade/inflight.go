@@ -92,6 +92,9 @@ func (e Env) setInflight(f inflight) error {
 	if e.InflightFile == "" {
 		return nil
 	}
+	if e.writeNote != nil {
+		return e.writeNote(e.InflightFile, f.encode())
+	}
 	return (XrayEnv{}).writeAtomic(e.InflightFile, f.encode(), 0o600)
 }
 

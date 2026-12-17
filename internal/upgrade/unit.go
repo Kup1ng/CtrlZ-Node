@@ -459,6 +459,16 @@ func (u UnitEnv) resume(ctx context.Context) (code int, found, stop bool) {
 	if f.Tries >= 2*maxResumes {
 		return u.giveUp(ctx, f, running), true, false
 	}
+	// A cut may have come after the last result and before the note was removed: what was already
+	// reported is not judged a second time, since a second watch can come to another verdict than the one
+	// the panel has seen. This runs before the count is written, so a count that cannot be written
+	// cannot replace a result that was already reported (P7C2N4-r1-1, r1-5).
+	if f.Phase == phaseApply && running == f.To {
+		if code, ok := u.reported(f.To); ok {
+			u.clearInflight()
+			return code, true, false
+		}
+	}
 	f.Tries++
 	if err := u.setInflight(f); err != nil {
 		// The count is the only brake on the loop that the path unit drives. With a count that cannot be
@@ -482,13 +492,7 @@ func (u UnitEnv) resume(ctx context.Context) (code int, found, stop bool) {
 	case phaseApply:
 		switch {
 		case running == f.To:
-			// The cut may have come after the last result and before the note was removed: what was
-			// already reported is not judged a second time, since a second watch can come to another
-			// verdict than the one the panel has seen.
-			if code, ok := u.reported(f.To); ok {
-				u.clearInflight()
-				return code, true, false
-			}
+			// What was already reported was dealt with above, before the count was written.
 			// apply.sh wrote node.running, which it does last: the build is in and was never judged.
 			sv, serr := u.serving()
 			u.writeResult(Result{Target: f.To, State: StateRunning, At: u.now().Unix()})
@@ -531,6 +535,12 @@ func (u UnitEnv) giveUp(ctx context.Context, f inflight, running uint64) int {
 		}
 	}
 	if isDir(u.keptDir(f.To)) && isDir(u.keptDir(f.From)) {
+		// The rollback's note must leave it one resume: apply.sh rollback replaces binaries, units and
+		// files, so a cut inside it that was given up at once would leave a mix of the two builds. The
+		// count 2*maxResumes-1 is past maxResumes, so a failure of this rollback still ends the run, and
+		// one resume after a cut is the most it gets (P7C2N4-r1-4).
+		f.Tries = 2*maxResumes - 1
+		_ = u.setInflight(f)
 		return u.rolledBack(ctx, f.To, f.From, false, ErrInterrupted)
 	}
 	return u.end(f.To, StateFailed, ErrInterrupted)

@@ -512,3 +512,98 @@ func TestUnitGivingUpANoteEndsEvenWhenTheRollbackFails(t *testing.T) {
 		t.Fatal("the note stayed: the path unit would start the unit in a loop")
 	}
 }
+
+// ---- round 1 of the review of P7C2N4
+
+// A note whose rename happened and whose directory sync failed is a valid note: the refusal must take it
+// away, or the path unit starts the unit again for a run that never began (P7C2N4-r1-2).
+func TestUnitRefusalRemovesANoteThatWasLeftByAFailedWrite(t *testing.T) {
+	uh := newUnitHost(t, 1)
+	uh.u.writeNote = func(path string, b []byte) error {
+		if err := os.WriteFile(path, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return errors.New("sync of the directory failed")
+	}
+	uh.request("node 4\n")
+	if uh.run() == 0 {
+		t.Fatal("a run with no note ended well")
+	}
+	uh.wantResult(StateRefused, ErrNoNote, 4)
+	if _, ok := uh.u.readInflight(); ok {
+		t.Fatal("the note that the failed write left stayed")
+	}
+	if uh.applied("upgrade") != 0 {
+		t.Fatal("the host was changed with no note to finish the run from")
+	}
+}
+
+// A count that cannot be written must not turn a result that was already reported into a failure
+// (P7C2N4-r1-1, r1-5).
+func TestUnitResumeKeepsAReportedResultWhenTheCountCannotBeWritten(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		res  Result
+		code int
+	}{
+		{"ok", Result{Target: 4, State: StateOK, At: 1}, 0},
+		{"soa", Result{Target: 4, State: StateFailed, Error: ErrSOA, At: 1}, 1},
+		{"agent", Result{Target: 4, State: StateFailed, Error: ErrAgent, At: 1}, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			uh := newUnitHost(t, 1)
+			write(t, uh.u.VersionFile, "4\n")
+			write(t, uh.u.runningFile(), "4\n")
+			uh.u.writeResult(c.res)
+			if err := uh.u.setInflight(inflight{Phase: phaseApply, From: 3, To: 4}); err != nil {
+				t.Fatal(err)
+			}
+			uh.u.writeNote = func(string, []byte) error { return errors.New("read-only") }
+			if got := uh.run(); got != c.code {
+				t.Fatalf("exit %d, want %d", got, c.code)
+			}
+			if uh.result() != c.res {
+				t.Fatalf("the reported result was replaced: %+v", uh.result())
+			}
+			if _, ok := uh.u.readInflight(); ok {
+				t.Fatal("the note stayed")
+			}
+		})
+	}
+}
+
+// The rollback that giving up starts keeps one resume for a cut inside it, and a failure of it still
+// ends the run (P7C2N4-r1-4).
+func TestUnitGivingUpANoteLeavesItsRollbackOneResume(t *testing.T) {
+	uh := newUnitHost(t, 1)
+	write(t, uh.u.VersionFile, "4\n")
+	write(t, uh.u.runningFile(), "4\n")
+	var during inflight
+	uh.ur.onRollback = func() { during, _ = uh.u.readInflight() }
+	if err := uh.u.setInflight(inflight{Phase: phaseApply, From: 3, To: 4, Tries: 2 * maxResumes}); err != nil {
+		t.Fatal(err)
+	}
+	if code := uh.run(); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	if during.Phase != phaseRollback || during.Tries >= 2*maxResumes {
+		t.Fatalf("the note of the rollback was %+v: a cut inside it would be given up at once", during)
+	}
+}
+
+// ...so a rollback that was cut is run again once, and not given up.
+func TestUnitResumeRunsACutRollbackThatGivingUpStarted(t *testing.T) {
+	uh := newUnitHost(t, 1)
+	write(t, uh.u.VersionFile, "4\n")
+	write(t, uh.u.runningFile(), "4\n")
+	if err := uh.u.setInflight(inflight{Phase: phaseRollback, From: 4, To: 3, Word: ErrInterrupted, Tries: 2*maxResumes - 1}); err != nil {
+		t.Fatal(err)
+	}
+	if code := uh.run(); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	uh.wantResult(StateRolledBack, ErrInterrupted, 4)
+	if uh.applied("rollback") != 1 {
+		t.Fatal("the cut rollback was not run again")
+	}
+}

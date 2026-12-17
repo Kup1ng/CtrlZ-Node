@@ -104,6 +104,10 @@ type Env struct {
 	Geteuid  func() int
 	Stdout   io.Writer
 	Stderr   io.Writer
+
+	// writeNote replaces the write of the note of a run. Only a test sets it: the failure that matters
+	// (the rename happened and the sync of the directory did not) cannot be made on a real disk.
+	writeNote func(path string, b []byte) error
 }
 
 // Default is the production environment.

@@ -23,6 +23,8 @@ type unitRunner struct {
 	rolled   []call
 	// rollbackErr makes apply.sh rollback die before it writes node.running.
 	rollbackErr error
+	// onRollback sees the host at the moment apply.sh rollback starts.
+	onRollback func()
 }
 
 func (r *unitRunner) Run(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) error {
@@ -40,6 +42,9 @@ func (r *unitRunner) Run(ctx context.Context, stdout, stderr io.Writer, name str
 		r.fakeRunner.calls = append(r.fakeRunner.calls, call{name, args})
 		r.rolled = append(r.rolled, call{name, args})
 		r.fakeRunner.mu.Unlock()
+		if r.onRollback != nil {
+			r.onRollback()
+		}
 		if r.rollbackErr != nil {
 			return r.rollbackErr
 		}

@@ -803,7 +803,14 @@ apply_version() {
 apply_rollback_version() {
 	write_version /etc/ctrlz/versions/node.running "$VERSION"
 	[ ! -L "$KEEP/$LEAVING" ] || return 0
-	rm -rf "${KEEP:?}/$LEAVING"
+	# The copy leaves its name by one rename and is deleted after that: the unit takes "the copy is gone"
+	# as proof that the rollback finished, and a plain rm -rf cut half way would leave a partial copy that
+	# fails ctrlz-verify kept and turns a finished rollback into FAILED kept_copy. A half-deleted dot name
+	# is removed by prune_copies at the next upgrade.
+	[ -e "$KEEP/$LEAVING" ] || return 0
+	rm -rf "${KEEP:?}/.$LEAVING.gone"
+	mv "$KEEP/$LEAVING" "$KEEP/.$LEAVING.gone"
+	rm -rf "${KEEP:?}/.$LEAVING.gone"
 }
 
 # The order matters: accounts and packages first, with the services still running (a
