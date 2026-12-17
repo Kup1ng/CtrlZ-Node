@@ -149,7 +149,9 @@ func labBuild(dir string) bool {
 //   - TestLinuxScriptOnADistribution of internal/clientdistro runs the real Linux client script in a systemd
 //     container of a pinned distribution image against a lab. It needs Docker, the image and a root host
 //     setup, so it skips in a shard; with CTRLZ_DISTRO_TEST=1 (the distro job) this rule is off, so that a
-//     skip there fails the job, as with the install test.
+//     skip there fails the job, as with the install test. TestInstallCheckOnADistribution of the same package (lane
+//     LABIMG, wave 20) runs ctrlz-host install --check and server.sh in containers of Ubuntu 22.04 and 26.04 and proves
+//     the refusal with no change on disk; it needs Docker and the same switch, so the same rule holds it.
 //   - TestVMLab of internal/vmlab (P6 O15) judges the logs of a vmlab run on KVM machines with no route out. It
 //     runs only in the vmlab job (CTRLZ_VMLAB=1, with its log directory); in a shard it skips. The pure judge
 //     tests of the package never skip, so this is the only skip accepted there.
@@ -169,7 +171,7 @@ func expectedSkips() []skipRule {
 		{pkgs: []string{"CtrlZ-Shared/blob", "CtrlZ-Shared/gtable", "CtrlZ-Shared/wire"}, tests: []string{"TestWriteCorpus"}},
 		{pkgs: []string{"CtrlZ-Shared/vectors"}, tests: []string{"TestGenerate"}},
 		{pkgs: []string{"internal/installtest"}, tests: []string{"TestInstallInContainer"}, unless: "CTRLZ_INSTALL_TEST=1"},
-		{pkgs: []string{"internal/clientdistro"}, tests: []string{"TestLinuxScriptOnADistribution"}, unless: "CTRLZ_DISTRO_TEST=1"},
+		{pkgs: []string{"internal/clientdistro"}, tests: []string{"TestLinuxScriptOnADistribution", "TestInstallCheckOnADistribution"}, unless: "CTRLZ_DISTRO_TEST=1"},
 		{pkgs: []string{"internal/vmlab"}, tests: []string{"TestVMLab"}, unless: "CTRLZ_VMLAB=1"},
 		{pkgs: []string{"internal/xraycorpus"}, reason: "CTRLZ_XRAY_BIN names no Xray binary", cases: []string{"TestAcceptedCorpusPassesXrayRunTest"}},
 		{pkgs: []string{"internal/policy"}, build: "release", reason: "a lab case, and this is not a lab build", cases: pairLabCases("TestGoldenVectors")},

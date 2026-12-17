@@ -50,6 +50,11 @@ func (r Reply) OK() bool { return r.Kind == KindOK }
 // Querier asks the node and any plain resolver.
 type Querier struct{ c *Config }
 
+// NewQuerier is for a tool outside this package (cmd/ctrlz-probe) that asks one question with
+// the same DoQ and DoH3 clients the field run uses, so there is one QUIC client to keep up to
+// date and not two.
+func NewQuerier(c *Config) *Querier { return &Querier{c} }
+
 // Session is an open connection to a node that answers questions one after another.
 // The failover run keeps one open to see when a dead node is noticed.
 type Session interface {
