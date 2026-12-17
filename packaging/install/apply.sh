@@ -765,6 +765,13 @@ keep_copy() {
 	rm -f "$KEEP/$VERSION.new/chrony.conf.prev"
 	rm -rf "$KEEP/$VERSION"
 	mv "$KEEP/$VERSION.new" "$KEEP/$VERSION"
+	# The copy of the build that ran before is the way back, and a copy that a script from before P7 made
+	# still holds the same scratch file (that script copied the whole staging directory and never removed
+	# it), so the first rollback onto it would be refused as not what root installed. The name is this
+	# script's own, and the directory is root's (0700); a link is never followed.
+	if [ -n "$PREV_VERSION" ] && [ "$PREV_VERSION" != "$VERSION" ] && [ -d "$KEEP/$PREV_VERSION" ] && [ ! -L "$KEEP/$PREV_VERSION" ]; then
+		rm -f "$KEEP/$PREV_VERSION/chrony.conf.prev"
+	fi
 }
 
 # prune_copies keeps this version and the one that ran before it, and removes every other name.

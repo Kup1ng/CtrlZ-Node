@@ -1549,9 +1549,14 @@ sc_unit_verdicts() {
 sc_unit_manual_rollback() {
 	unit_host
 	stage_bundle 4 1.20.0-1
+	# The copy of 3 as an apply.sh from before P7 left it: the scratch file of the staging directory is in it.
+	# The upgrade that makes 3 the way back must clean it, or the first rollback is refused as kept_copy.
+	echo old >/var/lib/ctrlz-upgrade/node/3/chrony.conf.prev
 	ask 4
 	"$W/bin/upgradeshim" unit >/tmp/out 2>&1 || fail 'the upgrade'
 	node4=$(cat /usr/local/bin/ctrlz-node)
+	[ ! -e /var/lib/ctrlz-upgrade/node/3/chrony.conf.prev ] || fail "the upgrade left the scratch file of an old apply.sh in the copy that is the way back"
+	/usr/local/sbin/ctrlz-verify kept --dir /var/lib/ctrlz-upgrade/node/3 --version 3 >/dev/null 2>&1 || fail "ctrlz-verify kept refused the copy of 3 that an old apply.sh made"
 
 	# A kept copy that was changed after it was kept is not installed.
 	cp -p /var/lib/ctrlz-upgrade/node/3/bin/ctrlz-node /tmp/node3.kept
