@@ -40,14 +40,24 @@ func TestSystemctlShowParsesWhatTheWatchNeeds(t *testing.T) {
 // soaServer answers the SOA of its zone over UDP and TCP on one port, and what it is told to otherwise.
 func soaServer(t *testing.T, rcode int, withSOA bool) string {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln, err := net.Listen("tcp", pc.LocalAddr().String())
-	if err != nil {
-		_ = pc.Close()
-		t.Skipf("the TCP twin of the UDP port is taken: %v", err)
+	// The kernel picks a free UDP port, and the TCP port of the same number may belong to another test of the run: try another pair rather
+	// than skip, because the shard runner fails an unexpected skip (Node main run 50447176041 went red on exactly that).
+	var pc net.PacketConn
+	var ln net.Listener
+	for try := 0; ; try++ {
+		p, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, err := net.Listen("tcp", p.LocalAddr().String())
+		if err == nil {
+			pc, ln = p, l
+			break
+		}
+		_ = p.Close()
+		if try == 49 {
+			t.Fatalf("no UDP port with a free TCP twin in 50 tries: %v", err)
+		}
 	}
 	h := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
