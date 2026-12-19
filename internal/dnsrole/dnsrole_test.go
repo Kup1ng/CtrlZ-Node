@@ -84,6 +84,14 @@ func rid(i int) string { return strings.Repeat("a", 25) + string(rune('a'+i)) }
 
 func zoneKey(t *testing.T, sans ...string) *sock.ZoneKey {
 	t.Helper()
+	k, _ := zoneKeyCA(t, sans...)
+	return k
+}
+
+// zoneKeyCA is zoneKey that also returns a pool holding the CA of the leaf, which is all a
+// client set up for the zone has installed.
+func zoneKeyCA(t *testing.T, sans ...string) (*sock.ZoneKey, *x509.CertPool) {
+	t.Helper()
 	ca, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	ctmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "ca"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
 	cder, _ := x509.CreateCertificate(rand.Reader, ctmpl, ctmpl, &ca.PublicKey, ca)
@@ -92,7 +100,9 @@ func zoneKey(t *testing.T, sans ...string) *sock.ZoneKey {
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: sans[0]}, DNSNames: sans, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	der, _ := x509.CreateCertificate(rand.Reader, tmpl, cc, &k.PublicKey, ca)
 	kder, _ := x509.MarshalPKCS8PrivateKey(k)
-	return &sock.ZoneKey{SANs: sans, ChainPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), Key: kder, NotAfter: time.Now().Add(time.Hour).Unix()}
+	pool := x509.NewCertPool()
+	pool.AddCert(cc)
+	return &sock.ZoneKey{SANs: sans, ChainPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), Key: kder, NotAfter: time.Now().Add(time.Hour).Unix()}, pool
 }
 
 func TestFreePathIsOffWhileTheLinkIsDown(t *testing.T) {

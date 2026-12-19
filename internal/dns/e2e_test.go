@@ -388,6 +388,9 @@ type dohCall struct {
 	authority string
 	method    string
 	hdr       http.Header
+	// state, when set, receives the TLS state of the connection the request used
+	// (the peer's leaf), so a test can check which certificate a name was given.
+	state *tls.ConnectionState
 }
 
 // doh sends m and returns the HTTP status, the DNS reply (nil when the status is
@@ -424,6 +427,9 @@ func (e *e2e) doh(c dohCall, m *dns.Msg) (int, *dns.Msg, http.Header, error) {
 		return 0, nil, nil, err
 	}
 	defer resp.Body.Close()
+	if c.state != nil && resp.TLS != nil {
+		*c.state = *resp.TLS
+	}
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != 200 {
 		return resp.StatusCode, nil, resp.Header, nil

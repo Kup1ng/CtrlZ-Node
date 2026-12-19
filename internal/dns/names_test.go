@@ -241,6 +241,15 @@ func TestTwoZones(t *testing.T) {
 	w := newWorld(t)
 	other := names.MustString("dns.other.test")
 	w.h.SetSettings(NewSettings(append(w.settings.zones, other), w.settings.panel, w.settings.selfIP, false))
+	// The original zone is not displaced by the second: its names, its apex and its
+	// verify names answer as before, with the apex answered by its own SOA.
+	orig := qopt{t: listen.DoT, sni: testZone}
+	wantA(t, "name in the original zone", w.call(orig, rid(epA)+"."+testZone, dns.TypeA), "8.8.8.8")
+	wantA(t, "verify in the original zone", w.call(orig, newLabel(t)+".verify."+testZone, dns.TypeA), selfDNSIP)
+	if r := w.call(orig, testZone, dns.TypeSOA); len(r.Msg.Answer) != 1 || r.Msg.Answer[0].Header().Name != testZone+"." {
+		t.Fatalf("original apex: %v", r.Msg)
+	}
+	wantA(t, "doh authority in the original zone", w.call(qopt{t: listen.DoH, http: dohInfo("/"+tok(epB), rid(epB)+"."+testZone)}, "www.example.com", dns.TypeA), "192.0.2.20")
 	apex := qopt{t: listen.DoT, sni: "dns.other.test"}
 	wantA(t, "name in the second zone", w.call(apex, rid(epA)+".dns.other.test", dns.TypeA), "8.8.8.8")
 	r := w.call(apex, "dns.other.test", dns.TypeSOA)
