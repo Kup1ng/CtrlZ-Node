@@ -493,8 +493,14 @@ var ErrNoCertificate = errors.New("dnsrole: no zone certificate")
 // An SNI that is a HostResolver name whose RIDHash the image does not know gets
 // (nil, nil), which crypto/tls turns into the unrecognized_name alert on TCP and
 // on QUIC; every other name completes the handshake. A name inside a zone gets
-// that zone's certificate, anything else the first one the node holds, so apex,
-// malformed and out-of-zone names still complete (R7).
+// the certificate whose SANs name that zone, anything else the first one the node
+// holds, so apex, malformed and out-of-zone names still complete (R7).
+//
+// The zone is the longest one the name lies below (identity.HostZone), never the
+// first key that happens to fit. Two nested zones can only come from a row written
+// before the 9.2 rule, but then the outer wildcard does not cover a name two
+// labels deeper, so the leaf of the inner zone must win whatever order the keys
+// were loaded or renewed in (setZoneKey appends a renewed key at the end).
 func (e *Env) GetCertificate(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	sni := h.ServerName
 	zs := e.Zones()
@@ -512,11 +518,10 @@ func (e *Env) GetCertificate(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	if keys == nil || len(*keys) == 0 {
 		return nil, ErrNoCertificate
 	}
-	lower := strings.ToLower(strings.TrimSuffix(sni, "."))
-	for _, k := range *keys {
-		for _, z := range zs {
-			zn := z.String()
-			if (lower == zn || strings.HasSuffix(lower, "."+zn)) && coversZone(k.sans, zn) {
+	if zone, ok := identity.HostZone(sni, zs); ok {
+		zn := zone.String()
+		for _, k := range *keys {
+			if coversZone(k.sans, zn) {
 				return k.cert, nil
 			}
 		}

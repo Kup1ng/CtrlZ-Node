@@ -69,8 +69,10 @@ type unitHost struct {
 	tick   int
 	states map[string]func(tick int) UnitState
 	soa    func(network string) error
-	sv     Serving
-	now    time.Time
+	// soaZone, when set, replaces soa and is told the zone each try asks for.
+	soaZone func(network, zone string) error
+	sv      Serving
+	now     time.Time
 }
 
 func goodUnit(pid int) func(int) UnitState {
@@ -103,7 +105,7 @@ func newUnitHost(t *testing.T, minVersion uint64) *unitHost {
 		t.Fatal(err)
 	}
 	copyDirForTest(t, h.src, filepath.Join(uh.keep, "node", "4"))
-	uh.sv = Serving{Zone: "ctrlz.test", DNS: mustAddr("127.0.0.1")}
+	uh.sv = Serving{Zones: []string{"ctrlz.test"}, DNS: mustAddr("127.0.0.1")}
 	uh.states = map[string]func(int) UnitState{
 		"ctrlz-dns.service": goodUnit(100), "ctrlz-unbound.service": goodUnit(101),
 		"ctrlz-unbound-free.service": goodUnit(102), "ctrlz-agent.service": goodUnit(200),
@@ -123,9 +125,14 @@ func newUnitHost(t *testing.T, minVersion uint64) *unitHost {
 			return f(uh.tick), nil
 		},
 		RunsNew: func(int) bool { return true },
-		SOA:     func(_ context.Context, network, _, _ string) error { return uh.soa(network) },
-		Sleep:   func(time.Duration) { uh.tick++ },
-		Now:     func() time.Time { return uh.now },
+		SOA: func(_ context.Context, network, _, zone string) error {
+			if uh.soaZone != nil {
+				return uh.soaZone(network, zone)
+			}
+			return uh.soa(network)
+		},
+		Sleep: func(time.Duration) { uh.tick++ },
+		Now:   func() time.Time { return uh.now },
 	}
 	return uh
 }
@@ -608,7 +615,7 @@ func TestUnitSOAMissingKeepsTheBuild(t *testing.T) {
 
 func TestUnitSOANeedsTheZone(t *testing.T) {
 	uh := newUnitHost(t, 1)
-	uh.sv.Zone = ""
+	uh.sv.Zones = nil
 	uh.request("node 4\n")
 	uh.run()
 	uh.wantResult(StateFailed, ErrSOA, 4)
@@ -808,3 +815,46 @@ func TestParseRequestAndItsFormatAgree(t *testing.T) {
 }
 
 func mustAddr(s string) netip.Addr { return netip.MustParseAddr(s) }
+
+// T345F D1: during a domain change the stored NodeConfig lists the retired zone too, sorted and
+// unmarked, so the old zone is the first entry for half of all changes. The post-upgrade check needs a
+// zone dns serves, not the current one: it asks every zone, and a network passes on the first that
+// answers. Before the fix only zones[0] was asked, so a node whose dns already dropped the old zone
+// reported FAILED soa on a healthy upgrade.
+func TestCheckSOAAsksEveryZoneWithTheOldSortingFirst(t *testing.T) {
+	const oldZone, newZone = "dns.example.ir", "dns.zulu.ir"
+	for name, zs := range map[string][]string{"old first": {oldZone, newZone}, "new first": {newZone, oldZone}} {
+		t.Run(name, func(t *testing.T) {
+			// A stub that answers only the new zone passes.
+			uh := newUnitHost(t, 1)
+			uh.sv.Zones = zs
+			asked := map[string]bool{}
+			uh.soaZone = func(_, z string) error {
+				asked[z] = true
+				if z == newZone {
+					return nil
+				}
+				return errors.New("no answer")
+			}
+			uh.request("node 4\n")
+			uh.run()
+			uh.wantResult(StateOK, "", 4)
+			if !asked[newZone] {
+				t.Fatalf("the new zone was never asked: %v", asked)
+			}
+		})
+		t.Run(name+" none", func(t *testing.T) {
+			// One that answers none gives FAILED soa and keeps the build.
+			uh := newUnitHost(t, 1)
+			uh.sv.Zones = zs
+			asked := map[string]bool{}
+			uh.soaZone = func(_, z string) error { asked[z] = true; return errors.New("no answer") }
+			uh.request("node 4\n")
+			uh.run()
+			uh.wantResult(StateFailed, ErrSOA, 4)
+			if !asked[oldZone] || !asked[newZone] || uh.applied("rollback") != 0 {
+				t.Fatalf("asked %v, rollback %d", asked, uh.applied("rollback"))
+			}
+		})
+	}
+}

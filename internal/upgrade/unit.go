@@ -647,12 +647,20 @@ func (u UnitEnv) watch(ctx context.Context, sv Serving) ([]Sample, error) {
 	return out, nil
 }
 
-// checkSOA asks for the SOA of the zone on DNS_IP over UDP and over TCP; one answer of each is enough, and
+// checkSOA asks for the SOA of the zones on DNS_IP over UDP and over TCP; one answer of each is enough, and
 // each gets three tries a second apart, because the listeners may still be binding when the units were
-// seen running. A failure here keeps the new build and reports FAILED: a network decides it, and nothing a
-// network decides rolls a build back.
+// seen running. A try asks every zone and a network passes on the first zone that answers: during a
+// domain change the list holds the retired zone too and says which is which nowhere, and the check needs
+// a zone dns serves, not the current one. A failure here keeps the new build and reports FAILED: a
+// network decides it, and nothing a network decides rolls a build back.
 func (u UnitEnv) checkSOA(ctx context.Context, sv Serving) error {
-	if sv.Zone == "" || !sv.DNS.IsValid() {
+	var zones []string
+	for _, z := range sv.Zones {
+		if z != "" {
+			zones = append(zones, z)
+		}
+	}
+	if len(zones) == 0 || !sv.DNS.IsValid() {
 		return errors.New("no zone to ask for")
 	}
 	port := u.DNSPort
@@ -666,7 +674,12 @@ func (u UnitEnv) checkSOA(ctx context.Context, sv Serving) error {
 	for _, network := range []string{"udp", "tcp"} {
 		var last error
 		for try := 0; try < 3; try++ {
-			if last = probe(ctx, network, hostPort(sv.DNS, port), sv.Zone); last == nil {
+			for _, z := range zones {
+				if last = probe(ctx, network, hostPort(sv.DNS, port), z); last == nil {
+					break
+				}
+			}
+			if last == nil {
 				break
 			}
 			u.sleep(time.Second)

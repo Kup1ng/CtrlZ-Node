@@ -77,7 +77,7 @@ func soaReply(q *dns.Msg) *dns.Msg {
 	m.SetReply(q)
 	m.Authoritative = true
 	m.Answer = []dns.RR{&dns.SOA{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 30},
-		Ns: "ns1." + dns.Fqdn(zoneName), Mbox: "hostmaster." + dns.Fqdn(zoneName), Serial: 7, Refresh: 3600, Retry: 600, Expire: 86400, Minttl: 30}}
+		Ns: "ns1." + q.Question[0].Name, Mbox: "hostmaster." + q.Question[0].Name, Serial: 7, Refresh: 3600, Retry: 600, Expire: 86400, Minttl: 30}}
 	return m
 }
 
@@ -105,9 +105,15 @@ func listenInRange(t *testing.T) (net.Listener, int) {
 
 const goodBody = `{"seen":false,"n":"00112233445566778899aabbccddeeff","rid_tag":"00112233445566778899aabbccddeeff","client_tag":"00112233445566778899aabbccddeeff","proto_tag":"00112233445566778899aabbccddeeff"}`
 
-func startNode(t *testing.T, cert tls.Certificate) *node {
+func startNode(t *testing.T, cert tls.Certificate, dohCert ...tls.Certificate) *node {
 	t.Helper()
 	n := &node{cert: cert}
+	// The DoH server presents dohCert when one is given, so a test can hold the two parts
+	// of a peer on different zones' leaves.
+	dohCerts := []tls.Certificate{cert}
+	if len(dohCert) > 0 {
+		dohCerts = dohCert
+	}
 	n.dohHandler = func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v" {
 			http.NotFound(w, r)
@@ -159,7 +165,7 @@ func startNode(t *testing.T, cert tls.Certificate) *node {
 		}
 	}()
 	n.srv = &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { n.dohHandler(w, r) }),
-		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"h2", "http/1.1"}}, ErrorLog: log.New(io.Discard, "", 0)}
+		TLSConfig: &tls.Config{Certificates: dohCerts, NextProtos: []string{"h2", "http/1.1"}}, ErrorLog: log.New(io.Discard, "", 0)}
 	go func() { _ = n.srv.Serve(tls.NewListener(dohL, n.srv.TLSConfig)) }()
 	t.Cleanup(func() {
 		for _, l := range n.lns {
@@ -172,8 +178,8 @@ func startNode(t *testing.T, cert tls.Certificate) *node {
 
 func prober(p *pki, n *node, mut ...func(*Config)) *Prober {
 	cfg := Config{
-		Zone:    func() string { return zoneName },
-		Roots:   func() *x509.CertPool { return p.caPEM },
+		Zones:   func() []string { return []string{zoneName} },
+		Roots:   func(string) *x509.CertPool { return p.caPEM },
 		DoTPort: n.dotPort, DoHPort: n.dohPort,
 		Timeout: 2 * time.Second,
 	}
@@ -329,7 +335,7 @@ func TestCertificateChecks(t *testing.T) {
 	}
 	// A dead address fails inside the timeout.
 	start := time.Now()
-	dead := New(Config{Zone: func() string { return zoneName }, Roots: func() *x509.CertPool { return p.caPEM }, DoTPort: 1, DoHPort: 1, Timeout: 500 * time.Millisecond})
+	dead := New(Config{Zones: func() []string { return []string{zoneName} }, Roots: func(string) *x509.CertPool { return p.caPEM }, DoTPort: 1, DoHPort: 1, Timeout: 500 * time.Millisecond})
 	if dead.Probe(context.Background(), loop) || time.Since(start) > 3*time.Second {
 		t.Error("dead address")
 	}
@@ -447,7 +453,7 @@ func TestRoundWithNoZoneRecordsNothing(t *testing.T) {
 	clk := time.Unix(1_000_000, 0)
 	now := func() time.Time { mu.Lock(); defer mu.Unlock(); return clk }
 	adv := func(d time.Duration) { mu.Lock(); clk = clk.Add(d); mu.Unlock() }
-	pr := prober(p, n, func(c *Config) { c.Now = now; c.Zone = func() string { return "" } })
+	pr := prober(p, n, func(c *Config) { c.Now = now; c.Zones = func() []string { return nil } })
 	id := zone.NodeID{1}
 	pr.SetTargets([]Target{{ID: id, Addr: loop}})
 	for i := 0; i < 30; i++ { // 150 s: past the 3 rounds and the 90 s of PeerDown

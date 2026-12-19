@@ -20,14 +20,21 @@ import (
 // answer of the zone (8a.3).
 const zoneSOATTL = 30
 
-// zoneFor finds which zone of the settings a name is in, or at.
+// zoneFor finds which zone of the settings a name is in, or at: the longest one,
+// as identity.HostZone does. Two nested zones can only come from a row written
+// before the 9.2 rule, but the answer must not depend on the order of s.zones, or
+// the SOA, the NODATA and the role names would change owner with a config reload.
 func (s *Settings) zoneFor(n names.Name) (names.Name, bool) {
+	var best names.Name
+	found := false
 	for _, z := range s.zones {
 		if n.Labels() >= z.Labels() && string(n.SuffixWire(z.Labels())) == string(z.Wire()) {
-			return z, true
+			if !found || z.Labels() > best.Labels() {
+				best, found = z, true
+			}
 		}
 	}
-	return names.Name{}, false
+	return best, found
 }
 
 func soaRR(zn names.Name, ttl uint32) dns.RR {

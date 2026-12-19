@@ -218,6 +218,9 @@ func FuzzParseHost(f *testing.F) {
 	f.Add("verify.dns.example.com", "x")
 	f.Add("_acme-challenge.verify.dns.example.com", "x")
 	f.Add("DNS.EXAMPLE.COM.:53", "x")
+	f.Add(rid+".dns.x.dns.example.com", "x")
+	f.Add("ns1.dns.x.dns.example.com", "x")
+	f.Add(rid+".y.dns.example.com", "x")
 	f.Add("", "")
 	f.Fuzz(func(t *testing.T, host, _ string) {
 		h := ParseHost(host, zones())
@@ -228,6 +231,10 @@ func FuzzParseHost(f *testing.F) {
 		}
 		if h.Kind == HostVerify && !ValidVerifyLabel(h.Label) {
 			t.Fatalf("%+v", h)
+		}
+		// The order of zones never matters (T-345), for a nested pair as for a single one.
+		if a, b := ParseHost(host, nestedPair(true)), ParseHost(host, nestedPair(false)); a != b {
+			t.Fatalf("%q parses to %+v with the inner zone first and %+v with it last", host, a, b)
 		}
 	})
 }
@@ -307,6 +314,85 @@ func TestAccountHash(t *testing.T) {
 	for _, n := range []int{0, 15, 17, 32} {
 		if AccountHash(make([]byte, n)) != nil {
 			t.Errorf("an id of %d bytes got a hash", n)
+		}
+	}
+}
+
+// nestedPair is the two zones that only a row written before the 9.2 rule can hold together, in the order a caller gives them.
+func nestedPair(innerFirst bool) []names.Name {
+	in, out := names.MustString("dns.x.dns.example.com"), names.MustString("dns.example.com")
+	if innerFirst {
+		return []names.Name{in, out}
+	}
+	return []names.Name{out, in}
+}
+
+// T-345 (D3): HostZone is the longest zone a host equals or lies below, whatever the order of the list. The old ParseHost stopped at the first
+// zone whose suffix matched, so the outer zone owned a name of the inner one when it came first.
+func TestHostZoneIsTheLongestZone(t *testing.T) {
+	const inner, outer = "dns.x.dns.example.com", "dns.example.com"
+	for _, innerFirst := range []bool{true, false} {
+		z := nestedPair(innerFirst)
+		for in, want := range map[string]string{
+			inner:                        inner,
+			"DNS.X.DNS.EXAMPLE.COM.:853": inner, // the normalization of ParseHost
+			rid + "." + inner:            inner,
+			"ns1." + inner:               inner,
+			outer:                        outer,
+			rid + "." + outer:            outer,
+			"y." + outer:                 outer,
+			"dns.xdns.example.com":       "",    // a look-alike is in neither
+			"dns.y.dns.example.com":      outer, // a sibling of the inner zone is under the outer one only
+			"evil" + inner:               outer, // not under the inner zone, but a name of the outer one
+			"example.com":                "",
+			"":                           "",
+			"verify." + outer:            outer,
+			"a.b.c." + inner:             inner,
+			"dns.example.com.evil.org":   "",
+			"x." + inner + ".evil.org":   "",
+			"dns.x.dns.example.com.:":    "", // a bare colon is no port: out of both
+		} {
+			got, ok := HostZone(in, z)
+			if want == "" {
+				if ok {
+					t.Errorf("innerFirst=%v %q: zone %v, want none", innerFirst, in, got.String())
+				}
+				continue
+			}
+			if !ok || got.String() != want {
+				t.Errorf("innerFirst=%v %q: zone %q (%v), want %q", innerFirst, in, got.String(), ok, want)
+			}
+		}
+	}
+	if _, ok := HostZone("dns.example.com", nil); ok {
+		t.Error("no zones, a zone was found")
+	}
+}
+
+// T-345 (D2/D3): ParseHost of a nested pair gives the same answer in both orders. The old code answered malformed for a name of the inner
+// zone when the outer zone came first (the outer zone matched, left held a dot), so the unknown-resolver refusal never ran.
+func TestParseHostNestedZonesInBothOrders(t *testing.T) {
+	const inner, outer = "dns.x.dns.example.com", "dns.example.com"
+	cases := []struct {
+		in   string
+		want Host
+	}{
+		{inner, Host{Kind: HostApex}},
+		{outer, Host{Kind: HostApex}},
+		{"ns1." + inner, Host{Kind: HostReserved, Name: "ns1"}},
+		{rid + ".verify." + inner, Host{Kind: HostVerify, Label: rid}},
+		{rid + "." + inner, Host{Kind: HostResolver, RID: rid}},
+		{rid + "-c1." + inner, Host{Kind: HostResolver, RID: rid, Client: "c1"}},
+		{rid + "." + outer, Host{Kind: HostResolver, RID: rid}},
+		{rid + ".y." + outer, Host{Kind: HostMalformed}},
+		{"a." + rid + "." + inner, Host{Kind: HostMalformed}},
+	}
+	for _, innerFirst := range []bool{true, false} {
+		z := nestedPair(innerFirst)
+		for _, c := range cases {
+			if got := ParseHost(c.in, z); got != c.want {
+				t.Errorf("innerFirst=%v %q: got %+v want %+v", innerFirst, c.in, got, c.want)
+			}
 		}
 	}
 }

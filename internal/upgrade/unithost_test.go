@@ -5,9 +5,15 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"testing"
 
 	"github.com/miekg/dns"
+
+	commonv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/common/v1"
+	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
+
+	"github.com/Kup1ng/CtrlZ-Node/internal/store/nodecfg"
 )
 
 type showRunner struct {
@@ -111,7 +117,37 @@ func TestServingFromDiskPlainOnlyHasNoZone(t *testing.T) {
 	conf := d + "/agent.conf"
 	write(t, conf, "hub=hub.example\ndns_bind_ip=10.0.0.5\ndns_advertised_ip=203.0.113.5\nproxy_bind_ip=10.0.0.6\nproxy_advertised_ip=203.0.113.6\n")
 	s, err := servingFromDisk(d+"/config", conf)
-	if err != nil || s.Zone != "" || s.DNS.String() != "10.0.0.5" || s.Free {
+	if err != nil || len(s.Zones) != 0 || s.DNS.String() != "10.0.0.5" || s.Free {
 		t.Fatalf("%+v %v", s, err)
+	}
+}
+
+// A NodeConfig with two zones gives both to the check, in the order the file holds them: the file is
+// sorted and marks no current zone, so neither is "the" zone (T345F, D1).
+func TestServingFromDiskReturnsBothZones(t *testing.T) {
+	for name, zs := range map[string][]string{
+		"old first": {"dns.example.ir", "dns.zulu.ir"},
+		"new first": {"dns.zulu.ir", "dns.example.ir"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := t.TempDir()
+			cfgDir := d + "/config"
+			if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			conf := d + "/agent.conf"
+			write(t, conf, "hub=hub.example\ndns_bind_ip=10.0.0.5\ndns_advertised_ip=203.0.113.5\nproxy_bind_ip=10.0.0.6\nproxy_advertised_ip=203.0.113.6\n")
+			c := &hubv1.NodeConfig{
+				Version: 1, DnsBindIp: []byte{10, 0, 0, 5}, DnsAdvertisedIp: []byte{8, 8, 8, 8}, ProxyBindIp: []byte{10, 0, 0, 5}, ProxyAdvertisedIp: []byte{8, 8, 8, 8},
+				Zones: zs, PanelHostnames: []string{"panel.example"}, Mode: commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE,
+			}
+			if err := nodecfg.New(cfgDir, nil).Save(c); err != nil {
+				t.Fatal(err)
+			}
+			s, err := servingFromDisk(cfgDir, conf)
+			if err != nil || len(s.Zones) != 2 || s.Zones[0] != zs[0] || s.Zones[1] != zs[1] {
+				t.Fatalf("%+v %v", s, err)
+			}
+		})
 	}
 }

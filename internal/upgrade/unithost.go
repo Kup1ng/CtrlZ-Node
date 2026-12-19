@@ -35,12 +35,15 @@ func (s UnitState) failedByItself() bool {
 	return s.Active == "failed" || (s.Result != "" && s.Result != "success") || s.NRestarts > 0
 }
 
-// Serving is what the judgement needs to know of the node: the zone it answers, the address dns binds
+// Serving is what the judgement needs to know of the node: the zones it answers, the address dns binds
 // and whether the node has the third (free) address, which is what starts the second Unbound.
 type Serving struct {
-	Zone string
-	DNS  netip.Addr
-	Free bool
+	// Zones are every live zone of the stored NodeConfig, one or two during a domain change. NodeConfig
+	// does not mark the current zone and its list is sorted, so the first entry is the retired one for
+	// half of all changes; the check needs a zone dns serves, not the current one, so it asks all of them.
+	Zones []string
+	DNS   netip.Addr
+	Free  bool
 }
 
 // servingFromDisk reads the stored NodeConfig the way dns and the agent do (nodecfg.LoadServing), so the
@@ -64,9 +67,7 @@ func servingFromDisk(configDir, agentConf string) (Serving, error) {
 		return Serving{DNS: s.PlainBind}, nil
 	}
 	out := Serving{Free: len(s.Config.FreeBindIp) > 0}
-	if len(s.Config.Zones) > 0 {
-		out.Zone = s.Config.Zones[0]
-	}
+	out.Zones = append([]string(nil), s.Config.Zones...)
 	if ip, ok := netip.AddrFromSlice(s.Config.DnsBindIp); ok {
 		out.DNS = ip.Unmap()
 	}

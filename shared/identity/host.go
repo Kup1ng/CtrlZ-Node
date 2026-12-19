@@ -58,8 +58,43 @@ func reservedName(s string) bool {
 	return false
 }
 
+// HostZone says which of zones a host belongs to: the longest zone the host equals or lies below. The host is normalized as ParseHost
+// does (lower case, one port, one trailing dot), and false means it is in none of them.
+//
+// Why the longest and never the first. Two zones where one lies under the other (dns.example.com and dns.x.dns.example.com) can only come
+// from a row written before the 9.2 rule that refuses a nested dns_zone, or restored, or written by SQL; but a name under the inner zone also
+// ends with the outer one, and the answer must not depend on the order a list happens to be in. The inner zone is the more specific
+// owner, as a longest-suffix match is everywhere else in DNS, so every choice of a zone for a name (the parse, the certificate a node
+// presents, the SOA owner) takes it.
+func HostZone(host string, zones []names.Name) (names.Name, bool) {
+	z, _, ok := hostZone(normalizeHost(host), zones)
+	return z, ok
+}
+
+func normalizeHost(host string) string {
+	host = lowerASCII(host)
+	host = stripPort(host)
+	return strings.TrimSuffix(host, ".")
+}
+
+// hostZone is HostZone for a host already normalized, with the zone's text too.
+func hostZone(host string, zones []names.Name) (zone names.Name, text string, ok bool) {
+	for i := range zones {
+		z := zones[i].String()
+		if host != z && !strings.HasSuffix(host, "."+z) {
+			continue
+		}
+		// Any two zones a host lies below are one under the other, so the longer text is the one with more labels.
+		if !ok || len(z) > len(text) {
+			zone, text, ok = zones[i], z, true
+		}
+	}
+	return zone, text, ok
+}
+
 // ParseHost classifies an SNI, an :authority value or a qname inside the zone.
-// zones holds one zone, or two during a domain change.
+// zones holds one zone, or two during a domain change. The order of zones never matters: the host is judged under the longest zone it
+// lies below (HostZone), so a nested pair, which only a row written before the 9.2 rule can hold, parses the same in either order.
 //
 // The port is stripped first and then one trailing dot, so a fully qualified
 // host with a port, "x.zone.:443", is in the zone: curl and browsers send an
@@ -67,31 +102,16 @@ func reservedName(s string) bool {
 // (review L1-F11). The order matters only for malformed input: "x.zone:443."
 // has its port after the dot is removed, so it stays out of the zone.
 func ParseHost(host string, zones []names.Name) Host {
-	host = lowerASCII(host)
-	host = stripPort(host)
-	host = strings.TrimSuffix(host, ".")
+	host = normalizeHost(host)
 
-	var zone string
-	var left string
-	var apex bool
-	for i := range zones {
-		z := zones[i].String()
-		if host == z {
-			zone, apex = z, true
-			break
-		}
-		if strings.HasSuffix(host, "."+z) {
-			zone = z
-			left = host[:len(host)-len(z)-1]
-			break
-		}
-	}
-	if zone == "" {
+	_, zone, ok := hostZone(host, zones)
+	if !ok {
 		return Host{Kind: HostOutOfZone}
 	}
-	if apex {
+	if host == zone {
 		return Host{Kind: HostApex}
 	}
+	left := host[:len(host)-len(zone)-1]
 	if label, ok := strings.CutSuffix(left, ".verify"); ok && ValidVerifyLabel(label) {
 		return Host{Kind: HostVerify, Label: label}
 	}

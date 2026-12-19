@@ -67,14 +67,23 @@ func DefaultSOA(zoneName string) SOANames {
 
 // Config is what a Prober needs.
 type Config struct {
-	// Zone is the live zone to probe through. It may change (a domain change), so it
-	// is a function.
-	Zone func() string
+	// Zones are the live zones to probe through: one, or two during a domain change
+	// window. They may change, so this is a function. The list has no current-zone
+	// marker and its order means nothing (NodeConfig.zones is sorted), so a round
+	// passes through any one of them (SC 8a.4, the zone of a round). Probing only
+	// zones[0] would judge a peer on the retired zone through the window, and at its
+	// end on a zone the peer no longer serves.
+	Zones func() []string
 	// SOA overrides DefaultSOA.
 	SOA func(zone string) SOANames
-	// Roots returns the CA pool the zone certificate must chain to, or nil for the
-	// system's public roots (public-CA mode).
-	Roots func() *x509.CertPool
+	// Roots returns the CA pool the certificate of one zone must chain to, or nil for
+	// the system's public roots (public-CA mode). It takes the zone because during a
+	// window the two zones can hold different bundles, or differ in CA mode: one pool
+	// for both would fail the zone whose bundle it lacks. The agent gives a zone the
+	// roots of its own bundle; nil for a zone whose bundle is a public chain; the zone
+	// CA of the window for a zone with no bundle yet while another live zone is
+	// private. An empty pool trusts nothing and fails that zone only.
+	Roots func(zone string) *x509.CertPool
 
 	DoTPort, DoHPort int // 853 and 443
 	// ProxyPort is the port of the proxy probe (443): a TCP connect to proxy_ip, which
@@ -193,7 +202,7 @@ func (p *Prober) Round(ctx context.Context) {
 	// With no live zone known yet (a new node, or the Plain-only fallback) nothing is
 	// probed for DNS, so nothing is recorded. A failure here would report every peer
 	// known and down, where 8a.4 says the state stays unknown.
-	dnsKnown := p.cfg.Zone() != ""
+	dnsKnown := len(p.cfg.Zones()) > 0
 	var wg sync.WaitGroup
 	for _, t := range targets {
 		if dnsKnown {
@@ -243,19 +252,39 @@ func (p *Prober) ProxyProbe(ctx context.Context, addr netip.Addr) bool {
 	return true
 }
 
-// Probe is one round against one address: DoT and DoH in parallel, both must pass.
+// Probe is one round against one address: DoT and DoH in parallel, both must pass
+// for the same zone. With two live zones every zone runs its two parts at once, so
+// a dead zone costs no more than the round's timeout, and the round passes when one
+// zone passes: during a window the peer holds the certificate of the zone it was
+// changed to only after the next trust pass, and drops the old one at the end, and
+// either must not make a healthy peer look down. Each zone's parts validate the
+// chain and the exact SNI, so the check is as strong as with one zone.
 func (p *Prober) Probe(ctx context.Context, addr netip.Addr) bool {
-	z := p.cfg.Zone()
-	if z == "" {
+	zs := p.cfg.Zones()
+	if len(zs) == 0 {
 		return false
 	}
-	var dotOK, dohOK bool
+	res := make([]bool, len(zs))
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); dotOK = p.dot(ctx, addr, z) == nil }()
-	go func() { defer wg.Done(); dohOK = p.doh(ctx, addr, z) == nil }()
+	for i, z := range zs {
+		if z == "" {
+			continue
+		}
+		var dotOK, dohOK bool
+		var inner sync.WaitGroup
+		inner.Add(2)
+		go func() { defer inner.Done(); dotOK = p.dot(ctx, addr, z) == nil }()
+		go func() { defer inner.Done(); dohOK = p.doh(ctx, addr, z) == nil }()
+		wg.Add(1)
+		go func() { defer wg.Done(); inner.Wait(); res[i] = dotOK && dohOK }()
+	}
 	wg.Wait()
-	return dotOK && dohOK
+	for _, ok := range res {
+		if ok {
+			return true
+		}
+	}
+	return false
 }
 
 // PeerView is the probe state of every target, for Heartbeat.peer_view: an entry
@@ -300,10 +329,10 @@ func (p *Prober) dial(ctx context.Context, addr netip.Addr, port int) (net.Conn,
 	return d.DialContext(ctx, "tcp", ap)
 }
 
-func (p *Prober) tlsConfig(name string, protos ...string) *tls.Config {
+func (p *Prober) tlsConfig(zone, name string, protos ...string) *tls.Config {
 	var roots *x509.CertPool
 	if p.cfg.Roots != nil {
-		roots = p.cfg.Roots()
+		roots = p.cfg.Roots(zone)
 	}
 	// ServerName makes crypto/tls check the exact name; RootCAs nil is the system
 	// pool. Nothing here relaxes either check.
@@ -326,7 +355,7 @@ func (p *Prober) dot(ctx context.Context, addr netip.Addr, zoneName string) erro
 	if err != nil {
 		return err
 	}
-	conn := tls.Client(raw, p.tlsConfig("ns1."+strings.TrimSuffix(z, "."), "dot"))
+	conn := tls.Client(raw, p.tlsConfig(zoneName, "ns1."+strings.TrimSuffix(z, "."), "dot"))
 	defer conn.Close()
 	if dl, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
@@ -453,7 +482,7 @@ func (p *Prober) doh(ctx context.Context, addr netip.Addr, zoneName string) erro
 		Proxy:             nil,
 		DisableKeepAlives: true,
 		ForceAttemptHTTP2: true,
-		TLSClientConfig:   p.tlsConfig(host, "h2", "http/1.1"),
+		TLSClientConfig:   p.tlsConfig(zoneName, host, "h2", "http/1.1"),
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return p.dial(ctx, addr, p.cfg.DoHPort)
 		},

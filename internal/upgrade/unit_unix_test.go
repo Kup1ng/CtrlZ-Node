@@ -113,7 +113,7 @@ func TestServingFromDiskDoesNotFollowOrWaitOnTheAgentsFiles(t *testing.T) {
 			select {
 			case s := <-done:
 				// Neither file is a NodeConfig: the node is judged as one that serves plain only.
-				if s.DNS.String() != "10.0.0.5" || s.Zone != "" {
+				if s.DNS.String() != "10.0.0.5" || len(s.Zones) != 0 {
 					t.Fatalf("%+v", s)
 				}
 			case <-time.After(20 * time.Second):

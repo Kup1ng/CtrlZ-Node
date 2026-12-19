@@ -188,71 +188,7 @@ func twoZones(t *testing.T, oldZ, newZ string, cfgNewFirst bool) {
 func TestRealListenersPresentEachZonesLeafDuringATransition(t *testing.T) {
 	const oldZ, newZ = "dns.example.net", "dns.new.example"
 	e, pools := twoZoneEnv(t, oldZ, newZ, false)
-	set, err := limits.NewSet(limits.Default())
-	if err != nil {
-		t.Fatal(err)
-	}
-	// freePorts probes and then releases its ports, so another package's test can take
-	// one before Start binds it. Retry with fresh ports and fail after that: a skip
-	// here would turn the only real-provider-on-real-listeners proof into a silent pass.
-	var (
-		srv     *listen.Server
-		b, c    int
-		lastErr error
-	)
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	for attempt := 0; attempt < 5 && srv == nil; attempt++ {
-		var a int
-		a, b, c = freePorts(t) // skips only when the range has no three free ports
-		cfg := freeBase(a)
-		cfg.Ports = listen.Ports{DNS: uint16(a), TLS: uint16(b), HTTPS: uint16(c)}
-		cfg.Bind = netip.MustParseAddr("127.0.0.1")
-		cfg.Transports = []listen.Transport{listen.DoT, listen.DoQ, listen.DoH, listen.DoH3}
-		cfg.Limits = set
-		cfg.GetCertificate = e.GetCertificate
-		srv, lastErr = listen.Start(ctx, cfg)
-	}
-	if srv == nil {
-		t.Fatalf("the real listeners did not start after 5 attempts: %v", lastErr)
-	}
-	t.Cleanup(srv.Close)
-
-	// handshake dials one transport with the CA pool of a client set up for some zone
-	// and returns the leaf the node presented.
-	handshake := func(tr listen.Transport, sni string, pool *x509.CertPool) (*x509.Certificate, error) {
-		conf := &tls.Config{RootCAs: pool, ServerName: sni, MinVersion: tls.VersionTLS12}
-		switch tr {
-		case listen.DoT, listen.DoH:
-			port := b
-			if tr == listen.DoH {
-				port, conf.NextProtos = c, []string{"h2"}
-			}
-			conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", "127.0.0.1:"+strconv.Itoa(port), conf)
-			if err != nil {
-				return nil, err
-			}
-			defer conn.Close()
-			return conn.ConnectionState().PeerCertificates[0], nil
-		}
-		port, alpn := b, "doq"
-		if tr == listen.DoH3 {
-			port, alpn = c, "h3"
-		}
-		conf.NextProtos = []string{alpn}
-		dctx, dcancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer dcancel()
-		qc, err := quic.DialAddr(dctx, "127.0.0.1:"+strconv.Itoa(port), conf, nil)
-		if err != nil {
-			return nil, err
-		}
-		defer qc.CloseWithError(0, "")
-		return qc.ConnectionState().TLS.PeerCertificates[0], nil
-	}
-	refused := func(err error) bool {
-		var qerr *quic.TransportError
-		return err != nil && (strings.Contains(err.Error(), "unrecognized name") || (errors.As(err, &qerr) && qerr.ErrorCode == 0x100+112))
-	}
+	handshake, refused := realListeners(t, e)
 	for _, tr := range []listen.Transport{listen.DoT, listen.DoQ, listen.DoH, listen.DoH3} {
 		for _, z := range []string{oldZ, newZ} {
 			other := newZ
@@ -289,4 +225,77 @@ func sameSet(a, b []string) bool {
 	sort.Strings(a)
 	sort.Strings(b)
 	return reflect.DeepEqual(a, b)
+}
+
+// realListeners starts the product listeners on loopback with the product certificate provider of
+// e, and returns a handshake that dials one transport with the CA pool of a client set up for some
+// zone and gives the leaf the node presented, and a test for the unrecognized_name refusal.
+func realListeners(t *testing.T, e *Env) (handshake func(tr listen.Transport, sni string, pool *x509.CertPool) (*x509.Certificate, error), refused func(error) bool) {
+	t.Helper()
+	set, err := limits.NewSet(limits.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// freePorts probes and then releases its ports, so another package's test can take
+	// one before Start binds it. Retry with fresh ports and fail after that: a skip
+	// here would turn the only real-provider-on-real-listeners proof into a silent pass.
+	var (
+		srv     *listen.Server
+		b, c    int
+		lastErr error
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	for attempt := 0; attempt < 5 && srv == nil; attempt++ {
+		var a int
+		a, b, c = freePorts(t) // skips only when the range has no three free ports
+		cfg := freeBase(a)
+		cfg.Ports = listen.Ports{DNS: uint16(a), TLS: uint16(b), HTTPS: uint16(c)}
+		cfg.Bind = netip.MustParseAddr("127.0.0.1")
+		cfg.Transports = []listen.Transport{listen.DoT, listen.DoQ, listen.DoH, listen.DoH3}
+		cfg.Limits = set
+		cfg.GetCertificate = e.GetCertificate
+		srv, lastErr = listen.Start(ctx, cfg)
+	}
+	if srv == nil {
+		t.Fatalf("the real listeners did not start after 5 attempts: %v", lastErr)
+	}
+	t.Cleanup(srv.Close)
+
+	// handshake dials one transport with the CA pool of a client set up for some zone
+	// and returns the leaf the node presented.
+	handshake = func(tr listen.Transport, sni string, pool *x509.CertPool) (*x509.Certificate, error) {
+		conf := &tls.Config{RootCAs: pool, ServerName: sni, MinVersion: tls.VersionTLS12}
+		switch tr {
+		case listen.DoT, listen.DoH:
+			port := b
+			if tr == listen.DoH {
+				port, conf.NextProtos = c, []string{"h2"}
+			}
+			conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", "127.0.0.1:"+strconv.Itoa(port), conf)
+			if err != nil {
+				return nil, err
+			}
+			defer conn.Close()
+			return conn.ConnectionState().PeerCertificates[0], nil
+		}
+		port, alpn := b, "doq"
+		if tr == listen.DoH3 {
+			port, alpn = c, "h3"
+		}
+		conf.NextProtos = []string{alpn}
+		dctx, dcancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer dcancel()
+		qc, err := quic.DialAddr(dctx, "127.0.0.1:"+strconv.Itoa(port), conf, nil)
+		if err != nil {
+			return nil, err
+		}
+		defer qc.CloseWithError(0, "")
+		return qc.ConnectionState().TLS.PeerCertificates[0], nil
+	}
+	refused = func(err error) bool {
+		var qerr *quic.TransportError
+		return err != nil && (strings.Contains(err.Error(), "unrecognized name") || (errors.As(err, &qerr) && qerr.ErrorCode == 0x100+112))
+	}
+	return handshake, refused
 }

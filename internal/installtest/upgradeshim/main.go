@@ -39,7 +39,7 @@ func unitEnv() upgrade.UnitEnv {
 	u.Watch, u.ServedWithin = 5, 3
 	u.Sleep = func(time.Duration) {}
 	u.Serving = func() (upgrade.Serving, error) {
-		return upgrade.Serving{Zone: "ctrlz.test", DNS: netip.MustParseAddr("10.0.0.5"), Free: exists("free")}, nil
+		return upgrade.Serving{Zones: []string{"ctrlz.test"}, DNS: netip.MustParseAddr("10.0.0.5"), Free: exists("free")}, nil
 	}
 	u.Units = func(_ context.Context, unit string) (upgrade.UnitState, error) {
 		pid, ok := pids[unit]

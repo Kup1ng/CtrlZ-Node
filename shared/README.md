@@ -31,7 +31,7 @@ or two paths that differ only by case is an error.
 | Package | What it is |
 |---|---|
 | `names` | Canonical wire names, label offsets, SipHash-2-4, suffix walk, user input (IDNA) |
-| `identity` | Host and DoH path grammar, tokens, slug, identity hashes, proof code |
+| `identity` | Host and DoH path grammar (`ParseHost`, `HostZone`: the longest zone of a name, never the first), tokens, slug, identity hashes, proof code |
 | `rules` | Rule token grammar, `rule_key`, Upload Folder merge |
 | `blob` | CZPB profile blob: builder, `Open` with every bounds check, reader |
 | `gtable` | CZGT global tables for filters, services, categories and the never-proxied list (kind 4); `Builder`, and `WriteKeys` and `WriteCategories`, which stream the same bytes from hashed keys |
@@ -85,7 +85,7 @@ or two paths that differ only by case is an error.
 | Package | What it is |
 |---|---|
 | `names` | Canonical wire names, label offsets, SipHash-2-4, suffix walk, user input (IDNA) |
-| `identity` | Host and DoH path grammar, tokens, slug, identity hashes, proof code |
+| `identity` | Host and DoH path grammar (`ParseHost`, `HostZone`: the longest zone of a name, never the first), tokens, slug, identity hashes, proof code |
 | `rules` | Rule token grammar, `rule_key`, Upload Folder merge |
 | `blob` | CZPB profile blob: builder, `Open` with every bounds check, reader |
 | `gtable` | CZGT global tables for filters, services, categories and the never-proxied list (kind 4); `Builder`, and `WriteKeys` and `WriteCategories`, which stream the same bytes from hashed keys |
@@ -180,6 +180,14 @@ decides otherwise, and each is covered by a vector or a test.
 - **`ParseHost` order.** The port is stripped first, then one trailing dot, so
   `x.zone.:443` (an FQDN authority, which curl and browsers send unchanged) is
   in the zone. `x.zone:443.` is not.
+- **`ParseHost` zone choice (shared 1.16.0, T-345).** A host is judged under the
+  longest zone it equals or lies below (`identity.HostZone`), so the order of
+  `zones` never matters. Nested zones (`dns.example.com` and
+  `dns.x.dns.example.com`) cannot be made by the panel since the 9.2 rule, but
+  a row from before it, a restore or SQL can hold them; the first-match rule
+  gave a name of the inner zone `malformed` when the outer came first, and the
+  node picked a certificate by key order. No wire change: a 1.15 hub and a 1.16
+  node (or the reverse) work together, and only a nested row parses differently.
 - **Rule country codes** are checked for shape (two letters), not against an
   ISO table.
 - **Glob labels** must be ASCII: the Punycode of a fragment is not a fragment of

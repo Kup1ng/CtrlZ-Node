@@ -430,12 +430,10 @@ func New(cfg Config) (*Agent, error) {
 	a.zoneKeys, _ = a.zk.LoadAll()
 
 	a.probe = probe.New(probe.Config{
-		Zone: func() string {
-			if z := a.zones(); len(z) > 0 {
-				return z[0]
-			}
-			return ""
-		},
+		// Every live zone, never zones[0]: the list is sorted, not marked, so the first
+		// one is the retired zone for half of all domain changes. A copy, because the
+		// config's slice is shared with its readers.
+		Zones: func() []string { return append([]string(nil), a.zones()...) },
 		Roots: a.probeRoots,
 		Now:   cfg.Now, Every: cfg.ProbeEvery, Timeout: cfg.ProbeTimeout, Dial: cfg.ProbeDial,
 		DoTPort: cfg.ProbePorts[0], DoHPort: cfg.ProbePorts[1],
@@ -564,30 +562,56 @@ func (a *Agent) Run(ctx context.Context) error {
 	return nil
 }
 
-// probeRoots is the CA pool the probes trust: the roots of the stored bundle of
-// the zone being probed in private-CA mode, and nil (the system's public roots)
-// when that zone has none, which is public-CA mode. Only that zone's bundle counts:
-// the root of another zone's private CA (a placeholder zone, one on its way out)
-// must not make every probe of a public-CA zone fail its chain.
-func (a *Agent) probeRoots() *x509.CertPool {
-	zs := a.zones()
-	if len(zs) == 0 {
-		return nil
-	}
+// probeRoots is the CA pool the probe of one zone trusts. Three states of the probed
+// zone are told apart, because the two zones of a window can differ in certificate
+// mode on a healthy system (the hub decides the mode per zone: an uploaded or ACME
+// wildcard that covers a zone gives it a public chain, every other zone gets a leaf of
+// the zone CA; a domain change leaves the old zone public and the new zone private
+// until the new order succeeds):
+//
+//   - the zone's own bundle holds a private-CA root: that pool;
+//   - the zone's own bundle holds no self-signed root, a public chain: nil, the
+//     system's public roots, whatever the other zones hold. Failing it closed would
+//     make a peer that serves a valid public leaf read as down, and a node cut off
+//     from the hub would be failed over while it serves;
+//   - the zone has no bundle: the private-CA roots of the other live zones. One zone
+//     CA covers both zones of a window, so a peer whose new leaf has arrived passes,
+//     while an arbitrary publicly trusted certificate is still refused: the zone is
+//     the start of a window in private-CA mode, and the system roots would let an
+//     on-path party make a dead peer read as up. With no such root the node is in
+//     public-CA mode: nil. Until the trust pass has reissued the old zone's bundle, the
+//     lent root is the zone CA from before the window and permits only the old zone, so
+//     a peer's new-zone leaf fails its name constraints for those seconds: that zone
+//     fails closed and the round passes through the old zone (T345F-SEC-R5-3).
+//
+// A "private-CA root" is the hub's name-constrained zone CA (zonekeys.Cert.Roots), not any
+// self-signed certificate in the chain: a public chain uploaded with its own root is public.
+//
+// Only the probed zone's bundle counts for the first two states, and the zone is the
+// one being probed, not the first of the sorted list: at the start of a window the new
+// zone may sort first and have no bundle yet, which would send the old zone's leaf to
+// the wrong pool and fail every probe.
+func (a *Agent) probeRoots(zone string) *x509.CertPool {
+	live := a.zones()
 	a.mu.Lock()
-	var certs []*zonekeys.Cert
+	var own, others []*zonekeys.Cert
 	for _, c := range a.zoneKeys {
-		if zonekeys.Live(c.SANs, zs[:1]) {
-			certs = append(certs, c)
+		switch {
+		case zonekeys.Live(c.SANs, []string{zone}):
+			own = append(own, c)
+		case len(c.Roots) > 0 && zonekeys.Live(c.SANs, live):
+			others = append(others, c)
 		}
 	}
 	a.mu.Unlock()
-	if len(certs) == 0 {
+	if len(own) > 0 {
+		if pool := zonekeys.CARoots(own); len(pool.Subjects()) > 0 { //nolint:staticcheck // only the count is wanted
+			return pool
+		}
 		return nil
 	}
-	pool := zonekeys.CARoots(certs)
-	if len(pool.Subjects()) == 0 { //nolint:staticcheck // only the count is wanted
-		return nil
+	if len(others) > 0 {
+		return zonekeys.CARoots(others)
 	}
-	return pool
+	return nil
 }

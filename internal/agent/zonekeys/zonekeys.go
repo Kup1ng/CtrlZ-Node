@@ -54,8 +54,10 @@ type Cert struct {
 	ChainPEM []byte
 	KeyDER   []byte // PKCS#8
 	NotAfter int64
-	// Roots are the self-signed certificates of the chain, which the probes trust in
-	// private-CA mode.
+	// Roots are the self-signed certificates of the chain that have the shape of the
+	// hub's zone CA (zoneCA), which the probes trust in private-CA mode. A chain of a
+	// public CA has none, even when its upload carries the self-signed root: that root
+	// is not ours to pin (T345F-SEC-R5-1).
 	Roots []*x509.Certificate
 }
 
@@ -133,11 +135,49 @@ func (s *Store) open(cb *hubv1.CertBundle, checkZones bool) (*Cert, error) {
 	}
 	c := &Cert{SANs: sans, ChainPEM: cb.ChainPem, KeyDER: keyDER, NotAfter: leaf.NotAfter.Unix()}
 	for _, x := range chain {
-		if x.IsCA && x.CheckSignatureFrom(x) == nil {
+		if zoneCA(x, sans) {
 			c.Roots = append(c.Roots, x)
 		}
 	}
 	return c, nil
+}
+
+// zoneCA says whether x is the zone CA the hub issues for the bundle's zone
+// (hubpki.IssueZoneCA): self-signed, a CA, with critical permitted-DNS-domain
+// constraints that name the zone. Being self-signed is not enough. A public chain
+// can end in its self-signed root (a Sectigo or an AddTrust bundle is uploaded in
+// full). Panels before T345F sent such a chain on unchanged, and a node cannot
+// know which panel built what it was sent; taking that root for the zone CA would
+// make the probes trust only it, so every peer would read as down once it expires,
+// and a zone with no bundle beside it would trust that one public CA. A public root
+// carries no name constraint for the zone, so the shape separates the two. The
+// panel's stripping of roots (certcheck.withoutRoots) is a separate line that
+// protects nodes from before T345F, which pin every self-signed CA; this rule is
+// the one that holds here, and neither makes the other redundant.
+// sans are the names of the leaf; the zone is the one without a wildcard.
+func zoneCA(x *x509.Certificate, sans []string) bool {
+	if !x.IsCA || !x.PermittedDNSDomainsCritical || x.CheckSignatureFrom(x) != nil {
+		return false
+	}
+	zone := ""
+	for _, n := range sans {
+		if strings.HasPrefix(n, "*.") {
+			continue
+		}
+		if zone != "" {
+			return false // not the three names of one zone
+		}
+		zone = strings.TrimSuffix(strings.ToLower(n), ".")
+	}
+	if zone == "" {
+		return false
+	}
+	for _, d := range x.PermittedDNSDomains {
+		if strings.TrimSuffix(strings.ToLower(d), ".") == zone {
+			return true
+		}
+	}
+	return false
 }
 
 // Unseal opens the HPKE seal of a CertBundle's wrapped_key with the node's key and

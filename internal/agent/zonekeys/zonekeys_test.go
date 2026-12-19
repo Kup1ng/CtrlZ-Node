@@ -10,6 +10,9 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -35,7 +38,9 @@ func newFixture(t *testing.T) *fixture {
 	f.nodeKey, _ = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	f.caKey, _ = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "zone CA"}, NotBefore: f.now.Add(-time.Hour),
-		NotAfter: f.now.Add(24 * time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+		NotAfter: f.now.Add(24 * time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+		// the shape of the hub's zone CA: the probes pin only a root that names the zone (zoneCA)
+		PermittedDNSDomainsCritical: true, PermittedDNSDomains: []string{"dns.example.net", "dns.old.example", "dns.other.org"}}
 	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &f.caKey.PublicKey, f.caKey)
 	f.caCert, _ = x509.ParseCertificate(der)
 	root, err := store.Open(t.TempDir(), nil)
@@ -214,5 +219,121 @@ func TestPruneRemovesRetiredZones(t *testing.T) {
 	}
 	if f.st.Prune(nil) != nil {
 		t.Error("prune with no zones must remove nothing")
+	}
+}
+
+// T345F-SEC-R5-1: a public chain uploaded with its self-signed root (a Sectigo or AddTrust
+// bundle) has a self-signed certificate in it, but it is not the hub's zone CA, so it is no
+// root for the probes. Taking it would pin the probes of the zone to that one public root,
+// and every peer would read as down once it expires. Only a root with critical constraints
+// that permit the bundle's zone counts.
+func TestOnlyAZoneCAShapedRootIsAProbeRoot(t *testing.T) {
+	f := newFixture(t)
+	mkRoot := func(mod func(*x509.Certificate)) (*x509.Certificate, *ecdsa.PrivateKey) {
+		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		tpl := &x509.Certificate{SerialNumber: big.NewInt(7), Subject: pkix.Name{CommonName: "root"}, NotBefore: f.now.Add(-time.Hour),
+			NotAfter: f.now.Add(24 * time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+		mod(tpl)
+		der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &k.PublicKey, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, _ := x509.ParseCertificate(der)
+		return c, k
+	}
+	for name, tc := range map[string]struct {
+		mod  func(*x509.Certificate)
+		want int
+	}{
+		"zone CA shape": {func(c *x509.Certificate) {
+			c.PermittedDNSDomainsCritical, c.PermittedDNSDomains = true, []string{"dns.example.net", ".dns.example.net"}
+		}, 1},
+		"public root, no constraints":       {func(*x509.Certificate) {}, 0},
+		"constraints that are not critical": {func(c *x509.Certificate) { c.PermittedDNSDomains = []string{"dns.example.net"} }, 0},
+		"constraints of another zone": {func(c *x509.Certificate) {
+			c.PermittedDNSDomainsCritical, c.PermittedDNSDomains = true, []string{"dns.other.org"}
+		}, 0},
+		"only the dotted entry, which does not name the zone itself": {func(c *x509.Certificate) {
+			c.PermittedDNSDomainsCritical, c.PermittedDNSDomains = true, []string{".dns.example.net"}
+		}, 0},
+		"excluded names only": {func(c *x509.Certificate) {
+			c.PermittedDNSDomainsCritical, c.ExcludedDNSDomains = true, []string{"example.org"}
+		}, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, rk := mkRoot(tc.mod)
+			lk, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			leaf := &x509.Certificate{SerialNumber: big.NewInt(9), Subject: pkix.Name{CommonName: zoneSANs[0]}, DNSNames: zoneSANs,
+				NotBefore: f.now.Add(-time.Minute), NotAfter: f.now.Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature,
+				ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+			der, err := x509.CreateCertificate(rand.Reader, leaf, root, &lk.PublicKey, rk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			keyDER, _ := x509.MarshalPKCS8PrivateKey(lk)
+			wrapped, err := Seal(&f.nodeKey.PublicKey, keyDER)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chain := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+			chain = append(chain, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw})...)
+			c, err := f.st.Open(&hubv1.CertBundle{Kind: signv1.Kind_KIND_CERTS, WrappedKey: wrapped, ChainPem: chain, NotAfter: f.now.Add(time.Hour).Unix()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(c.Roots) != tc.want {
+				t.Errorf("%d roots, want %d", len(c.Roots), tc.want)
+			}
+		})
+	}
+}
+
+// A bundle with two plain names (a public wildcard that covers two zones) is not the three names of one zone, so no root of it is the
+// zone CA, even one that names both zones.
+func TestZoneCARefusesABundleWithTwoPlainNames(t *testing.T) {
+	f := newFixture(t)
+	two := []string{"dns.example.net", "dns.old.example", "*.dns.example.net"}
+	if zoneCA(f.caCert, two) {
+		t.Error("a bundle with two non-wildcard names took a root as its zone CA")
+	}
+	if !zoneCA(f.caCert, zoneSANs) {
+		t.Error("the fixture's zone CA is not one for its own zone")
+	}
+}
+
+// T345F-SEC-R6-3: the chains hubpki.IssueZoneCA and IssueLeaf really issue (Panel internal/hub/hubpki, made at 2026-12-01 with the code
+// of that commit; the leaf keys are not kept) give exactly one probe root each, which is the CA: the CA of one zone, the CA of the two
+// zones of a domain-change window for the new zone and for the old one, and the older CA of the old zone alone. If the hub's output
+// drifted from the shape zoneCA reads, every private zone would be taken for a public one and probed against the system roots, so every
+// peer would read as down. Open picks the roots with this same call over the chain.
+func TestChainsMadeByHubpkiHaveOneProbeRoot(t *testing.T) {
+	for file, zone := range map[string]string{"dual-new.pem": "dns.example.net", "dual-old.pem": "dns.old.example", "single-old.pem": "dns.old.example"} {
+		t.Run(file, func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join("testdata", file))
+			if err != nil {
+				t.Fatal(err)
+			}
+			chain, err := parseChain(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(chain) != 2 || chain[0].CheckSignatureFrom(chain[1]) != nil {
+				t.Fatalf("the vector is not a leaf and its CA")
+			}
+			sans := append([]string(nil), chain[0].DNSNames...)
+			sort.Strings(sans)
+			if !matchesAZone(sans, []string{zone}) {
+				t.Fatalf("the leaf names %v, want the names of %s", sans, zone)
+			}
+			roots := 0
+			for _, x := range chain {
+				if zoneCA(x, sans) {
+					roots++
+				}
+			}
+			if roots != 1 || zoneCA(chain[0], sans) {
+				t.Fatalf("%d probe roots, want 1 and it is the CA", roots)
+			}
+		})
 	}
 }
