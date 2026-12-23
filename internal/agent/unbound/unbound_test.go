@@ -1217,3 +1217,131 @@ func TestStartRetryJudgesTheBinaryOnDisk(t *testing.T) {
 		}
 	})
 }
+
+// p4n-MC-r3-3: a restart made past the agent (needrestart, an operator) is seen by the new
+// MainPID. Mutations caught: dropping the noteProcess call, keying it on anything that does
+// not change with the process, recording the PID of a check that failed, and reading the
+// version on every pass.
+func TestARestartPastTheAgentRefreshesTheVersion(t *testing.T) {
+	ctx := context.Background()
+	s, r, f, al := newSup(t, "1.19.2", "32768 39999\n")
+	pid, version, unreadable := "4242", "1.24.0", false
+	r.Reply = func(c fake.Call) ([]byte, error) {
+		switch {
+		case c.Name == "unbound":
+			if unreadable {
+				return nil, errors.New("error while loading shared libraries")
+			}
+			return []byte("Version " + version + "\n"), nil
+		case c.Name == "systemctl" && c.Args[0] == "is-active":
+			return []byte("active\n"), nil
+		case c.Name == "systemctl" && c.Args[0] == "show":
+			return []byte(pid + "\n"), nil
+		}
+		return nil, nil
+	}
+	for _, p := range []string{"4242", "4343", "4444"} {
+		f.M["/proc/"+p+"/stat"] = []byte(p + " (unbound) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 1 0 0 20 0 1 0 100000 1000 1000 18446744073709551615\n")
+	}
+	f.M["/proc/stat"] = []byte("cpu  1 2 3\nbtime 1700000000\n")
+	s.cfg.ChangeTime = func(string) (time.Time, error) { return time.Unix(1_700_000_000, 0), nil }
+	reads := func() int {
+		n := 0
+		for _, l := range r.Lines() {
+			if strings.HasPrefix(l, "unbound -V") {
+				n++
+			}
+		}
+		return n
+	}
+	if err := s.Start(ctx, Identified, nil); err != nil {
+		t.Fatal(err)
+	}
+	s.Check(ctx)
+	before := reads()
+	s.Check(ctx)
+	if reads() != before {
+		t.Errorf("the version is read again for the same process: %v", r.Lines())
+	}
+
+	pid, version = "4343", "1.25.0"
+	s.Check(ctx)
+	if got := s.RunningVersion(); got != "1.25.0" {
+		t.Errorf("the reported version after an outside restart is %q", got)
+	}
+
+	// a version that cannot be read keeps the last one and is asked again
+	pid, unreadable = "4444", true
+	s.Check(ctx)
+	if got := s.RunningVersion(); got != "1.25.0" || al.Count(alert.UnboundRefused) != 1 {
+		t.Errorf("unreadable: version %q, alerts %v", got, al.Codes())
+	}
+	// below the floor: reported as it is and alerted, not restarted
+	unreadable, version = false, "1.18.0"
+	s.Check(ctx)
+	if got := s.RunningVersion(); got != "1.18.0" || al.Count(alert.UnboundRefused) != 2 {
+		t.Errorf("below the floor: version %q, alerts %v", got, al.Codes())
+	}
+	if strings.Contains(strings.Join(r.Lines(), "\n"), "systemctl restart") {
+		t.Errorf("an outside restart was answered with a restart: %v", r.Lines())
+	}
+}
+
+// One process restarted from outside must not move the reported version past the other,
+// which still runs the old binary while its stale restart is held back. Mutations caught:
+// one shared "ran" field, reporting the highest version, and an alert that names only the
+// process checked last when both fail.
+func TestTheReportedVersionIsTheOldestProcess(t *testing.T) {
+	ctx := context.Background()
+	s, r, f, al := newSup(t, "1.22.0", "32768 39999\n")
+	version, freePID := "1.22.0", "200"
+	r.Reply = func(c fake.Call) ([]byte, error) {
+		switch {
+		case c.Name == "unbound":
+			return []byte("Version " + version + "\n"), nil
+		case c.Name == "systemctl" && c.Args[0] == "is-active":
+			return []byte("active\n"), nil
+		case c.Name == "systemctl" && c.Args[0] == "show":
+			if c.Args[len(c.Args)-1] == UnitFree {
+				return []byte(freePID + "\n"), nil
+			}
+			return []byte("100\n"), nil
+		}
+		return nil, nil
+	}
+	// pid 100 started 1000 s after boot; 200 and 300 after 2000 s, past the file change.
+	stat := func(pid, ticks string) {
+		f.M["/proc/"+pid+"/stat"] = []byte(pid + " (unbound) S 1 1 1 0 -1 4194560 100 0 0 0 1 1 0 0 20 0 1 0 " + ticks + " 1000 1000 18446744073709551615\n")
+	}
+	stat("100", "100000")
+	stat("200", "200000")
+	stat("300", "200000")
+	f.M["/proc/stat"] = []byte("cpu  1 2 3\nbtime 1700000000\n")
+	now := time.Unix(1_700_003_000, 0)
+	s.cfg.Now = func() time.Time { return now }
+	s.cfg.ChangeTime = func(string) (time.Time, error) { return time.Unix(1_700_001_500, 0), nil }
+	for _, k := range []Kind{Identified, Free} {
+		if err := s.Start(ctx, k, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.lastStale[Identified] = now // restarted for a changed file a moment ago
+	version = "1.24.0"
+	s.Check(ctx)
+	if s.ran[Free] != "1.24.0" {
+		t.Fatalf("the free process was not read again: %q", s.ran[Free])
+	}
+	if got := s.RunningVersion(); got != "1.22.0" {
+		t.Errorf("reported %q while the identified process still runs 1.22.0", got)
+	}
+
+	// both below the floor: each later line names both
+	version = "1.18.0"
+	s.cfg.ChangeTime = func(string) (time.Time, error) { return time.Unix(1_700_000_000, 0), nil }
+	freePID = "300"
+	s.Check(ctx)
+	s.Check(ctx)
+	if got := al.Last(alert.UnboundRefused); !strings.HasPrefix(got, "identified free: ") {
+		t.Errorf("alert detail %q does not name both processes", got)
+	}
+}

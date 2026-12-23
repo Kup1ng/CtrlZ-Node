@@ -4,8 +4,8 @@
 //
 // Every file of the package carries the build tag ctrlz_xraylab, so a production build and the ordinary
 // test jobs never compile it. The tests that use it live next to the code they judge (internal/xray,
-// internal/resolve) behind the same tag and find the binary in CTRLZ_XRAY_BIN. Without the variable they
-// skip; the GitHub job that sets it fails on a skip (ci proposal xray-lab).
+// internal/resolve, internal/dns) behind the same tag and find the binary in CTRLZ_XRAY_BIN. Without the
+// variable they skip; the GitHub job that sets it fails on a skip (ci proposal xray-lab).
 //
 // What stands in for the host, and why it is faithful enough:
 //
@@ -17,6 +17,8 @@
 //     NRestarts as `systemctl show` does.
 //   - The exits are small SOCKS5 servers in this process (Exit), so a location is a real Xray outbound
 //     to a real socket and the test can see which target the exit was asked for.
+//   - For the `direct` inbound, a Sink is a target that counts what reaches it and a Resolver answers
+//     where the identified Unbound does.
 //
 // What it does not cover is named by the tests that need it: the uid of the process, nftables and the
 // guard, MemoryMax, the socket count of the kernel, and a host reboot. Those stay for the test servers.

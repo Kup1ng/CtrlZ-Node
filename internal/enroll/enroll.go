@@ -82,6 +82,9 @@ const (
 
 // Errors a caller can tell apart.
 var (
+	// ErrBadConfig marks what is wrong with the Config itself. A caller that runs Run
+	// again with the same Config gets the same answer, so it must not.
+	ErrBadConfig       = errors.New("enroll: the configuration of this host cannot be enrolled")
 	ErrNoToken         = errors.New("enroll: there is no enrolment token and no enrolment in progress; run the install command again")
 	ErrRejected        = errors.New("enroll: the hub rejected or expired this enrolment; create a new one in the admin page and install again")
 	ErrTimeout         = errors.New("enroll: no approval within the waiting time; create a new enrolment and install again")
@@ -173,15 +176,17 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	cfg.defaults()
 	req, err := cfg.baseRequest()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrBadConfig, err)
 	}
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(cfg.NodeCAPEM) {
-		return nil, errors.New("enroll: no certificate in the node CA file")
+		return nil, fmt.Errorf("%w: no certificate in the node CA file", ErrBadConfig)
 	}
+	// No connection is made here: an error is about the hub's name as agent.conf has it.
+	// A name that does not resolve yet fails the calls below instead, which are retried.
 	cc, err := cfg.dial(pool)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrBadConfig, err)
 	}
 	defer cc.Close()
 	client := enrollv1.NewEnrollmentClient(cc)

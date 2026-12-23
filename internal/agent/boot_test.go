@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"os"
@@ -766,5 +767,56 @@ func TestBootBindsTheBlockPartAndThePeerPart(t *testing.T) {
 	}
 	if !pp.Bound() {
 		t.Error("the peer part has no Env: it would open no listener")
+	}
+}
+
+// p4n-MC-r3-3: an unfinished enrolment with a host name that is not valid cannot finish in
+// this process, which read the name once. Mutation caught: ErrBadConfig missing from the
+// final errors of resumableEnrolment, so it is tried again every minute.
+func TestBootDoesNotRetryAnUnfinishedEnrolmentWithABadHostName(t *testing.T) {
+	eh := newEnrollHub(t)
+	rootJSON, _ := protojson.Marshal(storetest.NewKeys(t).Root)
+	rig := newBootRig(t, eh.caPEM, eh.pin, rootJSON)
+	if err := os.WriteFile(filepath.Join(rig.keys, enroll.PendingFile), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runner, files := unboundHost()
+	console := &lockedBuffer{}
+	sl := &sleeps{}
+	rig.env.Out = console
+	rig.env.Sleep = sl.sleep
+	rig.env.Hostname = func() (string, error) { return "bad_name", nil }
+	rig.env.Tune = func(c *Config) {
+		c.Runner, c.Files = runner, files
+		c.SkipHostChecks = true
+		c.UnboundEvery = 10 * time.Millisecond
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- boot(ctx, rig.env) }()
+	t.Cleanup(func() { cancel(); <-done })
+	for end := time.Now().Add(10 * time.Second); !strings.Contains(console.String(), "the enrolment is over"); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("the enrolment was not given up: %q", console.String())
+		}
+	}
+	if got := sl.all(); len(got) != 0 {
+		t.Errorf("waits %v: the bad host name is tried again", got)
+	}
+}
+
+// The other side of the test above: a failure that the host can mend keeps the pending
+// enrolment, a wrong configuration does not. Mutations caught: ErrBadConfig dropped from
+// the list, and every error treated as final.
+func TestOnlyAMendableFailureKeepsTheEnrolment(t *testing.T) {
+	keys := t.TempDir()
+	if err := os.WriteFile(filepath.Join(keys, enroll.PendingFile), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !resumableEnrolment(keys, errors.New("enroll: write the key: read-only file system")) {
+		t.Error("a full or read-only disk gave the enrolment up")
+	}
+	if resumableEnrolment(keys, fmt.Errorf("%w: host name", enroll.ErrBadConfig)) {
+		t.Error("a wrong configuration is retried")
 	}
 }

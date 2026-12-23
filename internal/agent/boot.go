@@ -276,10 +276,12 @@ func enrolNode(ctx context.Context, env bootEnv, ac conf.Agent, keys string, ser
 
 // resumableEnrolment reports whether an enrolment that failed with err can still finish
 // on its own once the host is mended: the hub has not refused it (no token, rejected,
-// timed out, refused, a key it does not hold) and the pending record, which holds the
-// key the hub's answer is for, is still on disk.
+// timed out, refused, a key it does not hold), what failed is not the configuration this
+// process read once (a bad host name or address stays bad until the install command is
+// run again, which starts a new process), and the pending record, which holds the key
+// the hub's answer is for, is still on disk.
 func resumableEnrolment(keys string, err error) bool {
-	for _, final := range []error{enroll.ErrNoToken, enroll.ErrRejected, enroll.ErrTimeout, enroll.ErrEnrollRefused, enroll.ErrFingerprint} {
+	for _, final := range []error{enroll.ErrNoToken, enroll.ErrRejected, enroll.ErrTimeout, enroll.ErrEnrollRefused, enroll.ErrFingerprint, enroll.ErrBadConfig} {
 		if errors.Is(err, final) {
 			return false
 		}

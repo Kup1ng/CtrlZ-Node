@@ -160,15 +160,17 @@ func TestAttach(t *testing.T) {
 }
 
 // The previous secret is zeroed once the cookies it made have expired, not
-// kept until the next rotation (p4n-W6-r1-10).
+// kept until the next rotation (p4n-W6-r1-10). The bytes themselves are zeroed:
+// mutation caught: the reference is dropped and the key stays in memory.
 func TestPreviousSecretIsWiped(t *testing.T) {
 	j, _ := New()
 	j.prevKeep = 50 * time.Millisecond
+	old := j.cur.bytes()
 	if err := j.Rotate(); err != nil {
 		t.Fatal(err)
 	}
 	j.mu.RLock()
-	zero := j.prev == [32]byte{}
+	zero := *old == [32]byte{}
 	j.mu.RUnlock()
 	if zero {
 		t.Fatal("the previous secret was zeroed at once")
@@ -176,7 +178,7 @@ func TestPreviousSecretIsWiped(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		j.mu.RLock()
-		zero, have := j.prev == [32]byte{}, j.have
+		zero, have := *old == [32]byte{}, j.have
 		j.mu.RUnlock()
 		if zero && !have {
 			return
@@ -184,6 +186,27 @@ func TestPreviousSecretIsWiped(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("the previous secret was not wiped")
+}
+
+// A secret that leaves the Jar by a second rotation or by a wipe is zeroed at
+// once, not left for the collector. Mutation caught: Rotate or Wipe without it.
+func TestDroppedSecretsAreZeroed(t *testing.T) {
+	j, _ := New()
+	j.prevKeep = time.Hour
+	first := j.cur.bytes()
+	_ = j.Rotate()
+	second := j.cur.bytes()
+	_ = j.Rotate()
+	if *first != [32]byte{} {
+		t.Fatal("the secret two rotations old was not zeroed")
+	}
+	third := j.cur.bytes()
+	if err := j.Wipe(); err != nil {
+		t.Fatal(err)
+	}
+	if *second != [32]byte{} || *third != [32]byte{} {
+		t.Fatal("Wipe left an old secret in memory")
+	}
 }
 
 // A timer from an earlier rotation does not wipe the previous secret of a

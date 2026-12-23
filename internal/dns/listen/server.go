@@ -2,10 +2,12 @@ package listen
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -163,19 +165,24 @@ func (s *Server) Close() {
 	})
 }
 
-// sniTag marks the entry of SessionState.Extra that holds the name a session
-// was issued for.
-const sniTag = "ctrlz-sni:"
+// The entries of SessionState.Extra a ticket is tied by: the name it was issued
+// for, and the SHA-256 of the certificate served for that name then.
+const (
+	sniTag  = "ctrlz-sni:"
+	certTag = "ctrlz-cert:"
+)
 
 // tlsConfig is the TLS configuration of one listener. Session tickets stay on,
 // because resumption is what makes a DoT or DoH client cheap on a mobile link,
-// but a ticket is tied to the name it was issued for. A resumption skips the
+// but a ticket is tied to the name and the certificate it was issued for. A resumption skips the
 // certificate provider (crypto/tls only calls GetCertificate on a full
 // handshake), so without the tie a ticket issued for a good name would carry
 // any other name through the handshake, and the refusal of an unknown resolver
 // ID with unrecognized_name (SC 3.3, R7) would hold only for a client that never
 // held a ticket (p4n-W6-r3-2). A ticket for another name is not used: the
-// handshake is a full one, and GetCertificate decides again.
+// handshake is a full one, and GetCertificate decides again. The same holds after
+// a zone key change: the client would go on under the old certificate for the
+// ticket's 7 days (p4n-W6-r4-3).
 func (c *Config) tlsConfig(alpn []string) *tls.Config {
 	conf := &tls.Config{
 		GetCertificate: c.GetCertificate,
@@ -186,6 +193,13 @@ func (c *Config) tlsConfig(alpn []string) *tls.Config {
 	// the one set this config owns, whatever copy quic-go makes of it.
 	conf.WrapSession = func(cs tls.ConnectionState, ss *tls.SessionState) ([]byte, error) {
 		ss.Extra = append(ss.Extra, []byte(sniTag+strings.ToLower(cs.ServerName)))
+		// crypto/tls does not say which certificate this handshake sent, so the
+		// provider is asked again; only a key change between the two, inside one
+		// handshake, can mark the ticket with the newer one. A ticket with no mark
+		// is never resumed.
+		if mark, ok := c.certMark(cs.ServerName); ok {
+			ss.Extra = append(ss.Extra, mark)
+		}
 		return conf.EncryptTicket(cs, ss)
 	}
 	conf.UnwrapSession = func(identity []byte, cs tls.ConnectionState) (*tls.SessionState, error) {
@@ -193,37 +207,42 @@ func (c *Config) tlsConfig(alpn []string) *tls.Config {
 		if err != nil || ss == nil {
 			return nil, nil // not ours or not readable: a full handshake
 		}
-		want := sniTag + strings.ToLower(cs.ServerName)
-		for _, e := range ss.Extra {
-			if string(e) == want {
-				// The name was good when the ticket was issued; ask the provider
-				// again, because a resolver ID that was rotated or revoked since must
-				// get the unrecognized_name refusal and not a resumption that skips
-				// the provider for up to the ticket's 7 days (p4n-W6-r4-3). The
-				// provider sees the server name only, which is all SC 3.3 uses.
-				if !c.nameStillGood(cs.ServerName) {
-					return nil, nil // a full handshake, where the provider refuses it
-				}
-				return ss, nil
-			}
+		has := func(want []byte) bool {
+			return slices.ContainsFunc(ss.Extra, func(e []byte) bool { return string(e) == string(want) })
 		}
-		return nil, nil
+		if !has([]byte(sniTag + strings.ToLower(cs.ServerName))) {
+			return nil, nil
+		}
+		// The name was good when the ticket was issued; ask the provider again,
+		// because a resolver ID that was rotated or revoked since must get the
+		// unrecognized_name refusal and not a resumption that skips the provider
+		// for up to the ticket's 7 days (p4n-W6-r4-3). The provider sees the server
+		// name only, which is all SC 3.3 uses.
+		if mark, ok := c.certMark(cs.ServerName); !ok || !has(mark) {
+			return nil, nil // a full handshake, where the provider decides
+		}
+		return ss, nil
 	}
 	return conf
 }
 
-// nameStillGood asks the certificate provider whether it still serves name. It
-// is called from UnwrapSession, inside crypto/tls, with a ClientHelloInfo that has
-// only ServerName, which is all SC 3.3 uses. crypto/tls runs no recover, and a
-// panic here would end the DNS process for every tenant, so a provider that
-// reads what this call does not carry is taken as "not good": the handshake is a
-// full one, where the provider runs with the real hello (p4n-W6-r5-5).
-func (c *Config) nameStillGood(name string) (ok bool) {
+// certMark asks the certificate provider what it serves for name now, and
+// returns the Extra entry of that certificate. ok is false when it serves none.
+// It is called from inside crypto/tls, with a ClientHelloInfo that has only
+// ServerName, which is all SC 3.3 uses. crypto/tls runs no recover, and a panic
+// here would end the DNS process for every tenant, so a provider that reads what
+// this call does not carry counts as serving none: the handshake is a full one,
+// where the provider runs with the real hello (p4n-W6-r5-5).
+func (c *Config) certMark(name string) (mark []byte, ok bool) {
 	defer func() {
 		if recover() != nil {
-			ok = false
+			mark, ok = nil, false
 		}
 	}()
 	crt, err := c.GetCertificate(&tls.ClientHelloInfo{ServerName: name})
-	return err == nil && crt != nil
+	if err != nil || crt == nil || len(crt.Certificate) == 0 {
+		return nil, false
+	}
+	sum := sha256.Sum256(crt.Certificate[0])
+	return append([]byte(certTag), sum[:]...), true
 }

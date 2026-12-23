@@ -3,7 +3,7 @@ package dns
 // LAB rows of the P4b gate: T-526 over port 80 and under faults, T-528 through the
 // real proxy (p4b-proxy 15.2, 15.3, 15.6). They use the proxyRig of p4b_proxy_e2e_test.go:
 // the real proxy, the real link server, the real Grants and a fake exit that counts.
-// The lab cases with the real Xray direct inbound stay for the server run.
+// The cases with a real Xray direct inbound are in p4b_xraylab_test.go (build tag ctrlz_xraylab).
 
 import (
 	"net"

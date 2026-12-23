@@ -1043,3 +1043,22 @@ func TestRequestCarriesTheFreePairOrNone(t *testing.T) {
 		}
 	}
 }
+
+// p4n-MC-r3-3: what is wrong with the Config is told apart, so that a caller does not run
+// the same Config again. Mutation caught: an input check that returns its error unmarked.
+func TestAWrongConfigIsMarkedAsOne(t *testing.T) {
+	good := Config{Hostname: "node-1", HubHost: "hub.test", Hub: "hub.test:9443",
+		DNSBind: netip.MustParseAddr("10.0.0.5"), DNSAdvertised: netip.MustParseAddr("203.0.113.5"),
+		ProxyBind: netip.MustParseAddr("10.0.0.6"), ProxyAdvertised: netip.MustParseAddr("203.0.113.6")}
+	for name, spoil := range map[string]func(*Config){
+		"host name": func(c *Config) { c.Hostname = "bad_name" },
+		"address":   func(c *Config) { c.ProxyBind = netip.Addr{} },
+		"node CA":   func(c *Config) { c.NodeCAPEM = []byte("not a certificate") },
+	} {
+		cfg := good
+		spoil(&cfg)
+		if _, err := Run(context.Background(), cfg); !errors.Is(err, ErrBadConfig) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

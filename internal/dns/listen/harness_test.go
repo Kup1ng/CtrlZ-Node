@@ -204,7 +204,7 @@ type fixture struct {
 	set   *limits.Set
 	exm   *limits.Exemption
 	certs atomic.Int32
-	hello atomic.Int32 // TLS client hellos that asked for a certificate
+	hello atomic.Int32 // TLS client hellos that asked for a certificate, ticket checks not counted
 }
 
 type fixOpt func(*fixture)
@@ -259,8 +259,12 @@ func newFixture(t testing.TB, opts ...fixOpt) *fixture {
 		Exempt:   f.exm,
 		Cookies:  jar,
 		Observer: f.obs.observer(),
-		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-			f.hello.Add(1)
+		GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			// A real hello lists versions; the call made for a session ticket has only
+			// the name and is no handshake.
+			if len(h.SupportedVersions) > 0 {
+				f.hello.Add(1)
+			}
 			return &cert, nil
 		},
 	}

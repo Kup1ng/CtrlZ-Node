@@ -77,10 +77,16 @@ type Supervisor struct {
 	stale map[Kind]bool
 	// lastStale is when each kind was last restarted for a replaced binary or library.
 	lastStale map[Kind]time.Time
-	version   string
-	patched   bool   // the distribution build of DistroBase with the backports
-	ran       string // the version the processes were last started or restarted on; the Heartbeat reports it
-	unwant    int64
+	// seenPID is the main process of each unit whose version ran has been read for.
+	seenPID map[Kind]int
+	version string
+	patched bool // the distribution build of DistroBase with the backports
+	// ran is the version each process was last started or restarted on. It is kept per kind
+	// because one process can be restarted while the other still runs an older binary.
+	ran map[Kind]string
+	// unfit marks a running process that was found not to pass the version check.
+	unfit  map[Kind]bool
+	unwant int64
 	// root is the shape of the local root zone every rendering carries; opMu orders ApplyRoot and
 	// reconcile, the two that rewrite both files, so one never renders over the other half way.
 	root RootMode
@@ -108,7 +114,8 @@ func New(cfg Config) *Supervisor {
 		cfg.ChangeTime = fileChangeTime
 	}
 	return &Supervisor{cfg: cfg, started: map[Kind]bool{}, wanted: map[Kind]bool{}, lastTry: map[Kind]time.Time{},
-		reloaded: map[Kind][]netip.Prefix{}, stale: map[Kind]bool{}, lastStale: map[Kind]time.Time{}}
+		reloaded: map[Kind][]netip.Prefix{}, stale: map[Kind]bool{}, lastStale: map[Kind]time.Time{}, seenPID: map[Kind]int{},
+		ran: map[Kind]string{}, unfit: map[Kind]bool{}}
 }
 
 // Want says the agent means to run k although it has not been able to start it
@@ -169,12 +176,28 @@ func (s *Supervisor) Version(ctx context.Context) (string, error) {
 	return v, nil
 }
 
-// RunningVersion is the Unbound version the processes were last started or restarted
-// on, which a stale restart changes. It is "" before the first start.
+// RunningVersion is the lowest Unbound version any of the processes was last started or
+// restarted on, by the agent or (seen as a new main process by Check) by anyone else. The
+// Heartbeat has one field, and a fixed version must not be reported while a process still
+// runs the older one. It is "" before the first start.
 func (s *Supervisor) RunningVersion() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.ran
+	var low string
+	for _, v := range s.ran {
+		if low == "" || !AtLeast(v, low) {
+			low = v
+		}
+	}
+	return low
+}
+
+// setRan records that the process of k now runs v, a version that passed the checks.
+func (s *Supervisor) setRan(k Kind, v string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ran[k] = v
+	delete(s.unfit, k)
 }
 
 var debVersionRE = regexp.MustCompile(`^[0-9][A-Za-z0-9.+~:-]{0,63}$`)
@@ -293,9 +316,9 @@ func (s *Supervisor) start(ctx context.Context, k Kind, doNotQuery []netip.Prefi
 			return false, s.refuse(k.String()+": unit did not start", fmt.Errorf("unbound: start %s: %w", s.unit(k), err))
 		}
 	}
+	s.setRan(k, v)
 	s.mu.Lock()
 	s.started[k] = true
-	s.ran = v
 	s.reloaded[k] = append([]netip.Prefix(nil), s.dnq...)
 	if already {
 		s.stale[k] = true
@@ -481,9 +504,7 @@ func (s *Supervisor) Check(ctx context.Context) {
 			continue
 		}
 		if _, err := s.cfg.Runner.Run(ctx, nil, "systemctl", "restart", s.unit(k)); err == nil {
-			s.mu.Lock()
-			s.ran = v
-			s.mu.Unlock()
+			s.setRan(k, v)
 		}
 	}
 	for _, k := range kinds {

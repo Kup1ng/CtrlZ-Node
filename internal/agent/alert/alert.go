@@ -21,7 +21,7 @@ import (
 // Codes. Each is a condition of the node, not an event.
 const (
 	UnboundDown         = "unbound_down"          // an Unbound unit is not running and was restarted
-	UnboundRefused      = "unbound_refused"       // an Unbound was not started: version floor, a pinned setting, or ranges
+	UnboundRefused      = "unbound_refused"       // an Unbound was not started (version floor, a pinned setting, ranges), or one restarted past the agent does not pass the version check and keeps answering
 	UnboundReloadFail   = "unbound_reload_fail"   // reload_keep_cache failed
 	CorePattern         = "core_pattern"          // kernel.core_pattern can leave a core of a node process
 	HostResolver        = "host_resolver"         // the host's resolver names a node's DNS_IP (T-561)

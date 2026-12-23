@@ -516,6 +516,15 @@ func checkUnits(units map[string]Unit, acc Accounts, dirs []Dir, bad func(string
 			bad("ctrlz-agent: %s changes the sandbox of 7.1", k)
 		}
 	}
+	// The agent reads /proc/<pid>/stat of the Unbound users and /proc/stat to see that a unit
+	// runs old code or was restarted past it. Hiding either fails silently: it leaves such a
+	// host alone, and the reported version goes stale.
+	if v, _ := agent.One("Service.ProtectProc"); v != "" && v != "default" {
+		bad("ctrlz-agent: ProtectProc=%s hides the Unbound processes from the agent", v)
+	}
+	if v, _ := agent.One("Service.ProcSubset"); v != "" && v != "all" {
+		bad("ctrlz-agent: ProcSubset=%s hides /proc/stat from the agent", v)
+	}
 	if v, _ := agent.One("Service.RestrictSUIDSGID"); v == "yes" {
 		bad("ctrlz-agent: RestrictSUIDSGID=yes makes the store's chmod of a setgid directory fail with EPERM, so the agent would never start")
 	}

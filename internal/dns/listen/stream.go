@@ -187,14 +187,14 @@ func (c *sconn) push(f outFrame, connCap, nodeCap int, alt func() []byte) {
 		return
 	default:
 	}
-	if overCaps(c.qbytes, len(f.b), c.node, connCap, nodeCap) {
+	if !reserve(c.qbytes, len(f.b), c.node, connCap, nodeCap) {
 		if b := alt(); b != nil {
 			f.b = b
 		}
+		c.node.Add(int64(len(f.b))) // the short SERVFAIL is held whatever the caps say
 	}
 	c.out = append(c.out, f)
 	c.qbytes += len(f.b)
-	c.node.Add(int64(len(f.b)))
 	c.omu.Unlock()
 	signal(c.wake)
 }
@@ -205,15 +205,35 @@ func (c *sconn) push(f outFrame, connCap, nodeCap int, alt func() []byte) {
 // nothing can add to the listener to a few KiB.
 const firstReplyFree = 4096
 
-// overCaps says whether a reply of n bytes must be replaced, for a connection
-// that holds `holds` bytes. The per-connection cap always admits a connection's
-// first reply (a lone reply fits it by CheckListeners); the listener cap admits
-// it only when it is small.
-func overCaps(holds, n int, node *atomic.Int64, connCap, nodeCap int) bool {
-	if nodeCap > 0 && (holds > 0 || n > firstReplyFree) && node.Load()+int64(n) > int64(nodeCap) {
+// reserve counts the n bytes of a reply on the listener when the caps allow it,
+// for a connection that holds `holds` bytes. It reports false, with nothing
+// counted, when the reply must be replaced. The per-connection cap always admits
+// a connection's first reply (a lone reply fits it by CheckListeners); the
+// listener cap admits it only when it is small.
+//
+// The listener count is shared by every connection, and each caller holds only
+// its own connection's lock. So the check and the add are one step: as two, the
+// connections that pack a reply at the same moment all read the same count and
+// all pass the cap together (p4n-W6-r3-3). A failed swap means another
+// connection got in first; the check runs again against what it left, so a reply
+// is refused only when it really does not fit.
+func reserve(holds, n int, node *atomic.Int64, connCap, nodeCap int) bool {
+	if holds > 0 && connCap > 0 && holds+n > connCap {
+		return false
+	}
+	if nodeCap <= 0 || (holds == 0 && n <= firstReplyFree) {
+		node.Add(int64(n))
 		return true
 	}
-	return holds > 0 && connCap > 0 && holds+n > connCap
+	for {
+		cur := node.Load()
+		if cur+int64(n) > int64(nodeCap) {
+			return false
+		}
+		if node.CompareAndSwap(cur, cur+int64(n)) {
+			return true
+		}
+	}
 }
 
 func (c *sconn) pop() (outFrame, bool) {

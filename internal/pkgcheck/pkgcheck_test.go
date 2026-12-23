@@ -161,6 +161,8 @@ func TestMutantsAreFound(t *testing.T) {
 		{"free unbound with a per-cpu quota", "systemd/ctrlz-unbound-free.service", "MemoryMax=512M\n", "MemoryMax=512M\nCPUQuota=25%\n", "CPUQuota"},
 		{"agent writes to the whole of /etc", "systemd/ctrlz-agent.service", "/etc/ctrlz/unbound /etc/ctrlz/chrony", "/etc", "ReadWritePaths"},
 		{"agent with RestrictSUIDSGID", "systemd/ctrlz-agent.service", "RestrictRealtime=yes\n", "RestrictRealtime=yes\nRestrictSUIDSGID=yes\n", "RestrictSUIDSGID"},
+		{"agent cannot see other users' processes", "systemd/ctrlz-agent.service", "RestrictRealtime=yes\n", "RestrictRealtime=yes\nProtectProc=invisible\n", "ProtectProc"},
+		{"agent sees only process directories of /proc", "systemd/ctrlz-agent.service", "RestrictRealtime=yes\n", "RestrictRealtime=yes\nProcSubset=pid\n", "ProcSubset"},
 		{"chronyd may read all of /etc", "apparmor/local-usr.sbin.chronyd", "/etc/ctrlz/chrony/** r,", "/etc/** r,", "apparmor chronyd"},
 		{"chronyd may write the drop-in", "apparmor/local-usr.sbin.chronyd", "/etc/ctrlz/chrony/** r,", "/etc/ctrlz/chrony/** rw,", "must be read-only"},
 		{"chronyd profile forgotten by files.conf", "files.conf", "apparmor/local-usr.sbin.chronyd /etc/apparmor.d/local/usr.sbin.chronyd 0644\n", "", "in no list"},

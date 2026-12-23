@@ -4,8 +4,9 @@
 # and against the release's own .dgst file, the same pin as xray-check.sh and the Panel's xray-corpus.sh (a bump of the
 # release changes the three files in one commit). Then the tests behind the build tag ctrlz_xraylab run with
 # CTRLZ_XRAY_BIN set; with the variable set a skip is a failure, so a test that never ran cannot read as green.
-# The tests need no root, no nftables, no systemd and no container: they use loopback addresses (127.0.0.0/8 is all the
-# host's own) and a temporary directory.
+# The tests need no nftables, no systemd and no container: they use loopback addresses (127.0.0.0/8 is all the host's own) and a
+# temporary directory. The job alone uses sudo, to put two public IPv4 addresses and one IPv6 address on lo and to let a test
+# bind port 80: the cases where the direct outbound must dial need an address its rules allow, and a runner has none (T-057, T-528).
 set -eu
 here=$(cd "$(dirname "$0")/../.." && pwd)
 sh "$here/scripts/go-pin-check.sh"
@@ -49,6 +50,19 @@ tests_xray="TestLabSigkillRecoversFromTheSlotFile TestLabThirdEndPutsTheLastGood
 tests_resolve="TestXrayLabDoHThroughALocation TestXrayLabOtherKindsStayRefused"
 
 cd "$here"
+# This folder is laid over every branch, so the names below join only where their files exist.
+tests_dns=""
+if [ -f internal/dns/p4b_xraylab_test.go ]; then
+  tests_dns="TestXrayLabProxyReachesTheServerThroughXray TestXrayLabProxyDialsAnIranianAddressDirect"
+fi
+if [ -f internal/xray/direct_xraylab_test.go ]; then
+  tests_xray="$tests_xray TestXrayLabDirectRefusesPrivateTargets TestXrayLabDirectRefusesPublicIPv6 TestXrayLabDirectDialsPublicAddressesOnly"
+  sudo ip addr add 11.255.0.1/32 dev lo
+  sudo ip addr add 11.255.0.2/32 dev lo
+  sudo ip -6 addr add 2a00:ffff::1/128 dev lo nodad
+  sudo sysctl -q -w net.ipv4.ip_unprivileged_port_start=80
+  export CTRLZ_LAB_PUBLIC_ADDRS=11.255.0.1,11.255.0.2 CTRLZ_LAB_PUBLIC_ADDR6=2a00:ffff::1
+fi
 export CTRLZ_XRAY_BIN="$bin"
 status=0
 run() {
@@ -71,6 +85,7 @@ run() {
 }
 run ./internal/xray "$tests_xray"
 run ./internal/resolve "$tests_resolve"
+[ -z "$tests_dns" ] || run ./internal/dns "$tests_dns"
 if [ "$status" -ne 0 ]; then
   echo "xray-lab: failed" >&2
   exit 1

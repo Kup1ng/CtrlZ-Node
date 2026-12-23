@@ -133,6 +133,17 @@ func (l *Lab) Stop() {
 	}
 }
 
+// Configure changes the manager's options before Start: the node addresses that `direct` refuses and the
+// resolver that Xray asks, which most tests leave alone.
+func (l *Lab) Configure(f func(*xray.Options)) {
+	l.T.Helper()
+	if l.cancel != nil {
+		l.T.Fatal("xraylab: Configure after Start")
+	}
+	f(&l.Opts)
+	l.Mgr = xray.New(l.Opts)
+}
+
 // Restart plays a restart of the agent: a new manager over the same files while the slots keep running.
 func (l *Lab) Restart() {
 	l.Stop()

@@ -26,7 +26,7 @@ type held struct {
 func newHeld(node *atomic.Int64) *held { return &held{node: node} }
 
 // hold takes b into the count and returns what the caller must write: b, or
-// alt() when b would pass the per-connection cap or the listener cap (overCaps:
+// alt() when b would pass the per-connection cap or the listener cap (reserve:
 // a connection that holds nothing is always admitted by the connection cap, and
 // by the listener cap when b is small, so a full listener never turns away a
 // healthy client or an exempt name, p4n-W6-r6-1, and a large first reply meets
@@ -38,13 +38,13 @@ func (h *held) hold(b []byte, connCap, nodeCap int, alt func() []byte) []byte {
 		return b
 	}
 	h.mu.Lock()
-	if overCaps(h.conn, len(b), h.node, connCap, nodeCap) {
+	if !reserve(h.conn, len(b), h.node, connCap, nodeCap) {
 		if a := alt(); a != nil {
 			b = a
 		}
+		h.node.Add(int64(len(b))) // the short SERVFAIL is held whatever the caps say
 	}
 	h.conn += len(b)
-	h.node.Add(int64(len(b)))
 	h.mu.Unlock()
 	return b
 }

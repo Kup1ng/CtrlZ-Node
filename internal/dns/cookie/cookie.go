@@ -13,7 +13,6 @@ package cookie
 
 import (
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -58,9 +57,9 @@ const (
 // is its own. The layout is the RFC's, so a client cannot tell.
 type Jar struct {
 	mu   sync.RWMutex
-	cur  [32]byte
-	prev [32]byte
-	have bool // prev is set
+	cur  secretKey
+	prev secretKey // the zero value when have is false
+	have bool      // prev is set
 	now  func() time.Time
 
 	// prevKeep is how long the previous secret is kept after a rotation: the
@@ -76,21 +75,23 @@ func New() (*Jar, error) { return NewWithClock(time.Now) }
 // NewWithClock is New with the clock the cookies are stamped and checked by, so a
 // test can age a cookie without sleeping.
 func NewWithClock(now func() time.Time) (*Jar, error) {
-	j := &Jar{now: now, prevKeep: maxAge + maxSkew}
-	if _, err := rand.Read(j.cur[:]); err != nil {
+	cur, err := newSecretKey()
+	if err != nil {
 		return nil, err
 	}
-	return j, nil
+	return &Jar{cur: cur, now: now, prevKeep: maxAge + maxSkew}, nil
 }
 
 // Rotate starts a new secret and keeps the one before it, so cookies made
 // just before the change still verify. Call it about once a day.
 func (j *Jar) Rotate() error {
-	var n [32]byte
-	if _, err := rand.Read(n[:]); err != nil {
+	n, err := newSecretKey()
+	if err != nil {
 		return err
 	}
 	j.mu.Lock()
+	// The secret before the previous one goes now, not with its timer.
+	j.prev.wipe()
 	j.prev, j.cur, j.have = j.cur, n, true
 	j.gen++
 	gen := j.gen
@@ -104,22 +105,26 @@ func (j *Jar) Rotate() error {
 // Wipe replaces both secrets with fresh ones, as a restart does. A cookie made
 // before it no longer verifies.
 func (j *Jar) Wipe() error {
-	var a, b [32]byte
-	if _, err := rand.Read(a[:]); err != nil {
+	a, err := newSecretKey()
+	if err != nil {
 		return err
 	}
-	if _, err := rand.Read(b[:]); err != nil {
+	b, err := newSecretKey()
+	if err != nil {
 		return err
 	}
 	j.mu.Lock()
+	j.cur.wipe()
+	j.prev.wipe()
 	j.cur, j.prev, j.have = a, b, true
 	j.gen++
 	j.mu.Unlock()
 	return nil
 }
 
-func mac(secret *[32]byte, client []byte, ts uint32, src netip.Addr) []byte {
-	h := hmac.New(sha256.New, secret[:])
+// mac is called with j.mu held, so the key cannot be wiped under it.
+func mac(secret secretKey, client []byte, ts uint32, src netip.Addr) []byte {
+	h := hmac.New(sha256.New, secret.bytes()[:])
 	h.Write(client)
 	h.Write([]byte{version, 0, 0, 0})
 	var t [4]byte
@@ -134,7 +139,7 @@ func mac(secret *[32]byte, client []byte, ts uint32, src netip.Addr) []byte {
 func (j *Jar) Make(client []byte, src netip.Addr) []byte {
 	ts := uint32(j.now().Unix())
 	j.mu.RLock()
-	sum := mac(&j.cur, client, ts, src)
+	sum := mac(j.cur, client, ts, src)
 	j.mu.RUnlock()
 	out := make([]byte, serverLen)
 	out[0] = version
@@ -164,8 +169,8 @@ func (j *Jar) Check(client, server []byte, src netip.Addr) (valid, fresh bool) {
 		return false, false
 	}
 	j.mu.RLock()
-	ok := hmac.Equal(server[8:], mac(&j.cur, client, ts, src)) ||
-		(j.have && hmac.Equal(server[8:], mac(&j.prev, client, ts, src)))
+	ok := hmac.Equal(server[8:], mac(j.cur, client, ts, src)) ||
+		(j.have && hmac.Equal(server[8:], mac(j.prev, client, ts, src)))
 	j.mu.RUnlock()
 	if !ok {
 		return false, false
@@ -240,6 +245,7 @@ func (j *Jar) wipePrev(gen uint64) {
 	if j.gen != gen {
 		return
 	}
-	j.prev = [32]byte{}
+	j.prev.wipe()
+	j.prev = secretKey{}
 	j.have = false
 }

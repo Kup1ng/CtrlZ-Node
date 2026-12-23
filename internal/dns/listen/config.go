@@ -77,12 +77,15 @@ type Config struct {
 	// SC 3.3 asks for, on TCP and on QUIC. Returning an error sends internal_error
 	// instead, which is not the rule (p4n-W6-r2-4).
 	//
-	// The provider must decide by hello.ServerName alone and must not panic. A
-	// resumed session calls it a second time, with a ClientHelloInfo that has only
-	// ServerName set (Conn, Context(), SignatureSchemes and SupportedVersions are
-	// empty), to learn whether the name is still good; a provider that touches the
-	// rest gets a panic there, which the listener recovers as "not good", and the
-	// client then runs a full handshake (p4n-W6-r5-2, -5).
+	// The provider must decide by hello.ServerName alone and must not panic.
+	// Issuing a session ticket and resuming one call it again, with a
+	// ClientHelloInfo that has only ServerName set (Conn, Context(),
+	// SignatureSchemes and SupportedVersions are empty), to tie the ticket to the
+	// certificate and to learn whether the name and the certificate are still the
+	// same. A provider that touches the rest gets a panic there, which the listener
+	// recovers as "no certificate", and the client then runs a full handshake
+	// (p4n-W6-r5-2, -5). It returns the same certificate bytes for a name until
+	// the certificate changes, or no session is ever resumed.
 	GetCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 
 	// Verify serves GET /v on SNI *.verify.<zone> for DoH and DoH3. Nil means no

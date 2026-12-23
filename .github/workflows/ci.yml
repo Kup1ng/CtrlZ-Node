@@ -19,7 +19,9 @@
 #   - the job xray-vuln (srvtest-p6 step 16; Plan.md D69) runs only for branches named ci/xray-vuln*, and the other seven jobs
 #     skip there: the run exists to print one govulncheck record of the pinned Xray binary, so nothing else is worth a runner
 #     or a queue place. It is removed with .github/ci/xray-vuln.sh when the next Xray bump has its own record;
-#   - seven jobs at once. The Panel's run peaks at 19, so both together are 26 and the last six queue
+#   - the job conformance (T-552; Plan.md D54) runs the whole of scripts/conformance.sh on main and on branches named ci/full-*,
+#     ci/bump* and ci/conform*, and nowhere else: it repeats what tests, unbound and scan already judge on every branch;
+#   - seven jobs at once, eight where conformance runs. The Panel's run peaks at 19, so both together are 26 and the last six queue
 #     on the 20 of the free account (a queued job waits, it does not fail).
 name: ci
 
@@ -213,6 +215,24 @@ jobs:
           cache: false
       - name: Xray fault tests against the pinned binary
         run: sh .github/ci/xray-lab.sh
+
+  # The conformance suite of the DNS transport and upstream libraries (T-552): what lets a bump take the lighter review of D54.
+  # No cache, as in the scan job: govulncheck must not be compiled from what another job saved.
+  conformance:
+    name: conformance
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/ci/full-') || startsWith(github.ref, 'refs/heads/ci/bump') || startsWith(github.ref, 'refs/heads/ci/conform')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Conformance suite
+        run: sh .github/ci/conformance.sh
 
   # The govulncheck record of the pinned Xray binary (srvtest-p6 step 16; docs/specs/p4b-proxy.md 7.1; Plan.md D69: the
   # vulnerability database is not fetched on the owner's computer). It fetches the same release archive as xray-check and
