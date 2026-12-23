@@ -1,0 +1,437 @@
+#!/bin/sh
+# The conformance suite of the Node (p4-nodes 11.4, Plan.md T-552 and D54).
+#
+# What it is for. A bump of a DNS transport or upstream client library (miekg/dns, quic-go, dnsproxy
+# upstream, Go) that changes none of our code takes the reduced review of D54 when this suite passes.
+# So the suite judges what a library can break: the listeners on every transport (DoH3 included),
+# the limits registry and the listener settings walk, the query path end to end, the upstream
+# clients, the telemetry queues, the injection test against a real Unbound, and the built binary's
+# vulnerabilities and licences.
+#
+# What it is not. Spec 11.4 says "in the lab topology". Two parts need the lab VMs of T-412 and
+# cannot run on one machine: the SC 8a.10 fault tests and no-egress (T-362). They are printed as
+# SKIPPED with the reason, and the verdict says so: "PASS (the skipped parts did not run ...)" is the
+# best one machine can give. The reduced review of D54 holds for a bump only when those two are green
+# in the lab as well; until the lab exists, this script proves the non-lab half.
+#
+#   scripts/conformance.sh            run every step that can run here
+#   scripts/conformance.sh --list     print the steps and what each runs, and run nothing
+#   scripts/conformance.sh --only registry,licences    run only the named steps (a bump is judged on
+#                                     the full run; --only is for debugging the suite itself)
+#
+# Exit status: 0 when every step that ran passed, 1 when one failed, 2 on a bad argument. A SKIPPED
+# step never fails the run and is never counted as passed.
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+cd "$here"
+gobin=$(go env GOPATH)/bin
+out=${CONFORMANCE_OUT:-$(mktemp -d)}
+mkdir -p "$out"
+# Absolute, because step_skip_rule runs go test from a directory of its own.
+out=$(cd "$out" && pwd)
+bin="$out/ctrlz-node"
+
+# name|description|command. The go test steps run whole packages on purpose: a transport library
+# breaks tests nobody listed by name.
+steps='skip-rule|self-test: an unlisted skip fails a test step, a listed one passes|step_skip_rule
+build|the release binary builds|step_build
+registry|L13 registry walk with DoH3, limiter and listener settings walks (N5, T-017)|step_test ./internal/dns/limits
+transports|e2e of every transport, T-001 to T-004, T-548, T-549, listener behaviour|step_test ./internal/dns/listen
+query-path|query path end to end, T-009, T-011, local blob answers, quarantine, nothing cached from a broken record|step_test ./internal/dns ./internal/querypath
+upstreams|upstream clients and admission pinned across a dnsproxy bump, T-550 (N6)|step_test ./internal/resolve
+queues|activity and counter queues bounded, drops counted, hub slow|step_test ./internal/telemetry ./internal/agent/telem
+unbound|T-031 injection test with a real Unbound (needs unbound and root or sudo)|step_unbound
+vuln|govulncheck on the built binary|step_vuln
+licences|licence scan of the modules in the built binary|step_licences'
+
+# Parts that need the lab topology of T-412, named so that the output is honest.
+skipped='faults|SC 8a.10 fault, failback, drain and split-brain tests|needs the lab topology (T-412): four VMs and a test recursive resolver
+no-egress|no-egress run (T-362, T-087)|needs the lab VMs with egress limited to the panel'
+
+step_build() { go build -o "$bin" ./cmd/ctrlz-node; }
+
+# -p 2 and a timeout keep a hung test from holding a runner or a machine. CONFORMANCE_RUN, a go test -run
+# expression, narrows the test steps for debugging the suite on a small machine; a verdict for a bump is
+# never taken from a run that sets it.
+#
+# The run is -v so that a skipped test is seen. Some tests in these packages skip on purpose when a
+# library bump changes what they pin (dnsproxy no longer quoting the DoH query, "revisit D66"): a skip
+# there is the very signal this suite exists to give, and a plain "ok" would hide it. So every skipped
+# test is printed with its reason, and the step fails unless the skip is an environment one of
+# skip_is_environment or one of the named lab cases of skip_is_lab_case.
+step_test() {
+  run=""
+  [ -z "${CONFORMANCE_RUN:-}" ] || run="-run $CONFORMANCE_RUN"
+  log="$out/step-test.$$"
+  rc=0
+  # shellcheck disable=SC2086
+  go test -v -count=1 -p 2 -timeout 20m $run "$@" >"$log" 2>&1 || rc=$?
+  cat "$log"
+  # A package with no test, or a -run that matches none, exits 0 and must not read as a pass.
+  if grep -q -e 'no test files' -e 'no tests to run' "$log"; then
+    echo "conformance: a package ran no test, which is a failure" >&2
+    rc=1
+  fi
+  skips_judged "$log" || rc=1
+  rm -f "$log"
+  return "$rc"
+}
+
+# The skips that depend on the machine and say nothing about a library: no IPv6 loopback, no 127.0.0.2,
+# and the Windows-only guards of tests that need a unix socket or a symlink rename. Anything else is a
+# test that gave up, and the step fails on it by name. A reason is matched, not a test name, because
+# the listener walk skips inside subtests whose names follow the transports.
+skip_is_environment() {
+  case "$1" in
+    *"no IPv6 loopback here"* | *"cannot use 127.0.0.2 here"* | *"which is Linux"*) return 0 ;;
+  esac
+  return 1
+}
+
+# The golden vectors of shared/vectors that are written for a ctrlz_lab build skip in the release build
+# this suite judges, by design. They are named one by one, with the reason they print, as the CI runner
+# does: another case, another test or another reason is a skip nobody has looked at. A new lab case in
+# the vectors therefore fails this suite until it is added here.
+skip_is_lab_case() {
+  case "$1" in
+    TestGoldenVectorsThroughTheGlue/pair-table-validate/ptv-050 | \
+      TestGoldenVectorsThroughTheGlue/pair-table-validate/ptv-052 | \
+      TestGoldenVectorsThroughTheGlue/pair-table-validate/ptv-053)
+      [ "$2" = "a lab case, and this is not a lab build" ] && return 0
+      ;;
+  esac
+  return 1
+}
+
+# skips_judged <go test -v log>: print every skipped test with its reason and return 1 when one of them
+# is not listed above. In -v output a test's log lines ("file.go:N: reason") follow its "=== RUN" or
+# "=== NAME" header and its "--- SKIP:" line comes later, so the reason is kept per test. The file is any
+# .go file, not only a test file: a skip inside a helper such as shared/vectors/wiregroups.go is printed
+# with the helper's name.
+#
+# Every "--- SKIP:" line is judged, parents too: go test does not pass a subtest's skip up, so a parent
+# has that line only when it called Skip itself. The reason is taken at that line and dropped at the
+# next "=== RUN" of the name, because two packages of one step may hold tests of the same name. The
+# marker is looked for anywhere in a line: output without a newline can come before it.
+skips_judged() {
+  # set -e does not apply here (the caller tests the status), so a failed awk is caught by hand: an
+  # empty list would read as "nothing skipped".
+  list=$(awk '
+    /^=== RUN / { cur = $3; delete reason[cur]; next }
+    /^=== (NAME|CONT) / { cur = $3; next }
+    /^ *[A-Za-z0-9_.-]+\.go:[0-9]+: / { r = $0; sub(/^ *[A-Za-z0-9_.-]+\.go:[0-9]+: /, "", r); reason[cur] = r; next }
+    /--- SKIP: / { n = $0; sub(/.*--- SKIP: /, "", n); sub(/ .*/, "", n); print n "\t" reason[n] }
+  ' "$1") || return 1
+  [ -n "$list" ] || return 0
+  bad="$out/skip-bad.$$"
+  : >"$bad"
+  tab=$(printf '\t')
+  # printf and not echo: the echo of dash reads backslashes, and a reason with "\c" would cut the list.
+  printf '%s\n' "$list" | while IFS="$tab" read -r name why; do
+    if skip_is_environment "$why"; then
+      echo "conformance: SKIPPED (environment) $name: $why" >&2
+    elif skip_is_lab_case "$name" "$why"; then
+      echo "conformance: SKIPPED (lab case) $name: $why" >&2
+    else
+      echo "conformance: SKIPPED $name: $why" >&2
+      echo x >>"$bad"
+    fi
+  done
+  if [ -s "$bad" ]; then
+    rm -f "$bad"
+    echo "conformance: a test skipped itself and the skip is not a listed one, which is a failure (a skip in these packages pins a library behaviour)" >&2
+    return 1
+  fi
+  rm -f "$bad"
+  return 0
+}
+
+# The self-test of the skip rule. The log format it depends on is decided by go test, so it runs the
+# real step_test on a throwaway module instead of on a log written by hand: no module download, no
+# Docker. The module skips from a non-test file (helper.go), which is where the shared vectors skip,
+# and has a second package with a test of the same name, as two packages of one step may.
+step_skip_rule() {
+  mod="$out/skip-rule"
+  rm -rf "$mod"
+  mkdir -p "$mod/other"
+  printf 'module skiprule\n\ngo 1.24\n' >"$mod/go.mod"
+  cat >"$mod/helper.go" <<'GO'
+package skiprule
+
+import "testing"
+
+func Skip(t *testing.T, why string) { t.Skip(why) }
+GO
+  cat >"$mod/skip_test.go" <<'GO'
+package skiprule
+
+import (
+	"fmt"
+	"os"
+	"testing"
+)
+
+const lab = "a lab case, and this is not a lab build"
+
+func vector(t *testing.T, why string, ids ...string) {
+	t.Run("pair-table-validate", func(t *testing.T) {
+		for _, id := range ids {
+			t.Run(id, func(t *testing.T) { Skip(t, why) })
+		}
+	})
+}
+
+func TestGoldenVectorsThroughTheGlue(t *testing.T) {
+	switch os.Getenv("SKIP_CASE") {
+	case "listed":
+		vector(t, lab, "ptv-050", "ptv-052", "ptv-053")
+		t.Run("loopback", func(t *testing.T) { t.Skip("no IPv6 loopback here") })
+	case "other-id":
+		vector(t, lab, "ptv-054")
+	case "other-reason":
+		vector(t, "the fixture is gone", "ptv-050")
+	case "parent-own":
+		vector(t, lab, "ptv-050")
+		t.Skip("the library changed")
+	}
+}
+
+func TestOther(t *testing.T) {
+	switch os.Getenv("SKIP_CASE") {
+	case "other-test":
+		vector(t, lab, "ptv-050")
+	case "unlisted-helper":
+		Skip(t, "the library changed")
+	case "unlisted-test-file", "same-name":
+		t.Skip("the library changed")
+	case "silent-skip":
+		t.Log("no IPv6 loopback here")
+	case "glued":
+		// Output with no newline, so that the SKIP marker does not start its line.
+		t.Cleanup(func() { fmt.Print("partial ") })
+		t.Skip("the library changed")
+	}
+}
+GO
+  cat >"$mod/other/other_test.go" <<'GO'
+package other
+
+import (
+	"os"
+	"testing"
+)
+
+func TestOther(t *testing.T) {
+	switch os.Getenv("SKIP_CASE") {
+	case "same-name":
+		t.Log("no IPv6 loopback here")
+	case "silent-skip":
+		t.SkipNow()
+	}
+}
+GO
+  glue=TestGoldenVectorsThroughTheGlue/pair-table-validate
+  lab="a lab case, and this is not a lab build"
+  wrong=""
+  # skip_case <case> <wanted status, 0 or 1> <line the judge must print>...
+  # The lines are checked as well as the status, so a case cannot pass on a compile error or because
+  # the reason was lost on the way.
+  skip_case() {
+    c=$1
+    want=$2
+    shift 2
+    got=0
+    (
+      cd "$mod"
+      export SKIP_CASE="$c" GOWORK=off GOFLAGS=
+      CONFORMANCE_RUN=""
+      step_test ./...
+    ) >"$out/skip-rule.$c.log" 2>&1 || got=1
+    ok=1
+    [ "$got" = "$want" ] || ok=0
+    for line in "$@"; do
+      grep -q -x -F -e "conformance: $line" "$out/skip-rule.$c.log" || ok=0
+    done
+    if [ "$ok" = 1 ]; then
+      echo "skip-rule: ok $c"
+    else
+      # Short on purpose: the run loop shows only the tail of this step's log.
+      echo "skip-rule: FAILED $c (status $got, wanted $want), the end of its log:" >&2
+      tail -n 4 "$out/skip-rule.$c.log" >&2
+      wrong="$wrong $c"
+    fi
+  }
+  # listed: catches the reason read from *_test.go only, which loses a helper's reason.
+  skip_case listed 0 \
+    "SKIPPED (lab case) $glue/ptv-050: $lab" \
+    "SKIPPED (lab case) $glue/ptv-052: $lab" \
+    "SKIPPED (lab case) $glue/ptv-053: $lab" \
+    "SKIPPED (environment) TestGoldenVectorsThroughTheGlue/loopback: no IPv6 loopback here"
+  # The next three catch a lab-case rule wider than its names: by id, by reason and by test.
+  skip_case other-id 1 "SKIPPED $glue/ptv-054: $lab"
+  skip_case other-reason 1 "SKIPPED $glue/ptv-050: the fixture is gone"
+  skip_case other-test 1 "SKIPPED TestOther/pair-table-validate/ptv-050: $lab"
+  # And a judge that lets an unknown skip through, from a helper or from a test file.
+  skip_case unlisted-helper 1 "SKIPPED TestOther: the library changed"
+  skip_case unlisted-test-file 1 "SKIPPED TestOther: the library changed"
+  # catches parents left out of the judge: go test reports a parent as skipped only when it called Skip
+  # itself, whatever its subtests did.
+  skip_case parent-own 1 \
+    "SKIPPED (lab case) $glue/ptv-050: $lab" \
+    "SKIPPED TestGoldenVectorsThroughTheGlue: the library changed"
+  # These two catch a reason kept by test name alone: the same name in a later package must neither
+  # lend its reason to an earlier skip nor inherit one.
+  skip_case same-name 1 "SKIPPED TestOther: the library changed"
+  skip_case silent-skip 1 "SKIPPED TestOther: "
+  # catches a SKIP marker looked for at the start of a line only, which drops the skip altogether.
+  skip_case glued 1 "SKIPPED TestOther: the library changed"
+  [ -z "$wrong" ] || { echo "skip-rule: failed cases:$wrong" >&2; return 1; }
+}
+
+# Exit status 77 is "skipped", the convention of automake test drivers.
+step_unbound() {
+  if ! command -v unbound >/dev/null 2>&1 && [ ! -x /usr/sbin/unbound ]; then
+    echo "SKIP: no unbound binary on this machine" >&2
+    return 77
+  fi
+  if [ "$(id -u)" != 0 ] && ! sudo -n true 2>/dev/null; then
+    echo "SKIP: neither root nor passwordless sudo, which the lab address on lo needs" >&2
+    return 77
+  fi
+  if [ ! -d /run/systemd/system ]; then
+    echo "SKIP: no running systemd, which the restart test of the lab needs" >&2
+    return 77
+  fi
+  sh "$here/scripts/unbound-lab.sh"
+}
+
+step_vuln() {
+  [ -x "$bin" ] || { echo "no built binary: the build step did not run" >&2; return 1; }
+  if [ ! -x "$gobin/govulncheck" ] && [ ! -x "$gobin/govulncheck.exe" ]; then
+    echo "govulncheck is not installed in $gobin" >&2
+    return 1
+  fi
+  PATH="$gobin:$PATH" govulncheck -mode=binary "$bin"
+}
+
+# The licence scan reads the modules the binary was built from (go version -m, so it is the binary's own
+# list and not go.mod's) and classifies each module's licence file by its text. Allowed: Apache-2.0, MIT,
+# BSD 2 and 3 clause, ISC, Unlicense (AdGuard's libraries and dnsstamps). A module with no licence file, or one the scan cannot place, fails by name
+# and is a reviewed addition, never a silent pass. Our own modules (shared) are not third party.
+step_licences() {
+  [ -x "$bin" ] || { echo "no built binary: the build step did not run" >&2; return 1; }
+  mods=$(go version -m "$bin" | awk -F'\t' '$2 == "dep" { print $3 " " $4 }')
+  [ -n "$mods" ] || { echo "the binary lists no module, so the scan cannot judge it" >&2; return 1; }
+  : >"$out/licence-bad"
+  echo "$mods" | while read -r path ver; do
+    case "$path" in github.com/Kup1ng/*) continue ;; esac
+    dir=$(go list -m -f '{{.Dir}}' "$path@$ver" 2>/dev/null || true)
+    if [ -z "$dir" ] || [ ! -d "$dir" ]; then
+      echo "licences: $path $ver is not in the module cache" >&2
+      echo "$path" >>"$out/licence-bad"
+      continue
+    fi
+    file=$(ls "$dir" | grep -i -E '^(LICEN[CS]E|COPYING|UNLICENSE)([.-].*)?$' | head -n 1 || true)
+    if [ -z "$file" ]; then
+      echo "licences: $path $ver has no licence file" >&2
+      echo "$path" >>"$out/licence-bad"
+      continue
+    fi
+    txt=$(cat "$dir/$file")
+    kind=""
+    case "$txt" in
+      *"Apache License"*"Version 2.0"*) kind=Apache-2.0 ;;
+      *"Permission is hereby granted, free of charge"*) kind=MIT ;;
+      *"Redistribution and use in source and binary forms"*) kind=BSD ;;
+      *"free and unencumbered software released into the public domain"*) kind=Unlicense ;;
+      *"Permission to use, copy, modify, and/or distribute"* | *"Permission to use, copy, modify, and distribute"*) kind=ISC ;;
+    esac
+    if [ -z "$kind" ]; then
+      echo "licences: $path $ver: the licence in $file is not one the scan knows" >&2
+      echo "$path" >>"$out/licence-bad"
+    else
+      echo "licences: $path $ver $kind"
+    fi
+  done
+  if [ -s "$out/licence-bad" ]; then
+    echo "licences: not allowed or not placed:" >&2
+    sort -u "$out/licence-bad" >&2
+    return 1
+  fi
+  return 0
+}
+
+mode=run
+only=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --list) mode=list ;;
+    --only) shift; only=${1:?--only needs a comma-separated list of step names} ;;
+    *) echo "conformance: unknown argument $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+wanted() {
+  [ -z "$only" ] && return 0
+  case ",$only," in *",$1,"*) return 0 ;; esac
+  return 1
+}
+
+if [ "$mode" = list ]; then
+  echo "$steps" | while IFS='|' read -r name desc cmd; do
+    printf '%-11s %s\n            runs: %s\n' "$name" "$desc" "$cmd"
+  done
+  echo "$skipped" | while IFS='|' read -r name desc why; do
+    printf '%-11s SKIPPED %s (%s)\n' "$name" "$desc" "$why"
+  done
+  exit 0
+fi
+if [ -n "$only" ]; then
+  for o in $(echo "$only" | tr ',' ' '); do
+    echo "$steps" | cut -d'|' -f1 | grep -qx "$o" || { echo "conformance: no step named $o" >&2; exit 2; }
+  done
+fi
+
+: >"$out/results"
+echo "$steps" | while IFS='|' read -r name desc cmd; do
+  wanted "$name" || continue
+  # The binary steps need the build even when only they are asked for.
+  case "$name" in
+    vuln | licences) [ -x "$bin" ] || step_build >"$out/build.log" 2>&1 || true ;;
+  esac
+  echo "== $name: $desc"
+  rc=0
+  # No step may read the loop's stdin, which is the rest of the step list: sudo with use_pty reads it
+  # to relay it, and the steps after that one would be dropped without a word, the verdict still PASS.
+  $cmd </dev/null >"$out/$name.log" 2>&1 || rc=$?
+  if [ "$rc" = 0 ]; then
+    echo "PASS $name" | tee -a "$out/results"
+  elif [ "$rc" = 77 ]; then
+    tail -n 3 "$out/$name.log"
+    echo "SKIPPED $name" | tee -a "$out/results"
+  else
+    tail -n 40 "$out/$name.log"
+    echo "FAIL $name (full log $out/$name.log)" | tee -a "$out/results"
+  fi
+done
+# The lab parts are listed only on a full run, so --only never claims them.
+if [ -z "$only" ]; then
+  echo "$skipped" | while IFS='|' read -r name desc why; do
+    echo "SKIPPED $name: $desc, $why" | tee -a "$out/results"
+  done
+fi
+
+pass=$(grep -c '^PASS' "$out/results" || true)
+fail=$(grep -c '^FAIL' "$out/results" || true)
+skip=$(grep -c '^SKIPPED' "$out/results" || true)
+echo "conformance: $pass passed, $fail failed, $skip skipped (logs in $out)"
+if [ "$fail" != 0 ] || [ "$pass" = 0 ]; then
+  echo "conformance: FAIL"
+  exit 1
+fi
+if [ "$skip" != 0 ]; then
+  echo "conformance: PASS (the skipped parts did not run; the reduced review of D54 needs them green in the lab too)"
+else
+  echo "conformance: PASS"
+fi
