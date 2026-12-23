@@ -20,6 +20,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/limits"
+	"github.com/Kup1ng/CtrlZ-Node/internal/dns/wiresafe"
 )
 
 const dnsMessageType = "application/dns-message"
@@ -127,6 +128,16 @@ func (h *dohHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = rc.Flush()
 		return
 	}
+	// ctrlz-proxy routes port 443 by the SNI, so a DoH request that an exit dials
+	// back to DNS_IP carries the redirected name there; answered, it would earn a
+	// Grant for the exit's own address (SC 3.3). Refused before the method, the
+	// body and the message are looked at, and on every request, so a zone that has
+	// just left the node is refused on connections already open. A client that
+	// asks by address sends no SNI, and the proxy cannot route one: served.
+	if sni != "" && h.cfg.ServesName != nil && !h.cfg.ServesName(sni) {
+		plain(w, tr, http.StatusMisdirectedRequest)
+		return
+	}
 	hdr := w.Header()
 	hdr.Set("Cache-Control", "no-store")
 	hdr.Set("X-Content-Type-Options", "nosniff")
@@ -158,7 +169,7 @@ func (h *dohHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	readDone()
 	m := new(dns.Msg)
-	if m.Unpack(wire) != nil || m.Response {
+	if wiresafe.Query(m, wire) != nil || m.Response {
 		plain(w, tr, http.StatusBadRequest)
 		return
 	}
@@ -238,7 +249,7 @@ func (h *dohHandler) maxBody() int64 {
 	if h.set.MaxBodyBytes > 0 {
 		return int64(h.set.MaxBodyBytes)
 	}
-	return int64(limits.MaxDNSMessage)
+	return int64(limits.MaxQuery)
 }
 
 // drainBody reads the body of a request whose handler has no use for it, up to
@@ -287,17 +298,16 @@ func plain(w http.ResponseWriter, tr *reqTrack, status int) {
 }
 
 // fromQuery reads the dns= parameter of a GET. A parameter that decodes to
-// more than 65535 bytes gets 413. (A request line so long that it passes
-// 16 KiB never reaches this handler: net/http, HTTP/2 and HTTP/3 refuse it
-// first with 431. The check is here for the case where the header cap is
-// raised, and it is what the unit test drives.)
+// more than the body cap (limits.MaxQuery) gets 413. (A request line that passes
+// the 16 KiB header cap never reaches this handler: net/http, HTTP/2 and HTTP/3
+// refuse it first with 431.)
 func (h *dohHandler) fromQuery(r *http.Request) ([]byte, int) {
 	vals := r.URL.Query()["dns"]
 	if len(vals) != 1 {
 		return nil, http.StatusBadRequest
 	}
 	enc := vals[0]
-	max := limits.MaxDNSMessage
+	max := limits.MaxQuery
 	if h.set.MaxBodyBytes > 0 {
 		max = h.set.MaxBodyBytes
 	}
@@ -319,7 +329,7 @@ func (h *dohHandler) fromQuery(r *http.Request) ([]byte, int) {
 // MaxBytesReader and the request deadline ServeHTTP set, so a slow body costs
 // its own stream and nothing else.
 func (h *dohHandler) fromBody(w http.ResponseWriter, r *http.Request) ([]byte, int) {
-	max := int64(limits.MaxDNSMessage)
+	max := int64(limits.MaxQuery)
 	if h.set.MaxBodyBytes > 0 {
 		max = int64(h.set.MaxBodyBytes)
 	}

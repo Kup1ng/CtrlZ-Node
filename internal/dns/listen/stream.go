@@ -14,6 +14,7 @@ import (
 	"github.com/miekg/dns"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/limits"
+	"github.com/Kup1ng/CtrlZ-Node/internal/dns/wiresafe"
 )
 
 // streamServer is Plain DNS on TCP 53 and DoT on 853: a length-prefixed
@@ -471,12 +472,19 @@ func readFrame(br *bufio.Reader) (*dns.Msg, bool) {
 	if n < 12 {
 		return nil, false
 	}
-	buf, err := readBody(br, n)
+	// One byte past the query cap is held, which is how the wire check knows the
+	// message is too long; the rest is thrown away so the next frame is read from
+	// its own first byte (NODE-DNS-1).
+	keep := min(n, limits.MaxQuery+1)
+	buf, err := readBody(br, keep)
 	if err != nil {
 		return nil, false
 	}
+	if _, err := br.Discard(n - keep); err != nil {
+		return nil, false
+	}
 	m := new(dns.Msg)
-	if m.Unpack(buf) != nil {
+	if wiresafe.Query(m, buf) != nil {
 		return nil, false
 	}
 	return m, true

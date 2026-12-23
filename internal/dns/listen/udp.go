@@ -9,6 +9,7 @@ import (
 	"github.com/miekg/dns"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/limits"
+	"github.com/Kup1ng/CtrlZ-Node/internal/dns/wiresafe"
 )
 
 // udpServer is Plain DNS on UDP 53. A fixed pool of goroutines reads
@@ -85,7 +86,7 @@ func (s *udpServer) packet(b []byte, from netip.AddrPort) {
 		return
 	}
 	m := new(dns.Msg)
-	if err := m.Unpack(b); err != nil {
+	if err := wiresafe.Query(m, b); err != nil {
 		// FORMERR only for a header parsed with QR=0, and not to a reflector
 		// port, which could be anything. The reply is the 12-byte header, never
 		// longer than the query.

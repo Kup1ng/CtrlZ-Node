@@ -172,7 +172,7 @@ func Run(ctx context.Context, cfg Config) error {
 	// rotateCookies is the only rotator of the jar: the FREE_IP servers are opened and
 	// moved at any time and would each start a ticker of their own (N-r1-2, N-r1-9).
 	lcfg.NoRotate = true
-	lcfg.GetCertificate = env.GetCertificate
+	lcfg.GetCertificate, lcfg.ServesName = env.GetCertificate, env.ServesName
 	srv, err := listen.Start(ctx, lcfg)
 	if err != nil {
 		return fmt.Errorf("dnsrole: listeners: %w", err)

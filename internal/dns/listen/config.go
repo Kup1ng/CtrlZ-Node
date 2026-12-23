@@ -88,6 +88,13 @@ type Config struct {
 	// the certificate changes, or no session is ever resumed.
 	GetCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 
+	// ServesName says whether a TLS server name is one of this node's: at or
+	// below a live zone. DoH and DoH3 answer 421 to a request whose SNI is present
+	// and is not; a connection with no SNI is served, and the handshake is not
+	// affected (SC 3.3). It is asked on every request, so it must be cheap and
+	// safe from any goroutine. Nil is no check, which only a test uses.
+	ServesName func(sni string) bool
+
 	// Verify serves GET /v on SNI *.verify.<zone> for DoH and DoH3. Nil means no
 	// such host: the request goes to the DoH handler like any other.
 	Verify VerifyHandler

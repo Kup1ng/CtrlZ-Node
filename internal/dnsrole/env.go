@@ -533,6 +533,14 @@ func (e *Env) GetCertificate(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	return (*keys)[0].cert, nil
 }
 
+// ServesName says whether sni is at or below a live zone (listen.Config.ServesName:
+// DoH refuses a request under any other name). It is the function GetCertificate
+// picks the leaf by, over the same zones, read at each call.
+func (e *Env) ServesName(sni string) bool {
+	_, ok := identity.HostZone(sni, e.Zones())
+	return ok
+}
+
 func coversZone(sans []string, zone string) bool {
 	for _, s := range sans {
 		if strings.EqualFold(s, zone) {

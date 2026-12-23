@@ -43,13 +43,15 @@ var (
 	// is refused unless it is a doh upstream and the node has a dialer for it
 	// (p4b-proxy 8.3). Dialling it directly would send the query from this node's
 	// own address, which is the opposite of what the hub asked for. The other kinds
-	// stay refused for good: dnsproxy's plain client dials for each exchange and its
-	// DoT pool has no bound, so a flood of misses would use up the ports of an exit.
+	// stay refused for good: the plain client dials for each exchange and
+	// dnsproxy's DoT pool has no bound, so a flood of misses would use up the ports
+	// of an exit.
 	ErrViaLocation = errors.New("resolve: via_location upstreams are not supported")
 	// ErrBadQuery: the query to forward has no single question.
 	ErrBadQuery = errors.New("resolve: query must carry exactly one question")
-	// ErrBadReply: the reply does not answer the question that was asked.
-	ErrBadReply = errors.New("resolve: reply does not match the question")
+	// ErrBadReply: the reply cannot be used. It answers another question, does not
+	// parse, or would cost too much to parse.
+	ErrBadReply = errors.New("resolve: unusable reply")
 )
 
 // Config describes one upstream, field for field the hub's Upstream message
@@ -128,12 +130,12 @@ type Upstream struct {
 	timeout   time.Duration
 }
 
-// NewUpstream builds an upstream client from cfg. For udp, DoT and DoQ it wraps
-// dnsproxy's upstream.AddressToUpstream, never the other constructors; DoH is
-// our own client (D66). It refuses a
-// config that would make dnsproxy fall back to the host resolver (nil
-// Bootstrap) or run with no deadline (zero Timeout), both of which dnsproxy
-// accepts silently.
+// NewUpstream builds an upstream client from cfg. udp and DoH are our own
+// clients (D66), which look at a reply before the DNS library parses it
+// (NODE-DNS-1); DoT and DoQ wrap dnsproxy's upstream.AddressToUpstream, never
+// its other constructors. It refuses a config with no bootstrap address or a zero
+// timeout: dnsproxy silently accepts both, and then asks the host resolver or
+// runs with no deadline.
 func NewUpstream(cfg Config) (*Upstream, error) {
 	if cfg.Timeout <= 0 {
 		return nil, ErrNoTimeout
@@ -149,6 +151,16 @@ func NewUpstream(cfg Config) (*Upstream, error) {
 
 	if cfg.ViaLocation != 0 && (cfg.Kind != commonv1.UpstreamKind_UPSTREAM_KIND_DOH || cfg.Via == nil) {
 		return nil, ErrViaLocation
+	}
+	if cfg.Kind == commonv1.UpstreamKind_UPSTREAM_KIND_UDP {
+		// Our own client, never dnsproxy's (see plain.go). upstreamURL has checked
+		// that the address is ip:port and that its ip is the bootstrap address.
+		ap, err := netip.ParseAddrPort(cfg.Address)
+		if err != nil {
+			return nil, fmt.Errorf("%w: udp needs ip:port", ErrBadAddress)
+		}
+		c := &plainClient{addr: ap.String(), timeout: cfg.Timeout}
+		return &Upstream{u: c, kind: cfg.Kind, bootstrap: bootstrap, timeout: cfg.Timeout}, nil
 	}
 	if cfg.Kind == commonv1.UpstreamKind_UPSTREAM_KIND_DOH {
 		// D66: DoH is our own client, never dnsproxy's (see doh.go).
@@ -324,22 +336,21 @@ func checkBootstrap(a netip.Addr) error {
 
 // Exchange sends req and returns the reply. It returns within one Timeout, and
 // at once when ctx ends, whatever the transport does: dnsproxy's DoT dial has
-// a fixed 10 s handshake limit that ignores Options.Timeout and ctx, and its
-// plain UDP/TCP and DoH paths retry once with a fresh timeout, so the bound is
-// enforced here. A call abandoned that way finishes inside dnsproxy on its own
-// deadline and its result is dropped.
+// a fixed 10 s handshake limit that ignores Options.Timeout and ctx, so the
+// bound is enforced here. A call abandoned that way finishes inside dnsproxy on
+// its own deadline and its result is dropped.
 //
 // req must carry exactly one question (dnsproxy indexes it unchecked and
 // panics on none). The reply must carry the same question (name compared
-// without case, type and class): dnsproxy checks that only for plain and DoH,
-// so a DoT or DoQ server could otherwise answer for another name. A reply and
+// without case, type and class): no other code checks that for DoT, DoH and
+// DoQ, so such a server could otherwise answer for another name. A reply and
 // an error are never returned together.
 //
 // The query that leaves the node always carries a fresh random ID, never the
-// caller's: dnsproxy keeps a non-zero ID as it is, and a client that knows the
-// ID of the node's plain UDP query only has the source port left to guess when
-// it sprays forged replies. The reply gets the caller's ID back, and req is
-// not modified.
+// caller's: the plain client and dnsproxy send it as it is, and a client that
+// knows the ID of the node's plain UDP query only has the source port left to
+// guess when it sprays forged replies. The reply gets the caller's ID back, and
+// req is not modified.
 //
 // The error text never contains the query or the reply body: a DoH client
 // error quotes the request URL, whose dns= parameter is the packed query, and

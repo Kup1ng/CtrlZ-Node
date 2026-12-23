@@ -208,11 +208,11 @@ func (c *dohClient) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error
 	if len(body) > maxDoHReply {
 		return nil, errors.New("doh: reply too large")
 	}
-	out := new(dns.Msg)
-	if out.Unpack(body) != nil {
-		// Never quote the body: it echoes the qname and is whatever the
-		// upstream sent (SC 5.2a, No trace).
-		return nil, errors.New("doh: the reply is not a DNS message")
+	// The error never quotes the body: it echoes the qname and is whatever the
+	// upstream sent (SC 5.2a, No trace).
+	out, err := readReply(body)
+	if err != nil {
+		return nil, fmt.Errorf("doh: %w", err)
 	}
 	return out, nil
 }

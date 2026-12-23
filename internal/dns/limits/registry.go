@@ -358,6 +358,11 @@ type ListenerSettings struct {
 // MaxDNSMessage is the largest DNS message of any transport.
 const MaxDNSMessage = 65535
 
+// MaxQuery is the largest query any transport takes from a client (NODE-DNS-1);
+// replies keep MaxDNSMessage. A query holds one name and one OPT, and clients
+// pad to blocks of 128 octets (RFC 8467), so nothing legitimate comes near it.
+const MaxQuery = 4096
+
 // Listeners returns the settings of every listener (7.5), a fresh copy each
 // call.
 func Listeners() []ListenerSettings {
@@ -391,12 +396,12 @@ func Listeners() []ListenerSettings {
 			MaxQueuedReplies: qrep, MaxQueuedBytes: qbytes, MaxQueuedBytesNode: qbytesNode},
 		{Transport: DoH, Port: 443, IdleTimeout: idle, IdleOnlyWhenQuiet: true, WriteStall: stall, WriteStallOnlyWhenQuiet: true,
 			HandshakeTimeout: hs, ReadHeaderTimeout: hs, BodyTimeout: body,
-			MaxHeaderBytes: 16 << 10, MaxBodyBytes: MaxDNSMessage, MaxStreams: 100, HandlerTimeout: hto, MaxInFlight: infl,
+			MaxHeaderBytes: 16 << 10, MaxBodyBytes: MaxQuery, MaxStreams: 100, HandlerTimeout: hto, MaxInFlight: infl,
 			H2MaxFrame: 16 << 10, H2StreamWindow: 128 << 10, H2ConnWindow: 1 << 20,
 			MaxQueuedBytes: qbytes, MaxQueuedBytesNode: qbytesNode},
 		{Transport: DoH3, Port: 443, IdleTimeout: idle, IdleOnlyWhenQuiet: true, WriteStall: stall, WriteStallOnlyWhenQuiet: true,
 			HandshakeTimeout: hs, ReadHeaderTimeout: hs, BodyTimeout: body,
-			MaxHeaderBytes: 16 << 10, MaxBodyBytes: MaxDNSMessage, MaxStreams: 100, HandlerTimeout: hto, MaxInFlight: infl,
+			MaxHeaderBytes: 16 << 10, MaxBodyBytes: MaxQuery, MaxStreams: 100, HandlerTimeout: hto, MaxInFlight: infl,
 			QUICMaxIdle: quicIdle, QUICKeepAlive: quicKeep, QUICStreamWindow: 128 << 10, QUICConnWindow: 2 << 20,
 			MaxQueuedBytes: qbytes, MaxQueuedBytesNode: qbytesNode},
 		{Transport: DoQ, Port: 853, IdleTimeout: idle, IdleOnlyWhenQuiet: true, WriteStall: stall, WriteStallOnlyWhenQuiet: true,

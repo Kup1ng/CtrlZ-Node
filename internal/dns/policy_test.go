@@ -312,6 +312,12 @@ func TestMalformedQueries(t *testing.T) {
 	if got := rcodeOf(w.callMsg(o, m)); got != "NOTIMP" {
 		t.Fatalf("opcode: %s", got)
 	}
+	// wiresafe hands over such a message as its header alone. The opcode is judged
+	// before the count of questions: testing the count first answers FORMERR.
+	m.Question = nil
+	if got := rcodeOf(w.callMsg(o, m)); got != "NOTIMP" {
+		t.Fatalf("opcode with no question: %s", got)
+	}
 	m = mkq("version.bind", dns.TypeTXT, o)
 	m.Question[0].Qclass = dns.ClassCHAOS
 	if got := rcodeOf(w.callMsg(o, m)); got != "REFUSED" {

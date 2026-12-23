@@ -684,7 +684,7 @@ func TestDoQMalformedClosesThatConnection(t *testing.T) {
 	good := f.mustDial(DoQ)
 	for name, data := range map[string][]byte{
 		"length 3":    {0, 3, 1, 2, 3},
-		"unparseable": append([]byte{0, 20}, []byte(strings.Repeat("\xff", 20))...),
+		"unparseable": append([]byte{0, byte(len(unreadable))}, unreadable...),
 		"data after":  nil,
 	} {
 		bad, err := f.doqClient("")
@@ -1027,19 +1027,19 @@ func TestVerifyHookOnVerifySNI(t *testing.T) {
 	_ = plain
 }
 
-// ---- dns= above 65535 bytes is 413 where the request reaches the handler
+// ---- dns= above the query cap is 413 where the request reaches the handler
 
 func TestDoHQueryParamCapInTheHandler(t *testing.T) {
 	cfg := &Config{Limits: nil}
 	h := &dohHandler{core: &core{cfg: cfg, t: DoH, set: limits.Listeners()[3]}}
-	big := strings.Repeat("A", 87381) // decodes to 65536 bytes
+	big := strings.Repeat("A", 5463) // decodes to 4097 bytes
 	req, _ := http.NewRequest("GET", "https://dns.test/dns-query?dns="+big, nil)
 	if _, status := h.fromQuery(req); status != 413 {
 		t.Fatalf("status %d", status)
 	}
-	req, _ = http.NewRequest("GET", "https://dns.test/dns-query?dns="+strings.Repeat("A", 87380), nil)
+	req, _ = http.NewRequest("GET", "https://dns.test/dns-query?dns="+strings.Repeat("A", 5462), nil)
 	if _, status := h.fromQuery(req); status != 0 {
-		t.Fatalf("a dns= of exactly 65535 decoded bytes got %d", status)
+		t.Fatalf("a dns= of exactly 4096 decoded bytes got %d", status)
 	}
 }
 

@@ -321,7 +321,9 @@ func (s *connSlot) Close() error {
 }
 
 // pipeConn is a framed DNS connection with a reader that hands each reply to the
-// query that asked for it.
+// query that asked for it. The reader takes only the ID from a reply and each
+// query parses its own, so one reply that does not parse, or that costs too much
+// to read, fails its query and nothing else on the connection (NODE-DNS-4).
 type pipeConn struct {
 	c  net.Conn
 	dc *dns.Conn
@@ -329,7 +331,7 @@ type pipeConn struct {
 	wmu sync.Mutex // one writer at a time
 
 	mu      sync.Mutex
-	pending map[uint16]chan *dns.Msg
+	pending map[uint16]chan []byte
 	isDead  bool
 	// lastRead is the time of the last reply. A query that times out on a
 	// connection that has read nothing for deadAfter ends the connection: it may be
@@ -340,7 +342,7 @@ type pipeConn struct {
 }
 
 func newPipeConn(c net.Conn, deadAfter time.Duration) *pipeConn {
-	pc := &pipeConn{c: c, dc: &dns.Conn{Conn: c}, pending: map[uint16]chan *dns.Msg{}, deadAfter: deadAfter}
+	pc := &pipeConn{c: c, dc: &dns.Conn{Conn: c}, pending: map[uint16]chan []byte{}, deadAfter: deadAfter}
 	pc.lastRead.Store(time.Now().UnixNano())
 	go pc.read()
 	return pc
@@ -361,7 +363,7 @@ func (pc *pipeConn) fail() {
 	}
 	pc.isDead = true
 	waiting := pc.pending
-	pc.pending = map[uint16]chan *dns.Msg{}
+	pc.pending = map[uint16]chan []byte{}
 	pc.mu.Unlock()
 	_ = pc.c.Close()
 	for _, ch := range waiting {
@@ -371,27 +373,30 @@ func (pc *pipeConn) fail() {
 
 func (pc *pipeConn) read() {
 	for {
-		m, err := pc.dc.ReadMsg()
+		// Only a read error, or a frame shorter than a header, ends the connection:
+		// past either, the next frame cannot be found.
+		var hdr dns.Header
+		b, err := pc.dc.ReadMsgHeader(&hdr)
 		if err != nil {
 			pc.fail()
 			return
 		}
 		pc.lastRead.Store(time.Now().UnixNano())
 		pc.mu.Lock()
-		ch, ok := pc.pending[m.Id]
+		ch, ok := pc.pending[hdr.Id]
 		if ok {
-			delete(pc.pending, m.Id)
+			delete(pc.pending, hdr.Id)
 		}
 		pc.mu.Unlock()
-		if ok {
-			ch <- m // buffered
+		if ok { // a reply nobody waits for is never parsed
+			ch <- b // buffered
 		}
 	}
 }
 
 func (pc *pipeConn) exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error) {
 	q := req.Copy()
-	ch := make(chan *dns.Msg, 1)
+	ch := make(chan []byte, 1)
 	pc.mu.Lock()
 	if pc.isDead {
 		pc.mu.Unlock()
@@ -425,11 +430,11 @@ func (pc *pipeConn) exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error
 		return nil, errConnClosed
 	}
 	select {
-	case m, ok := <-ch:
+	case b, ok := <-ch:
 		if !ok {
 			return nil, errConnClosed
 		}
-		return m, nil
+		return readReply(b)
 	case <-ctx.Done():
 		forget()
 		if time.Since(time.Unix(0, pc.lastRead.Load())) > pc.deadAfter {

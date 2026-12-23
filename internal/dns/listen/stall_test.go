@@ -479,7 +479,7 @@ func TestUDPFormErrIsLimited(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	junk := []byte{0, 1, 0x01, 0, 0, 5, 0, 0, 0, 0, 0, 0, 1, 2, 3} // QR=0, 5 questions announced, none present
+	junk := unreadable
 	got := 0
 	for i := 0; i < 40; i++ {
 		_, _ = c.Write(junk)

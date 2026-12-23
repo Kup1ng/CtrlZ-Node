@@ -160,8 +160,8 @@ func CheckListeners(ls []ListenerSettings) []string {
 			if s.MaxHeaderBytes <= 0 || s.MaxHeaderBytes > 16<<10 {
 				add(t, "MaxHeaderBytes must be set, at most 16 KiB (the library default is 1 MiB)")
 			}
-			if s.MaxBodyBytes <= 0 || s.MaxBodyBytes > MaxDNSMessage {
-				add(t, "needs a body cap of at most 65535 bytes")
+			if s.MaxBodyBytes <= 0 || s.MaxBodyBytes > MaxQuery {
+				add(t, "needs a body cap of at most 4096 bytes")
 			}
 		}
 		if t == DoH3 || t == DoQ {

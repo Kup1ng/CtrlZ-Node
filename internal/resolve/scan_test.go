@@ -4,6 +4,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -40,11 +41,41 @@ func TestOnlyNewUpstreamBuildsClients(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The DoH kind never reaches dnsproxy: it returns before the options are built.
+	// The udp and DoH kinds never reach dnsproxy: they return before the options
+	// are built.
 	s := string(b)
-	i := strings.Index(s, "UPSTREAM_KIND_DOH {\n\t\t// D66")
 	j := strings.Index(s, "upstream.AddressToUpstream(")
-	if i < 0 || j < 0 || i > j {
-		t.Fatal("the DoH branch of NewUpstream must come before the dnsproxy constructor")
+	for _, branch := range []string{"UPSTREAM_KIND_UDP {\n\t\t// Our own client", "UPSTREAM_KIND_DOH {\n\t\t// D66"} {
+		if i := strings.Index(s, branch); i < 0 || j < 0 || i > j {
+			t.Fatal("the udp and DoH branches of NewUpstream must come before the dnsproxy constructor")
+		}
+	}
+}
+
+// N14 (p4-nodes 11.2): no code here hands a message of the network to the
+// library's parser; readReply does it, after the reply has been priced. The
+// library's client reads replies with that parser too.
+func TestUpstreamClientsNeverUnpackThemselves(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := regexp.MustCompile(`\.(Unpack|ReadMsg)\(|\bdns\.(Client\b|Exchange\w*\()`)
+	read := 0
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		read++
+		if m := call.Find(src); m != nil {
+			t.Errorf("%s calls %s: every upstream reply goes through readReply", name, m)
+		}
+	}
+	if read < 9 {
+		t.Fatalf("only %d files read", read)
 	}
 }

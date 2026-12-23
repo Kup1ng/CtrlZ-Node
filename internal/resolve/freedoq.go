@@ -122,9 +122,9 @@ func (s *doqSlot) exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error) 
 	if _, err := io.ReadFull(st, buf); err != nil {
 		return fail(fmt.Errorf("resolve: free doq: read: %w", err))
 	}
-	resp := new(dns.Msg)
-	if err := resp.Unpack(buf); err != nil {
-		return fail(ErrBadReply)
+	resp, err := readReply(buf)
+	if err != nil {
+		return fail(err)
 	}
 	resp.Id = req.Id
 	return resp, nil

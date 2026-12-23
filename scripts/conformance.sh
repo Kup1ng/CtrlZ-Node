@@ -36,7 +36,7 @@ bin="$out/ctrlz-node"
 steps='skip-rule|self-test: an unlisted skip fails a test step, a listed one passes|step_skip_rule
 build|the release binary builds|step_build
 registry|L13 registry walk with DoH3, limiter and listener settings walks (N5, T-017)|step_test ./internal/dns/limits
-transports|e2e of every transport, T-001 to T-004, T-548, T-549, listener behaviour|step_test ./internal/dns/listen
+transports|e2e of every transport, T-001 to T-004, T-548, T-549, listener behaviour, wire check, DoH SNI refusal|step_test ./internal/dns/listen ./internal/dns/wiresafe ./internal/dnsrole
 query-path|query path end to end, T-009, T-011, local blob answers, quarantine, nothing cached from a broken record|step_test ./internal/dns ./internal/querypath
 upstreams|upstream clients and admission pinned across a dnsproxy bump, T-550 (N6)|step_test ./internal/resolve
 queues|activity and counter queues bounded, drops counted, hub slow|step_test ./internal/telemetry ./internal/agent/telem

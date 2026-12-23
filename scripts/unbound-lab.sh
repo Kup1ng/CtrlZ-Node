@@ -87,4 +87,17 @@ for t in TestInjectionLab TestInjectionLab/identified TestInjectionLab/free Test
   TestHealthProbeLab/control_without_the_built-in_zone; do
   grep -q -e "^ *--- PASS: $t " "$out" || { echo "unbound-lab: no pass reported for $t" >&2; exit 1; }
 done
+
+# NODE-DNS-1: what a real Unbound relays of a hostile authority's answer, and what the node's
+# udp client pays to read it. Its own run, so that a failure names which of the two it is.
+go test -tags=unboundlab -run '^TestHostileReplyLab$' -count=1 -v -timeout 10m ./internal/agent/unbound >"$out" 2>&1 || status=$?
+cat "$out"
+[ "$status" = 0 ] || { echo "unbound-lab: the hostile reply test failed" >&2; exit 1; }
+if grep -q -e '--- SKIP' -e 'no tests to run' "$out"; then
+  echo "unbound-lab: the hostile reply test skipped or did not run, which is a failure" >&2
+  exit 1
+fi
+for t in TestHostileReplyLab TestHostileReplyLab/HIP TestHostileReplyLab/addresses; do
+  grep -q -e "^ *--- PASS: $t " "$out" || { echo "unbound-lab: no pass reported for $t" >&2; exit 1; }
+done
 echo "unbound-lab: ok"

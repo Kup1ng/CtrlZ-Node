@@ -463,6 +463,8 @@ func TestListenerWalkFindsMutants(t *testing.T) {
 		"DoH with no handshake deadline":                set(DoH, func(s *ListenerSettings) { s.HandshakeTimeout = 0 }),
 		"DoH with no idle deadline":                     set(DoH, func(s *ListenerSettings) { s.IdleTimeout = 0 }),
 		"a DoH body read with no cap":                   set(DoH, func(s *ListenerSettings) { s.MaxBodyBytes = 0 }),
+		"a DoH body cap above the query cap":            set(DoH, func(s *ListenerSettings) { s.MaxBodyBytes = MaxDNSMessage }),
+		"a DoH3 body cap above the query cap":           set(DoH3, func(s *ListenerSettings) { s.MaxBodyBytes = MaxQuery + 1 }),
 		"the default MaxHeaderBytes":                    set(DoH, func(s *ListenerSettings) { s.MaxHeaderBytes = 1 << 20 }),
 		"DoH3 with no header deadline":                  set(DoH3, func(s *ListenerSettings) { s.ReadHeaderTimeout = 0 }),
 		"no stream cap on DoQ":                          set(DoQ, func(s *ListenerSettings) { s.MaxStreams = 0 }),

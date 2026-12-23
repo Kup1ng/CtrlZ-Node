@@ -10,6 +10,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/limits"
+	"github.com/Kup1ng/CtrlZ-Node/internal/dns/wiresafe"
 )
 
 // doqServer is DNS over QUIC (RFC 9250) on UDP 853. Each query is one
@@ -143,9 +144,16 @@ func (s *doqServer) readQuery(str *quic.Stream) (*dns.Msg, readResult) {
 	if n < 12 {
 		return nil, readBad
 	}
-	buf, err := readBody(str, n)
+	// Past the query cap nothing is held, as readFrame has it (NODE-DNS-1).
+	keep := min(n, limits.MaxQuery+1)
+	buf, err := readBody(str, keep)
 	if err != nil {
 		return nil, classify(err)
+	}
+	if n > keep {
+		if _, err := io.CopyN(io.Discard, str, int64(n-keep)); err != nil {
+			return nil, classify(err)
+		}
 	}
 	// The client must FIN after its query. Anything after the message is an
 	// error; a missing FIN is waited for only as long as the body deadline.
@@ -157,7 +165,7 @@ func (s *doqServer) readQuery(str *quic.Stream) (*dns.Msg, readResult) {
 	}
 	_ = str.SetReadDeadline(time.Time{})
 	m := new(dns.Msg)
-	if m.Unpack(buf) != nil {
+	if wiresafe.Query(m, buf) != nil {
 		return nil, readBad
 	}
 	return m, readOK

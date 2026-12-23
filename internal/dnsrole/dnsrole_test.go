@@ -1,6 +1,7 @@
 package dnsrole
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -12,6 +13,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -396,6 +398,25 @@ func TestRunWithTheAgentSocket(t *testing.T) {
 		c.Close()
 		return true
 	})
+	// Run itself wires DoH to the zones: a name of the zone reaches the refusing
+	// handler (404) and a foreign SNI is turned away before it (421). Mutation: Run
+	// does not set listen.Config.ServesName.
+	query, err := new(dns.Msg).SetQuestion("x.example.com.", dns.TypeA).Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for sni, want := range map[string]int{"dns.example.net": http.StatusNotFound, "loop.evil.example": http.StatusMisdirectedRequest} {
+		cl := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{DisableKeepAlives: true,
+			TLSClientConfig: &tls.Config{ServerName: sni, InsecureSkipVerify: true}}}
+		resp, err := cl.Post("https://"+net.JoinHostPort("127.0.0.1", strconv.Itoa(p3))+"/dns-query", "application/dns-message", bytes.NewReader(query))
+		if err != nil {
+			t.Fatalf("DoH under SNI %s: %v", sni, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("DoH under SNI %s: HTTP %d, want %d", sni, resp.StatusCode, want)
+		}
+	}
 	// the link going down: the free path is off, the image stays
 	srv.Close()
 	eventually(t, "free path off", func() bool { return !env.FreeOK() })

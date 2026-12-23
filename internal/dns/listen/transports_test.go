@@ -218,8 +218,8 @@ func TestDoHMethodsAndHeaders(t *testing.T) {
 	}
 }
 
-// Size caps of 7.4: a POST with no Content-Length or above 65535 is 413, a dns=
-// that decodes to more than 65535 bytes is 413 (or refused before the handler
+// Size caps of 7.4: a POST with no Content-Length or above 4096 is 413, a dns=
+// that decodes to more than 4096 bytes is 413 (or refused before the handler
 // by the 16 KiB header cap), and a malformed query is 400.
 func TestDoHSizeCaps(t *testing.T) {
 	f := newFixture(t)
@@ -244,14 +244,14 @@ func TestDoHSizeCaps(t *testing.T) {
 		if got := post(q, -1, "application/dns-message"); got != 413 {
 			t.Errorf("%s: POST with no Content-Length gave %d", name, got)
 		}
-		big := make([]byte, 65536)
+		big := make([]byte, limits.MaxQuery+1)
 		if got := post(big, int64(len(big)), "application/dns-message"); got != 413 {
-			t.Errorf("%s: POST of 65536 bytes gave %d", name, got)
+			t.Errorf("%s: POST of %d bytes gave %d", name, len(big), got)
 		}
 		if got := post(q, int64(len(q)), "text/plain"); got != 415 {
 			t.Errorf("%s: POST of the wrong type gave %d", name, got)
 		}
-		if got := post([]byte("not dns at all"), 14, "application/dns-message"); got != 400 {
+		if got := post(unreadable, int64(len(unreadable)), "application/dns-message"); got != 400 {
 			t.Errorf("%s: a malformed query gave %d", name, got)
 		}
 		if got := post(q, int64(len(q)), "application/dns-message"); got != 200 {
@@ -394,7 +394,7 @@ func TestMalformedFrameClosesThatConnection(t *testing.T) {
 	for _, tr := range []Transport{TCP, DoT} {
 		for name, frame := range map[string][]byte{
 			"length 3":    {0, 3, 1, 2, 3},
-			"unparseable": append([]byte{0, 20}, []byte(strings.Repeat("\xff", 20))...),
+			"unparseable": append([]byte{0, byte(len(unreadable))}, unreadable...),
 		} {
 			t.Run(tr.String()+"/"+name, func(t *testing.T) {
 				good := f.mustDial(tr)
