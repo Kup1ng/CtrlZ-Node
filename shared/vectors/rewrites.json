@@ -1,0 +1,33 @@
+{
+  "format": 1,
+  "group": "rewrites",
+  "cases": [
+    {"id":"rw-001","why":"A Safe Search rewrite of Google to its closed target","op":"catalog","input":{"rewrites":[{"kind":"safe_search","name":"www.google.com","target":"forcesafesearch.google.com"}]},"expect":{"ok":true}},
+    {"id":"rw-002","why":"Bing to strict.bing.com","op":"catalog","input":{"rewrites":[{"kind":"safe_search","name":"www.bing.com","target":"strict.bing.com"}]},"expect":{"ok":true}},
+    {"id":"rw-003","why":"DuckDuckGo to safe.duckduckgo.com","op":"catalog","input":{"rewrites":[{"kind":"safe_search","name":"duckduckgo.com","target":"safe.duckduckgo.com"}]},"expect":{"ok":true}},
+    {"id":"rw-004","why":"YouTube to restrict.youtube.com","op":"catalog","input":{"rewrites":[{"kind":"youtube","name":"www.youtube.com","target":"restrict.youtube.com"}]},"expect":{"ok":true}},
+    {"id":"rw-005","why":"YouTube to restrictmoderate.youtube.com","op":"catalog","input":{"rewrites":[{"kind":"youtube","name":"m.youtube.com","target":"restrictmoderate.youtube.com"}]},"expect":{"ok":true}},
+    {"id":"rw-006","why":"No rewrites at all","op":"catalog","input":{"rewrites":[]},"expect":{"ok":true}},
+    {"id":"rw-007","why":"A target outside the closed list","op":"catalog","input":{"rewrites":[{"kind":"safe_search","name":"www.google.com","target":"evil.example.com"}]},"expect":{"error":true,"error_contains":"rewrite target is not one of the closed list"}},
+    {"id":"rw-008","why":"A target that is a near miss of one on the list","op":"catalog","input":{"rewrites":[{"kind":"safe_search","name":"www.google.com","target":"forcesafesearch.google.co"}]},"expect":{"error":true,"error_contains":"rewrite target is not one of the closed list"}},
+    {"id":"rw-009","why":"A target one label deeper than one on the list","op":"catalog","input":{"rewrites":[{"kind":"safe_search","name":"www.google.com","target":"x.forcesafesearch.google.com"}]},"expect":{"error":true,"error_contains":"rewrite target is not one of the closed list"}},
+    {"id":"rw-010","why":"No target","op":"catalog","input":{"rewrites":[{"kind":"safe_search","name":"www.google.com","target":""}]},"expect":{"error":true,"error_contains":"rewrite target is not one of the closed list"}},
+    {"id":"rw-011","why":"A target in upper case wire bytes is not canonical","op":"catalog","input":{"rewrites":[{"kind":"safe_search","name":"www.google.com","target_hex":"0f464f5243455341464553454152434806676f6f676c6503636f6d00"}]},"expect":{"error":true,"error_contains":"rewrite target is not one of the closed list"}},
+    {"id":"rw-012","why":"A name in upper case wire bytes is not canonical","op":"catalog","input":{"rewrites":[{"kind":"safe_search","name_hex":"0357777706676f6f676c6503636f6d00","target":"forcesafesearch.google.com"}]},"expect":{"error":true,"error_contains":"rewrite name is not a canonical wire name"}},
+    {"id":"rw-013","why":"A name cut short","op":"catalog","input":{"rewrites":[{"kind":"safe_search","name_hex":"0377777706676f6f","target":"forcesafesearch.google.com"}]},"expect":{"error":true,"error_contains":"rewrite name is not a canonical wire name"}},
+    {"id":"rw-014","why":"No name","op":"catalog","input":{"rewrites":[{"kind":"safe_search","name":"","target":"forcesafesearch.google.com"}]},"expect":{"error":true,"error_contains":"rewrite name is not a canonical wire name"}},
+    {"id":"rw-015","why":"The root as a name","op":"catalog","input":{"rewrites":[{"kind":"safe_search","name_hex":"00","target":"forcesafesearch.google.com"}]},"expect":{"error":true,"error_contains":"rewrite name is not a canonical wire name"}},
+    {"id":"rw-016","why":"Kind 0 (unspecified)","op":"catalog","input":{"rewrites":[{"kind":"0","name":"www.google.com","target":"forcesafesearch.google.com"}]},"expect":{"error":true,"error_contains":"rewrite kind 0"}},
+    {"id":"rw-017","why":"Kind 3, the first kind this version does not know","op":"catalog","input":{"rewrites":[{"kind":"3","name":"www.google.com","target":"forcesafesearch.google.com"}]},"expect":{"error":true,"error_contains":"rewrite kind 3"}},
+    {"id":"rw-018","why":"A name twice in one kind","op":"catalog","input":{"rewrites":[{"kind":"safe_search","name":"www.google.com","target":"forcesafesearch.google.com"},{"kind":"safe_search","name":"www.google.com","target":"forcesafesearch.google.com"}]},"expect":{"error":true,"error_contains":"duplicate rewrite name"}},
+    {"id":"rw-019","why":"One name in both kinds is two rewrites","op":"catalog","input":{"rewrites":[{"kind":"safe_search","name":"www.example.com","target":"forcesafesearch.google.com"},{"kind":"youtube","name":"www.example.com","target":"restrict.youtube.com"}]},"expect":{"ok":true}},
+    {"id":"rw-020","why":"Two names, one target","op":"catalog","input":{"rewrites":[{"kind":"safe_search","name":"www.google.com","target":"forcesafesearch.google.com"},{"kind":"safe_search","name":"www.google.de","target":"forcesafesearch.google.com"}]},"expect":{"ok":true}},
+    {"id":"rw-021","why":"Exactly 2,000 rewrites","op":"catalog","input":{"rewrites_repeat":2000},"expect":{"ok":true}},
+    {"id":"rw-022","why":"2,001 rewrites","op":"catalog","input":{"rewrites_repeat":2001},"expect":{"error":true,"error_contains":"2001 rewrites"}},
+    {"id":"rw-023","why":"A Safe Search name that points at YouTube's strict host","op":"catalog","input":{"rewrites":[{"kind":"safe_search","name":"www.google.com","target":"restrict.youtube.com"}]},"expect":{"error":true,"error_contains":"rewrite target belongs to the other kind"}},
+    {"id":"rw-024","why":"A Safe Search name that points at YouTube's moderate host","op":"catalog","input":{"rewrites":[{"kind":"safe_search","name":"www.google.com","target":"restrictmoderate.youtube.com"}]},"expect":{"error":true,"error_contains":"rewrite target belongs to the other kind"}},
+    {"id":"rw-025","why":"A YouTube name that points at Google's Safe Search host","op":"catalog","input":{"rewrites":[{"kind":"youtube","name":"www.youtube.com","target":"forcesafesearch.google.com"}]},"expect":{"error":true,"error_contains":"rewrite target belongs to the other kind"}},
+    {"id":"rw-026","why":"A YouTube name that points at Bing's Safe Search host","op":"catalog","input":{"rewrites":[{"kind":"youtube","name":"www.youtube.com","target":"strict.bing.com"}]},"expect":{"error":true,"error_contains":"rewrite target belongs to the other kind"}},
+    {"id":"rw-027","why":"A YouTube name that points at DuckDuckGo's Safe Search host","op":"catalog","input":{"rewrites":[{"kind":"youtube","name":"www.youtube.com","target":"safe.duckduckgo.com"}]},"expect":{"error":true,"error_contains":"rewrite target belongs to the other kind"}}
+  ]
+}
