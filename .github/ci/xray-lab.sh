@@ -55,6 +55,10 @@ tests_dns=""
 if [ -f internal/dns/p4b_xraylab_test.go ]; then
   tests_dns="TestXrayLabProxyReachesTheServerThroughXray TestXrayLabProxyDialsAnIranianAddressDirect"
 fi
+tests_proxy=""
+if [ -f internal/proxy/loop_xraylab_test.go ]; then
+  tests_proxy="TestLabALoopThroughARealExitIsStopped"
+fi
 if [ -f internal/xray/direct_xraylab_test.go ]; then
   tests_xray="$tests_xray TestXrayLabDirectRefusesPrivateTargets TestXrayLabDirectRefusesPublicIPv6 TestXrayLabDirectDialsPublicAddressesOnly"
   sudo ip addr add 11.255.0.1/32 dev lo
@@ -86,6 +90,7 @@ run() {
 run ./internal/xray "$tests_xray"
 run ./internal/resolve "$tests_resolve"
 [ -z "$tests_dns" ] || run ./internal/dns "$tests_dns"
+[ -z "$tests_proxy" ] || run ./internal/proxy "$tests_proxy"
 if [ "$status" -ne 0 ]; then
   echo "xray-lab: failed" >&2
   exit 1

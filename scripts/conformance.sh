@@ -8,11 +8,16 @@
 # clients, the telemetry queues, the injection test against a real Unbound, and the built binary's
 # vulnerabilities and licences.
 #
+# Which packages. Every package a program under cmd/ is built from that imports miekg/dns, quic-go or
+# dnsproxy in a file that is not a test. Some are named in a step below and the step "importers"
+# computes the rest. Each case of spec 11.4 and the test that covers it is in the table there.
+#
 # What it is not. Spec 11.4 says "in the lab topology". Two parts need the lab VMs of T-412 and
-# cannot run on one machine: the SC 8a.10 fault tests and no-egress (T-362). They are printed as
-# SKIPPED with the reason, and the verdict says so: "PASS (the skipped parts did not run ...)" is the
-# best one machine can give. The reduced review of D54 holds for a bump only when those two are green
-# in the lab as well; until the lab exists, this script proves the non-lab half.
+# cannot run on one machine: the SC 8a.10 fault tests and no-egress. They are printed as SKIPPED with
+# their open Plan.md rows, and the verdict says so: "PASS (the skipped parts did not run ...)" is the
+# best one machine can give. It does not switch D54 on. Every bump stays Full until T-552, T-074,
+# T-540, T-541, T-357 and T-362 are all closed, and after that a bump takes the reduced review only
+# when this suite and the lab's fault and no-egress steps are both green on the bump's own commit.
 #
 #   scripts/conformance.sh            run every step that can run here
 #   scripts/conformance.sh --list     print the steps and what each runs, and run nothing
@@ -37,16 +42,17 @@ steps='skip-rule|self-test: an unlisted skip fails a test step, a listed one pas
 build|the release binary builds|step_build
 registry|L13 registry walk with DoH3, limiter and listener settings walks (N5, T-017)|step_test ./internal/dns/limits
 transports|e2e of every transport, T-001 to T-004, T-548, T-549, listener behaviour, wire check, DoH SNI refusal|step_test ./internal/dns/listen ./internal/dns/wiresafe ./internal/dnsrole
-query-path|query path end to end, T-009, T-011, local blob answers, quarantine, nothing cached from a broken record|step_test ./internal/dns ./internal/querypath
+query-path|query path end to end, T-009, T-011, local blob answers, nothing cached from a broken record, cookies, golden vectors|step_test ./internal/dns ./internal/dns/cookie ./internal/policy ./internal/querypath
 upstreams|upstream clients and admission pinned across a dnsproxy bump, T-550 (N6)|step_test ./internal/resolve
 queues|activity and counter queues bounded, drops counted, hub slow|step_test ./internal/telemetry ./internal/agent/telem
+importers|every other package of a program that imports one of the libraries, computed from go list|step_importers
 unbound|T-031 injection test and the upgrade health probe with a real Unbound (needs unbound and root or sudo)|step_unbound
 vuln|govulncheck on the built binary|step_vuln
 licences|licence scan of the modules in the built binary|step_licences'
 
 # Parts that need the lab topology of T-412, named so that the output is honest.
-skipped='faults|SC 8a.10 fault, failback, drain and split-brain tests|needs the lab topology (T-412): four VMs and a test recursive resolver
-no-egress|no-egress run (T-362, T-087)|needs the lab VMs with egress limited to the panel'
+skipped='faults|SC 8a.10 fault, failback, drain and split-brain tests|needs the lab topology (T-412): four VMs and a test recursive resolver; open rows T-074, T-540, T-541
+no-egress|no-egress run of the node and of the whole install|needs the lab VMs with egress limited to the panel; open rows T-357, T-362'
 
 step_build() { go build -o "$bin" ./cmd/ctrlz-node; }
 
@@ -77,26 +83,63 @@ step_test() {
   return "$rc"
 }
 
+# step_importers: the packages of the suite that no other step names. Ours are those of the Node module
+# and of the shared module (tested here under the library versions of the Node's go.mod, which its own
+# tests never see). The list is computed and not written down: the written one was nine packages short,
+# and a package a later change adds joins by itself. A go list that fails, or finds no importer at all,
+# fails the step, so a broken computation cannot read as "nothing to test".
+step_importers() {
+  list="$out/importers"
+  go list -deps -f '{{if not .Standard}}{{.ImportPath}} {{join .Imports " "}}{{end}}' ./cmd/... >"$list.deps" || return 1
+  awk '$1 ~ /^github\.com\/Kup1ng\// {
+      for (i = 2; i <= NF; i++)
+        if ($i ~ /^github\.com\/(miekg\/dns|quic-go\/quic-go|AdguardTeam\/dnsproxy)($|\/)/) { print $1; next }
+    }' "$list.deps" >"$list.all" || return 1
+  if [ ! -s "$list.all" ]; then
+    echo "conformance: no package of ours imports a library, so the list is wrong" >&2
+    return 1
+  fi
+  # What the other steps name, read from their commands so that the two cannot drift apart.
+  named=$(echo "$steps" | awk -F'|' '$3 ~ /^step_test / { sub(/^step_test /, "", $3); print $3 }')
+  # shellcheck disable=SC2086
+  go list $named >"$list.named" || return 1
+  # grep exits 1 when nothing is left, and above 1 on an error, which must not read as nothing left.
+  rest=$(grep -v -x -F -f "$list.named" "$list.all") || [ $? = 1 ] || return 1
+  if [ -z "$rest" ]; then
+    echo "conformance: the other steps name every package that imports a library"
+    return 0
+  fi
+  printf 'conformance: importers: %s\n' $rest
+  # shellcheck disable=SC2086
+  step_test $rest
+}
+
 # The skips that depend on the machine and say nothing about a library: no IPv6 loopback, no 127.0.0.2,
-# and the Windows-only guards of tests that need a unix socket or a symlink rename. Anything else is a
+# the Windows-only guards of tests that need a unix socket or a symlink rename, and the one test of
+# internal/upgrade that cannot fail a write as root. Anything else is a
 # test that gave up, and the step fails on it by name. A reason is matched, not a test name, because
 # the listener walk skips inside subtests whose names follow the transports.
 skip_is_environment() {
   case "$1" in
     *"no IPv6 loopback here"* | *"cannot use 127.0.0.2 here"* | *"which is Linux"*) return 0 ;;
+    *"root writes into a directory that is read-only for others"*) return 0 ;;
   esac
   return 1
 }
 
 # The golden vectors of shared/vectors that are written for a ctrlz_lab build skip in the release build
-# this suite judges, by design. They are named one by one, with the reason they print, as the CI runner
-# does: another case, another test or another reason is a skip nobody has looked at. A new lab case in
-# the vectors therefore fails this suite until it is added here.
+# this suite judges, by design. Two tests run them: internal/policy with the reference evaluator and
+# internal/dns through the node's glue. They are named one by one, with the reason they print, as the CI
+# runner does: another case, another test or another reason is a skip nobody has looked at. A new lab
+# case in the vectors therefore fails this suite until it is added here.
 skip_is_lab_case() {
   case "$1" in
     TestGoldenVectorsThroughTheGlue/pair-table-validate/ptv-050 | \
       TestGoldenVectorsThroughTheGlue/pair-table-validate/ptv-052 | \
-      TestGoldenVectorsThroughTheGlue/pair-table-validate/ptv-053)
+      TestGoldenVectorsThroughTheGlue/pair-table-validate/ptv-053 | \
+      TestGoldenVectors/pair-table-validate/ptv-050 | \
+      TestGoldenVectors/pair-table-validate/ptv-052 | \
+      TestGoldenVectors/pair-table-validate/ptv-053)
       [ "$2" = "a lab case, and this is not a lab build" ] && return 0
       ;;
   esac
@@ -179,6 +222,16 @@ func vector(t *testing.T, why string, ids ...string) {
 			t.Run(id, func(t *testing.T) { Skip(t, why) })
 		}
 	})
+}
+
+func TestGoldenVectors(t *testing.T) {
+	switch os.Getenv("SKIP_CASE") {
+	case "listed":
+		vector(t, lab, "ptv-050", "ptv-052", "ptv-053")
+		t.Run("as-root", func(t *testing.T) { t.Skip("root writes into a directory that is read-only for others") })
+	case "reference-other-id":
+		vector(t, lab, "ptv-054")
+	}
 }
 
 func TestGoldenVectorsThroughTheGlue(t *testing.T) {
@@ -266,9 +319,14 @@ GO
     "SKIPPED (lab case) $glue/ptv-050: $lab" \
     "SKIPPED (lab case) $glue/ptv-052: $lab" \
     "SKIPPED (lab case) $glue/ptv-053: $lab" \
-    "SKIPPED (environment) TestGoldenVectorsThroughTheGlue/loopback: no IPv6 loopback here"
-  # The next three catch a lab-case rule wider than its names: by id, by reason and by test.
+    "SKIPPED (environment) TestGoldenVectorsThroughTheGlue/loopback: no IPv6 loopback here" \
+    "SKIPPED (lab case) TestGoldenVectors/pair-table-validate/ptv-050: $lab" \
+    "SKIPPED (lab case) TestGoldenVectors/pair-table-validate/ptv-052: $lab" \
+    "SKIPPED (lab case) TestGoldenVectors/pair-table-validate/ptv-053: $lab" \
+    "SKIPPED (environment) TestGoldenVectors/as-root: root writes into a directory that is read-only for others"
+  # The next four catch a lab-case rule wider than its names: by id (of both tests), by reason and by test.
   skip_case other-id 1 "SKIPPED $glue/ptv-054: $lab"
+  skip_case reference-other-id 1 "SKIPPED TestGoldenVectors/pair-table-validate/ptv-054: $lab"
   skip_case other-reason 1 "SKIPPED $glue/ptv-050: the fixture is gone"
   skip_case other-test 1 "SKIPPED TestOther/pair-table-validate/ptv-050: $lab"
   # And a judge that lets an unknown skip through, from a helper or from a test file.
@@ -431,7 +489,7 @@ if [ "$fail" != 0 ] || [ "$pass" = 0 ]; then
   exit 1
 fi
 if [ "$skip" != 0 ]; then
-  echo "conformance: PASS (the skipped parts did not run; the reduced review of D54 needs them green in the lab too)"
+  echo "conformance: PASS (the skipped parts did not run; D54 stays off until T-552, T-074, T-540, T-541, T-357 and T-362 are closed, and then needs them green on the bump's own commit)"
 else
   echo "conformance: PASS"
 fi
