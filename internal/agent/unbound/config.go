@@ -350,6 +350,10 @@ const (
 // the parsed records (shared/rootzone Result.Canonical), never from the bytes it was sent.
 const RootZonePath = "/etc/ctrlz/unbound/root.zone"
 
+// HasRootBlock says whether a rendered configuration serves the root from RootZonePath, so that a
+// question about the root needs no network.
+func HasRootBlock(conf []byte) bool { return bytes.Contains(conf, []byte("\nauth-zone:")) }
+
 // isolatedZonemd says whether the isolated shape keeps Unbound's own ZONEMD proof. Whether
 // `val-override-date` also covers that proof is O0's check of p6-ops 8.3, which has not run:
 // until it says yes, the isolated shape has `zonemd-check: no` and no reject line, because the

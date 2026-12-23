@@ -58,7 +58,7 @@ type Grants struct {
 	table *grant.Table
 	conns *grant.Conns
 	fwd   *grant.FwdQueue
-	start time.Time
+	start time.Time // on the steady clock
 
 	locs atomic.Pointer[locView]
 
@@ -66,7 +66,10 @@ type Grants struct {
 	listening atomic.Bool // what the proxy last said, false while the link is down
 	pxOpen    atomic.Uint32
 
-	passMu   sync.Mutex
+	passMu sync.Mutex
+	// lastPass is when the last pass began, in nanoseconds of the steady clock since
+	// start. Not hub time and not Unix seconds: after a panel clock set back, the
+	// periodic pass and the one for a new image would wait for the old time to return.
 	lastPass atomic.Int64
 	// kick asks for a pass of the image (at most once in 5 s, 4.6); kickNow is for a
 	// revocation, which ends Grants when dns gets it.
@@ -91,12 +94,13 @@ func newGrants(h *Handler, o ProxyOptions) *Grants {
 	if o.Limits == (grant.Limits{}) {
 		o.Limits = grant.DefaultLimits()
 	}
-	g := &Grants{h: h, o: o, lim: o.Limits, start: h.now(), kick: make(chan struct{}, 1), kickNow: make(chan struct{}, 1),
+	g := &Grants{h: h, o: o, lim: o.Limits, start: h.steady(), kick: make(chan struct{}, 1), kickNow: make(chan struct{}, 1),
 		noA: map[string]noAMark{}, aWaits: map[[16]byte]int{}, refused: map[string]uint64{},
 		warm: make(chan struct{}, 64), fsem: make(chan struct{}, 256)}
-	g.table = grant.NewTable(o.Limits, h.now)
-	g.conns = grant.NewConns(o.Limits, h.now, g.table.Count)
+	g.table = grant.NewTable(o.Limits, h.steady)
+	g.conns = grant.NewConns(o.Limits, h.steady, g.table.Count)
 	g.fwd = grant.NewFwdQueue(o.Limits)
+	g.lastPass.Store(int64(-passEvery)) // no pass yet: the first image is judged at once
 	return g
 }
 
@@ -403,7 +407,7 @@ func (g *Grants) blockVerdict(gen, id uint64, src netip.Addr, hit grant.Hit) *so
 	v := &sock.LinkVerdict{Kind: sock.VerdictBlock, Tag: cn.Tag(sock.MaxTag), Endpoint: nh.Endpoint[:], Account: nh.Account[:]}
 	// After a restart a device may still hold the answer of another tenant whose Grant
 	// the restart removed, so for MaxProxyTTL ctrlz-block serves our default page (4.1).
-	if hit.Out.Page != ([32]byte{}) && g.h.now().Sub(g.start) >= grant.MaxProxyTTL*time.Second {
+	if hit.Out.Page != ([32]byte{}) && g.h.steady().Sub(g.start) >= grant.MaxProxyTTL*time.Second {
 		v.PageHash = hit.Out.Page[:]
 	}
 	return v
@@ -525,7 +529,7 @@ func (g *Grants) dialAddrs(ctx context.Context, dial names.Name, ep [16]byte) (a
 		return nil, false, false, false
 	}
 	key := string(dial.Wire())
-	now := g.h.now()
+	now := g.h.steady()
 	g.mu.Lock()
 	if m, bad := g.noA[key]; bad && now.Sub(m.at) < aRetry {
 		g.mu.Unlock()
@@ -777,7 +781,7 @@ func (g *Grants) Run(ctx context.Context) {
 		case <-g.kickNow:
 			g.pass()
 		case <-g.kick:
-			if g.h.now().Sub(time.Unix(g.lastPass.Load(), 0)) >= passEvery {
+			if g.passDue() {
 				g.pass()
 			}
 		case <-t.C:
@@ -788,11 +792,19 @@ func (g *Grants) Run(ctx context.Context) {
 			g.table.SweepStep()
 			g.expireForwards()
 			g.reportState()
-			if g.h.now().Unix()-g.lastPass.Load() >= 5 {
+			if g.passDue() {
 				g.pass()
 			}
 		}
 	}
+}
+
+// passDue says the last pass is at least passEvery old. One dated after now is due as
+// well: the clock has gone back, and waiting would stop the passes for the length of
+// the step.
+func (g *Grants) passDue() bool {
+	age := g.h.steady().Sub(g.start) - time.Duration(g.lastPass.Load())
+	return age >= passEvery || age < 0
 }
 
 // pass is "every served image, at most once in 5 s": it removes the holders that
@@ -800,7 +812,7 @@ func (g *Grants) Run(ctx context.Context) {
 func (g *Grants) pass() {
 	g.passMu.Lock()
 	defer g.passMu.Unlock()
-	g.lastPass.Store(g.h.now().Unix())
+	g.lastPass.Store(int64(g.h.steady().Sub(g.start)))
 	j := g.judger()
 	g.table.Sweep(j)
 	if ids := g.conns.JudgeConns(j, g.table.Live); len(ids) > 0 {
@@ -915,7 +927,7 @@ func (g *Grants) reportState() {
 	listening := g.Listening()
 	k1, k2 := g.conns.Open()
 	key := bind + "|" + map[bool]string{true: "1", false: "0"}[listening]
-	now := g.h.now()
+	now := g.h.steady()
 	g.mu.Lock()
 	due := key != g.stateKey || now.Sub(g.stateAt) >= 10*time.Second
 	if due {

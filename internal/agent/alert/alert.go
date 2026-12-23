@@ -59,6 +59,12 @@ const (
 	RootStaleIsolated   = "root_stale_isolated"   // the local root zone runs with its signature dates ignored, since no live root answers (p6-ops 8.3)
 	RootRefused         = "root_refused"          // an envelope of NodeConfig.root_chain was refused (p6-ops 4.2)
 	BundleFailed        = "bundle_failed"         // a signed bundle the hub wants could not be fetched or did not verify (p6-ops 7.2)
+
+	// The three below have codes of their own: Log writes one line a minute for a code, so a
+	// line about one of them must not be what drops the line about a refused arrival.
+	CertBundleDates      = "cert_bundle_dates"      // a zone CertBundle arrived outside its dates by the node clock
+	CertBundleUnreadable = "cert_bundle_unreadable" // a stored zone certificate did not load at start
+	CertBundleUnstored   = "cert_bundle_unstored"   // a good zone CertBundle could not be written; it is tried again
 )
 
 // Alert is one condition.

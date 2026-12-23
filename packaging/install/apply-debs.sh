@@ -12,7 +12,8 @@
 # run that failed before apt started (a dry run that does not resolve, a refused floor) leaves no
 # record and so puts nothing back. A package at any other version is not the run's work (the host's
 # own apt brought it to a newer revision while this run waited for the dpkg lock) and is never taken
-# down to the kept set.
+# down to the kept set. The command may add lines for what earlier runs of an unfinished upgrade
+# handed to apt, and any of a package's versions then counts.
 #
 # DIR is a root-owned copy of the bundle whose every file matched the signed manifest. The script is
 # in the bundle, so it is itself under the signature, as apply.sh is for the node bundle.
@@ -120,15 +121,22 @@ pkg_state() {
 	dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null || true
 }
 
-# target_of PKG prints the version the `unbound` run handed to apt for PKG, "-" for none.
-target_of() {
-	while read -r p v; do
-		if [ "$p" = "$1" ]; then
-			printf '%s' "$v"
-			return 0
-		fi
+# was_handed PKG VERSION: the record names VERSION as handed to apt for PKG. A package can have
+# several lines: the command adds what earlier runs of an unfinished upgrade handed over. The two
+# functions read into names of their own: the loop that calls them holds p and v.
+was_handed() {
+	while read -r rp rv; do
+		[ "$rp" != "$1" ] || [ "$rv" != "$2" ] || return 0
 	done <"$BEFORE"
-	printf '%s' -
+	return 1
+}
+
+# changed_by_run PKG: a line of the record names a version for PKG; "-" alone means left alone.
+changed_by_run() {
+	while read -r rp rv; do
+		[ "$rp" != "$1" ] || [ "$rv" = - ] || return 0
+	done <"$BEFORE"
+	return 1
 }
 
 # wait_dpkg_lock waits (at most DPKG_LOCK_WAIT seconds) until no other apt or dpkg holds the frontend
@@ -248,10 +256,9 @@ while read -r p v f; do
 		is_owned "$p" || continue
 		[ "$iv" != "$v" ] || continue
 		if [ -n "$BEFORE" ] && [ -f "$BEFORE" ]; then
-			t=$(target_of "$p")
 			# Left alone by the failed run.
-			[ "$t" != - ] || continue
-			if [ "${iv:--}" != "$t" ]; then
+			changed_by_run "$p" || continue
+			if ! was_handed "$p" "${iv:--}"; then
 				# Not at the version the run handed to apt: the host's own version stays, newer or
 				# not, unless dpkg holds the package half installed (a failed postinst leaves it
 				# unpacked or half-configured, and then it has no installed version to compare).

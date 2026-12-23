@@ -58,8 +58,10 @@ type Conn struct {
 }
 
 type hold struct {
-	pl    place
-	until time.Time
+	pl place
+	// made is when the hold was taken: a clock that reads earlier than that has gone
+	// back, and until would be as far off as the step.
+	made, until time.Time
 }
 
 type openedAt struct {
@@ -103,15 +105,13 @@ type Conns struct {
 	gen uint64
 }
 
-// NewConns makes the table. count receives refusal reasons (names, never values).
+// NewConns makes the table. now is a clock of elapsed time, never hub time
+// (clock.go). count receives refusal reasons (names, never values).
 func NewConns(lim Limits, now func() time.Time, count func(string)) *Conns {
-	if now == nil {
-		now = time.Now
-	}
 	if count == nil {
 		count = func(string) {}
 	}
-	return &Conns{lim: lim, now: now, cnt: count, byID: map[uint64]*Conn{},
+	return &Conns{lim: lim, now: steady(now), cnt: count, byID: map[uint64]*Conn{},
 		node: newPool(lim.NodeOpen), exits: map[string]*pool{}, exitOf: map[string]string{},
 		opened: newPool(lim.OpenedLast30s), blockNode: newPool(lim.BlockNode),
 		epOpen: map[[16]byte]int{}, epSrcN: map[epSrc]int{}, srcOpen: map[netip.Addr]int{},
@@ -183,10 +183,15 @@ func (p *pool) hasRoom(acct [16]byte, shared bool, src [16]byte) bool {
 	return free > 0 && p.by[acct]*8 < free
 }
 
+// tickLocked gives back what has aged out. An entry or a hold dated after now was
+// written under a clock that has since gone back, and ages out too: the window is
+// read from its front, so one such entry would keep everything behind it until the
+// old time came back.
 func (c *Conns) tickLocked(now time.Time) {
-	cut := now.Unix() - 30
+	sec := now.Unix()
+	cut := sec - 30
 	i := 0
-	for i < len(c.openedQ) && c.openedQ[i].at <= cut {
+	for i < len(c.openedQ) && (c.openedQ[i].at <= cut || c.openedQ[i].at > sec) {
 		if q := c.openedQ[i]; q.shared {
 			c.opened.subShared(q.acct)
 		} else {
@@ -197,7 +202,7 @@ func (c *Conns) tickLocked(now time.Time) {
 	c.openedQ = c.openedQ[i:]
 	j := 0
 	for _, h := range c.holds {
-		if !h.until.After(now) {
+		if !h.until.After(now) || now.Before(h.made) {
 			c.release(&h.pl, false)
 			continue
 		}
@@ -515,7 +520,7 @@ func (c *Conns) movedLocked(id uint64, socks string, left bool, startMS uint32) 
 		r := c.acquire(&next, false, c.now()) // the connection's own new place
 		c.moving = false
 		// The dial that was left goes on whatever happens next, so its place is held either way.
-		c.holds = append(c.holds, hold{pl: held, until: cn.Opened.Add(time.Duration(startMS) * time.Millisecond).Add(c.lim.DialHold)})
+		c.holds = append(c.holds, hold{pl: held, made: c.now(), until: cn.Opened.Add(time.Duration(startMS) * time.Millisecond).Add(c.lim.DialHold)})
 		if r != "" {
 			cn.charged = false // the hold owns the old place now; the new one was never taken
 			c.dropLocked(cn)
@@ -559,7 +564,7 @@ func (c *Conns) Closed(ids []uint64, pending []Pending) {
 		}
 		until := cn.Opened.Add(time.Duration(p.StartMS) * time.Millisecond).Add(c.lim.DialHold)
 		if cn.charged && cn.pl.kind == KindRedirect && until.After(now) {
-			c.holds = append(c.holds, hold{pl: cn.pl, until: until})
+			c.holds = append(c.holds, hold{pl: cn.pl, made: now, until: until})
 			cn.charged = false // the hold owns the place now
 		}
 		c.dropLocked(cn)

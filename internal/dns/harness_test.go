@@ -70,6 +70,7 @@ type world struct {
 	res      *policy.Resolver
 	profile  map[string][32]byte
 	clock    atomic.Int64 // unix nanoseconds, 0 means the real clock
+	hubSkew  atomic.Int64 // nanoseconds hub time is off that clock: a panel clock that stepped
 	settings *Settings
 }
 
@@ -79,6 +80,10 @@ func (w *world) now() time.Time {
 	}
 	return time.Now()
 }
+
+// hubNow is hub time, what Config.Now gives. now stays the clock of elapsed time
+// (Config.Steady), so the two differ only when a test steps the hub.
+func (w *world) hubNow() time.Time { return w.now().Add(time.Duration(w.hubSkew.Load())) }
 
 func (w *world) setNow(t time.Time) { w.clock.Store(t.UnixNano()) }
 
@@ -258,7 +263,7 @@ func newWorldTuned(t testing.TB, tune func(in *image.Input, put func(name string
 	profiles := policy.NewProfiles(64)
 	h2, err := New(Config{
 		Resolver: w.res, Reporter: w.rep, Profiles: profiles,
-		NeverProxied: neverIR, Now: w.now,
+		NeverProxied: neverIR, Now: w.hubNow, Steady: w.now,
 		Self: func() sharedpolicy.SelfAddrs { return sharedpolicy.SelfAddrs{DNSIP: netip.MustParseAddr(selfDNSIP)} },
 	})
 	if err != nil {

@@ -50,7 +50,9 @@ func (g *Grants) offer(sv *Serving, st *epState, src netip.Addr, qn *names.Name,
 	}
 	f := &peerv1.GrantForward{
 		GrantId: gid[:], EndpointId: st.id[:], SourcePrefix: append(src.AsSlice(), bits), NameWire: qn.Wire(),
-		Location: uint32(out.Location), GrantKind: uint32(out.Kind), ExpiresAt: h.Expires,
+		Location: uint32(out.Location), GrantKind: uint32(out.Kind),
+		// The holder's expiry is on the table's clock; the peer reads hub time.
+		ExpiresAt:       g.h.now().Add(g.table.Left(h)).Unix(),
 		SenderConfigSeq: sv.img.Seq(), DialHostWire: []byte(out.Dial),
 	}
 	if h.Client != ([16]byte{}) {
@@ -70,7 +72,7 @@ func (g *Grants) offer(sv *Serving, st *epState, src netip.Addr, qn *names.Name,
 // sendForwards moves queued forwards to the agent at the rate of 500 a second; a
 // forward the agent cannot take is unsent (4.5).
 func (g *Grants) sendForwards() {
-	now := g.h.now()
+	now := g.h.steady()
 	for i := 0; i < fwdPerTick; i++ {
 		it, ok := g.fwd.Next(now)
 		if !ok {
@@ -84,7 +86,7 @@ func (g *Grants) sendForwards() {
 }
 
 func (g *Grants) expireForwards() {
-	for _, it := range g.fwd.Expire(g.h.now(), fwdAnswerWait) {
+	for _, it := range g.fwd.Expire(g.h.steady(), fwdAnswerWait) {
 		g.table.Sent(it.Name, it.Src, it.Endpoint, it.Client, sock.GrantUnsent)
 	}
 }
@@ -131,7 +133,7 @@ func (g *Grants) replyIn(b []byte, ok bool) {
 
 // inRate is the receiving rate of 500 a second.
 func (g *Grants) inRate() bool {
-	sec := g.h.now().Unix()
+	sec := int64(g.h.steady().Sub(g.start) / time.Second)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.inSec != sec {
@@ -164,9 +166,9 @@ func (g *Grants) acceptForward(b []byte, sender [16]byte) bool {
 	if behind {
 		g.mu.Lock()
 		if len(g.waiting) < maxWaitRefused*2 {
-			until := g.h.now().Add(waitRefused)
+			until := g.h.steady().Add(waitRefused)
 			if ok {
-				until = g.h.now().Add(waitAccepted)
+				until = g.h.steady().Add(waitAccepted)
 			}
 			g.waiting = append(g.waiting, waitFwd{fwd: f, sender: sender, accepted: ok, until: until})
 		}
@@ -298,7 +300,8 @@ func (g *Grants) decideForward(f *peerv1.GrantForward, sender [16]byte, short bo
 		Name: qn.Wire(), Source: src, ASN: g.asn(src), Out: out,
 		Holder: holderFor(st, &fin, claim, client, sender), Validated: true, // the sender writes only holders of validated sources
 		EndpointCap: int(rec.GrantCap), Privileged: claim != ([16]byte{}) || inAny(st.authorized, src),
-		ExpiresAt: time.Unix(f.ExpiresAt, 0), Joins: g.joins(in, stack, &env),
+		// f.ExpiresAt is hub time: what is left of it is what the table counts down.
+		ExpiresAt: g.table.After(time.Unix(f.ExpiresAt, 0).Sub(h.now())), Joins: g.joins(in, stack, &env),
 	}
 	if short {
 		req.Short = waitAccepted
@@ -318,7 +321,7 @@ func (g *Grants) redecide() {
 	if sv == nil {
 		return
 	}
-	now := g.h.now()
+	now := g.h.steady()
 	seq := sv.img.Seq()
 	g.mu.Lock()
 	var ready []waitFwd

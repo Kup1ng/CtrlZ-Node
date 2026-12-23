@@ -66,7 +66,8 @@ type Holder struct {
 	// do, only the answer: the peer's address is left out while it is set.
 	Alone bool
 
-	// Expires and LastDecide are Unix seconds. LastDecide is the newest deciding
+	// Expires and LastDecide are Unix seconds on the table's own clock (clock.go), not
+	// hub time: Table.Left gives what remains. LastDecide is the newest deciding
 	// query, which orders the holders of a charge (4.3) and tells the one that has
 	// been silent for MaxProxyTTL (4.2 step 3).
 	Expires    int64

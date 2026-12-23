@@ -106,6 +106,13 @@ type Config struct {
 	Files  sysx.Files
 	Alert  alert.Alerter
 	Now    func() time.Time
+	// Elapsed is the time that has passed since the agent was made, on a clock that no
+	// step moves. The ages that gate what the node serves and says are read from it: no
+	// Control stream or ServerTime, the table in use, the wait for the first catalogue
+	// set and its resends, the proxy_state that says the proxy listens. Other ages of
+	// the agent are differences of two readings of Now, which hold under a step only
+	// because time.Now carries a monotonic reading. Nil derives Elapsed from Now.
+	Elapsed func() time.Duration
 
 	// Unbound's parameters; zero values take the defaults.
 	UnboundIdentified, UnboundFree unbound.Params
@@ -206,9 +213,9 @@ type Agent struct {
 	// Facts of the run, all atomics so a Heartbeat reads them under no lock.
 	hubLost     bool         // hub_unreachable is raised for the loss of Control; touched only by checkHub
 	hubOffset   atomic.Int64 // seconds to add to the node clock to get the hub's (8a.4 Clock)
-	lastST      atomic.Int64 // unix nanos of the last valid ServerTime, 0 before one
+	lastST      atomic.Int64 // stamp of the last valid ServerTime, 0 before one
 	streamUp    atomic.Bool
-	downSince   atomic.Int64 // unix nanos since which no Control stream is open
+	downSince   atomic.Int64 // stamp since which no Control stream is open, 0 from the start
 	started     time.Time
 	highHead    atomic.Uint64
 	logWake     chan struct{}
@@ -235,7 +242,7 @@ type Agent struct {
 	catAcked    atomic.Uint64
 	catWanted   atomic.Bool
 	catGateOpen atomic.Bool
-	// catWantedAt is when the log first named a reference (unix nanoseconds, 0 before): the wait of
+	// catWantedAt is when the log first named a reference (Agent.stamp, 0 before): the wait of
 	// the first image runs from there and not from the start of the agent, because a node may wait
 	// a long time for its first entry.
 	catWantedAt atomic.Int64
@@ -298,6 +305,11 @@ type Agent struct {
 	// takes the same lock after it has stored the config, always sees it.
 	certMu  sync.Mutex
 	pending []*heldBundle
+	// zkLost says that a stored bundle did not load and is to be tried again (certMu).
+	zkLost bool
+	// refusalUnsaid says that the line about a refused zone bundle is still to be
+	// written (certMu).
+	refusalUnsaid bool
 	// dnsKey is what the dns process was started with: "" for the Plain-only
 	// fallback, else the bind address of its NodeConfig. When a NodeConfig changes
 	// it, dns is restarted (it binds its listeners once, at start).
@@ -316,15 +328,23 @@ type Agent struct {
 	bindRun    bindRun
 }
 
-// heldBundle is a CertBundle that was refused only because no NodeConfig names its
-// zone yet.
+// heldBundle is a CertBundle the agent could not take yet and will offer again: no
+// NodeConfig names its zone, its leaf is outside its dates by the node clock while
+// the certificate held for its names is inside them, or it could not be written.
 type heldBundle struct {
-	cb      *hubv1.CertBundle
-	at      time.Time
+	cb *hubv1.CertBundle
+	at time.Time
+	// alerted says that a bundle of no live zone has been reported after the grace.
 	alerted bool
+	// sans are the names of a bundle that waits for its dates or for the disk, nil
+	// for one that waits for its zone; said and unstored say that the journal has the
+	// line about the dates, or about the write.
+	sans     []string
+	said     bool
+	unstored bool
 }
 
-// maxHeldBundles bounds the bundles waiting for a NodeConfig.
+// maxHeldBundles bounds the bundles that wait.
 const maxHeldBundles = 8
 
 // revKey identifies a revocation: one config_log entry yields several (an
@@ -365,7 +385,6 @@ func New(cfg Config) (*Agent, error) {
 	a := &Agent{cfg: cfg, now: cfg.Now, al: cfg.Alert, logWake: make(chan struct{}, 1), tablePoke: make(chan struct{}, 1), revPoke: make(chan struct{}, 1), revSave: make(chan struct{}, 1), imageMark: make(chan struct{}, 1), sysWakeCh: make(chan struct{}, 1), bindRun: bindRun{wake: make(chan struct{}, 1)},
 		revs: map[revKey]*policyv1.Revocation{}, revUnsynced: map[revKey]struct{}{}, acmes: map[string]*hubv1.AcmeChallenge{}, acmeSeq: map[string]uint64{}, lastPub: map[string]string{}}
 	a.started = cfg.Now()
-	a.downSince.Store(a.started.UnixNano())
 	a.nftTable.g = cfg.NftGuard
 
 	w := &fsx.Writer{Hook: cfg.FSHook}
@@ -413,7 +432,7 @@ func New(cfg Config) (*Agent, error) {
 	app, rep, err := apply.Open(apply.Config{
 		Root: root, Fetcher: blobfetch.New(a.xfer), Tables: a.push, Snapshots: verifiedSnapshots{a: a},
 		Head: a.headForApply,
-		Now:  func() int64 { return a.now().Unix() },
+		Now:  a.steadyUnix, // for push.Writer.Load, whose now TableInUse is compared with
 	})
 	if err != nil {
 		return nil, fmt.Errorf("agent: open the applied state: %w", err)
@@ -427,7 +446,7 @@ func New(cfg Config) (*Agent, error) {
 
 	key, _ := cfg.Identity.Key().PrivateKey.(*ecdsa.PrivateKey)
 	a.zk = &zonekeys.Store{Root: root, Key: key, Zones: a.zones, Now: cfg.Now}
-	a.zoneKeys, _ = a.zk.LoadAll()
+	a.loadZoneKeys()
 
 	a.probe = probe.New(probe.Config{
 		// Every live zone, never zones[0]: the list is sorted, not marked, so the first

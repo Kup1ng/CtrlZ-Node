@@ -33,6 +33,7 @@ package unbound
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net"
 	"net/netip"
@@ -120,6 +121,8 @@ func (h *hostile) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	case name == "." && q.Qtype == dns.TypeNS:
 		m.Answer = []dns.RR{mustRR(". 3600 IN NS A.ROOT-SERVERS.NET.")}
 		m.Extra = []dns.RR{mustRR("A.ROOT-SERVERS.NET. 3600 IN A " + rootAddr)}
+	case name == "." && q.Qtype == dns.TypeSOA:
+		m.Answer = []dns.RR{mustRR(labSOA)}
 	case q.Qtype == dns.TypeA || q.Qtype == dns.TypeAAAA:
 		h.answer(m, q, name)
 	default:
@@ -237,6 +240,28 @@ func labBinary(t *testing.T, dir string) string {
 		t.Logf("unbound -V failed: %v", err)
 	}
 	return dst
+}
+
+// writeLabTrust writes the two root files labParams points the processes at: a fixture anchor for
+// the name "invalid." and hints that name one root server at addr.
+func writeLabTrust(t *testing.T, dir, addr string) {
+	t.Helper()
+	anchor := &dns.DNSKEY{
+		Hdr:       dns.RR_Header{Name: "invalid.", Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 3600},
+		Flags:     257,
+		Protocol:  3,
+		Algorithm: dns.ECDSAP256SHA256,
+	}
+	if _, err := anchor.Generate(256); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "anchor.key"), []byte(anchor.String()+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hints := ". 3600000 IN NS A.ROOT-SERVERS.NET.\nA.ROOT-SERVERS.NET. 3600000 IN A " + addr + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "root.hints"), []byte(hints), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // labParams are the production parameters of a kind with only what a lab host
@@ -475,23 +500,14 @@ func TestInjectionLab(t *testing.T) {
 		return fmt.Sprintf("port %d", port)
 	}}
 	h.start(t)
+	// And the walk with no Unbound. This root answers every name itself and refers to nobody, as a box on the way that took
+	// port 53 over does, so it must not count as the outside. Mutation caught: a walk that takes the root's own answer. The walk
+	// that does count, through a referral, is TestProbeOutside.
+	if ProbeOutside(context.Background(), []netip.AddrPort{netip.AddrPortFrom(netip.MustParseAddr(rootAddr), 53)}) == nil {
+		t.Error("a root that answers the name itself and refers to nobody counted as the outside")
+	}
 
-	anchor := &dns.DNSKEY{
-		Hdr:       dns.RR_Header{Name: "invalid.", Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 3600},
-		Flags:     257,
-		Protocol:  3,
-		Algorithm: dns.ECDSAP256SHA256,
-	}
-	if _, err := anchor.Generate(256); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "anchor.key"), []byte(anchor.String()+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	hints := ". 3600000 IN NS A.ROOT-SERVERS.NET.\nA.ROOT-SERVERS.NET. 3600000 IN A " + rootAddr + "\n"
-	if err := os.WriteFile(filepath.Join(dir, "root.hints"), []byte(hints), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeLabTrust(t, dir, rootAddr)
 
 	bin := labBinary(t, dir)
 	startUnbound(t, bin, dir, "identified", idP, nil)
@@ -529,6 +545,14 @@ func TestInjectionLab(t *testing.T) {
 			wantA("good6.example.", dns.TypeAAAA, "2001:4860:4860::8888")
 			// An alias to a public name passes too, the chain included.
 			wantA("chain-good.example.", dns.TypeA, "11.0.0.80")
+
+			// The upgrade's two questions through the network, on a process that resolves.
+			if err := ProbeRootSOA(context.Background(), proc.at.String()); err != nil {
+				t.Errorf("the root's SOA through the lab root: %v", err)
+			}
+			if err := ProbeRandomName(context.Background(), proc.at.String()); err != nil {
+				t.Errorf("a new name through the lab root: %v", err)
+			}
 
 			// The fast fake reply: whatever Unbound does with the reply, no non-public
 			// address may reach the client from any section, and the names the reply tried

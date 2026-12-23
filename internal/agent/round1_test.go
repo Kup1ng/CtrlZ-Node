@@ -37,6 +37,12 @@ func zoneNames(zone string) []string { return []string{zone, "*." + zone, "*.ver
 // certBundleMsg is the hub's CertBundle for a zone, sealed to the lab node's key.
 func (l *lab) certBundleMsg(zone string) *hubv1.HubMessage {
 	l.t.Helper()
+	return l.certBundleSince(zone, time.Now().Add(-time.Minute))
+}
+
+// certBundleSince is certBundleMsg with a leaf that is valid from notBefore.
+func (l *lab) certBundleSince(zone string, notBefore time.Time) *hubv1.HubMessage {
+	l.t.Helper()
 	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	ctmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "zone ca"}, NotBefore: time.Now().Add(-time.Hour),
 		NotAfter: time.Now().Add(24 * time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
@@ -48,7 +54,7 @@ func (l *lab) certBundleMsg(zone string) *hubv1.HubMessage {
 	lk, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	notAfter := time.Now().Add(2 * time.Hour)
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: zone}, DNSNames: zoneNames(zone),
-		NotBefore: time.Now().Add(-time.Minute), NotAfter: notAfter, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+		NotBefore: notBefore, NotAfter: notAfter, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, &lk.PublicKey, caKey)
 	if err != nil {
 		l.t.Fatal(err)

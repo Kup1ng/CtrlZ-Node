@@ -115,13 +115,16 @@ func (q *FwdQueue) Answer(id [16]byte) (*FwdItem, bool) {
 }
 
 // Expire returns the forwards that have waited longer than d for an answer, which
-// the caller takes as `unsent`; a late answer for one is dropped.
+// the caller takes as `unsent`; a late answer for one is dropped. now, like the one of
+// Next, is of a clock of elapsed time; a forward dated after it is from a clock that
+// has gone back and is expired too, or it would hold one of the unanswered places
+// until the old time came back.
 func (q *FwdQueue) Expire(now time.Time, d time.Duration) []*FwdItem {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	var out []*FwdItem
 	for id, it := range q.pending {
-		if now.Sub(it.sentAt) > d {
+		if now.Sub(it.sentAt) > d || now.Before(it.sentAt) {
 			out = append(out, it)
 			delete(q.pending, id)
 		}

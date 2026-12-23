@@ -102,7 +102,7 @@ func (a *Agent) onCatalogAck(version uint64, errCode string) {
 		if wait > catalog.BackoffMax || wait <= 0 {
 			wait = catalog.BackoffMax
 		}
-		a.catRetryAt.Store(a.now().Add(wait).UnixNano())
+		a.catRetryAt.Store(int64(a.elapsed() + wait))
 	}
 }
 
@@ -110,7 +110,7 @@ func (a *Agent) onCatalogAck(version uint64, errCode string) {
 // it for a reason of its own host and the wait is over.
 func (a *Agent) catalogRetryTick() {
 	at := a.catRetryAt.Load()
-	if at == 0 || a.now().UnixNano() < at || a.cat == nil || !a.catRetryAt.CompareAndSwap(at, 0) {
+	if at == 0 || int64(a.elapsed()) < at || a.cat == nil || !a.catRetryAt.CompareAndSwap(at, 0) {
 		return
 	}
 	ref := a.cat.Serving()
@@ -143,7 +143,9 @@ func (a *Agent) imageGateOpen() bool {
 	if wait == 0 {
 		wait = firstSetWait
 	}
-	if at := a.catWantedAt.Load(); at != 0 && a.now().UnixNano()-at >= int64(wait) {
+	// Elapsed time: after a clock set back, a new node would otherwise keep its first
+	// image, and refuse every name, for the length of the step.
+	if at := a.catWantedAt.Load(); at != 0 && a.since(at) >= wait {
 		a.catGateOpen.Store(true)
 		return true
 	}
@@ -197,7 +199,7 @@ func (a *Agent) gateTick() {
 // that came with it.
 func (a *Agent) catalogWanted(ref *policyv1.CatalogRef) {
 	if ref != nil {
-		a.catWantedAt.CompareAndSwap(0, a.now().UnixNano())
+		a.catWantedAt.CompareAndSwap(0, a.stamp())
 	}
 	a.catWanted.Store(ref != nil)
 	if a.cat != nil {

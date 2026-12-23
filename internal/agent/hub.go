@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"sort"
+	"syscall"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -32,12 +34,34 @@ const PanelStaleAfter = push.PanelStaleAfter
 // an old push from being replayed under a wrong clock.
 func (a *Agent) hubNow() int64 { return a.now().Unix() + a.hubOffset.Load() }
 
+// elapsed is how long the agent has run. See Config.Elapsed.
+func (a *Agent) elapsed() time.Duration {
+	if a.cfg.Elapsed != nil {
+		return a.cfg.Elapsed()
+	}
+	return a.now().Sub(a.started) // both carry the monotonic reading of time.Now
+}
+
+// stamp is elapsed() as the atomics keep it: one more, so that 0 is "never".
+func (a *Agent) stamp() int64 { return int64(a.elapsed()) + 1 }
+
+// since is the time passed after a stamp. Since "never" it is all the agent has
+// run.
+func (a *Agent) since(stamp int64) time.Duration {
+	return a.elapsed() - time.Duration(max(stamp-1, 0))
+}
+
+// steadyUnix is Unix seconds that count on from the start of the agent: the wall
+// time of the start plus what has passed, so that a later step of the node clock is
+// not in it. It is what push.Writer times "table in use" with.
+func (a *Agent) steadyUnix() int64 { return a.started.Add(a.elapsed()).Unix() }
+
 // ---- callbacks that run on the receive loop: memory only, no waiting.
 
 func (a *Agent) onServerTime(now int64) {
 	off := now - a.now().Unix()
 	a.hubOffset.Store(off)
-	a.lastST.Store(a.now().UnixNano())
+	a.lastST.Store(a.stamp())
 	a.facts.ServerTime()
 	if off > 2 || off < -2 {
 		a.al.Alert(alert.Alert{Code: alert.Skew, Detail: "the node clock differs from the hub's by more than 2 s"})
@@ -66,7 +90,7 @@ func (a *Agent) onFreeOff(version uint64) {
 func (a *Agent) onStream(up bool) {
 	a.streamUp.Store(up)
 	if !up {
-		a.downSince.Store(a.now().UnixNano())
+		a.downSince.Store(a.stamp())
 	}
 	a.pokeTable()
 }
@@ -89,15 +113,11 @@ func (a *Agent) panelStale() bool {
 // Control stream has been open (zero while one is), and how long since the last valid
 // ServerTime (since the start, before the first).
 func (a *Agent) controlClocks() (streamDownFor, sinceServerTime time.Duration) {
-	now := a.now()
 	if !a.streamUp.Load() {
-		streamDownFor = now.Sub(time.Unix(0, a.downSince.Load()))
+		streamDownFor = a.since(a.downSince.Load())
 	}
-	last := time.Unix(0, a.lastST.Load())
-	if a.lastST.Load() == 0 {
-		last = a.started
-	}
-	return streamDownFor, now.Sub(last)
+	// Before the first ServerTime the stamp is "never", which counts from the start.
+	return streamDownFor, a.since(a.lastST.Load())
 }
 
 // hubWatchLoop tells the owner that the hub cannot be reached. Until now a node cut
@@ -548,10 +568,10 @@ func (a *Agent) storeNodeConfig(ctx context.Context, held, c, kept *hubv1.NodeCo
 	})
 }
 
-// onCertBundle takes a CertBundle. The names of a bundle are checked against the
-// zones of the NodeConfig, which may not be stored yet when the bundle is handled
-// (separate workers): a bundle refused for that reason alone is held and offered
-// again after the next NodeConfig, never dropped.
+// onCertBundle takes a CertBundle. The hub sends one once a stream, so a bundle that
+// is refused for the moment only is held and offered again, never dropped: its zone
+// may be named by a NodeConfig that has not been handled yet (separate workers), its
+// dates are judged by a node clock that may be off, and the disk may be full.
 func (a *Agent) onCertBundle(ctx context.Context, cb *hubv1.CertBundle) {
 	// A block intermediate is for the block part, not for a zone (p4b-proxy 10.3).
 	if cb.GetUse() == hubv1.CertUse_CERT_USE_BLOCK_INTERMEDIATE {
@@ -560,31 +580,105 @@ func (a *Agent) onCertBundle(ctx context.Context, cb *hubv1.CertBundle) {
 	}
 	a.certMu.Lock()
 	defer a.certMu.Unlock()
-	if a.acceptBundle(cb) {
-		return
-	}
-	for i, h := range a.pending {
-		if proto.Equal(h.cb, cb) {
-			a.pending = append(a.pending[:i], a.pending[i+1:]...)
-			break
-		}
-	}
-	a.pending = append(a.pending, &heldBundle{cb: cb, at: a.now()})
-	if len(a.pending) > maxHeldBundles {
-		a.pending = a.pending[1:]
-		a.al.Alert(alert.Alert{Code: alert.CertBundleRefused, Detail: "too many certificate bundles wait for a zone"})
+	h := &heldBundle{cb: cb, at: a.now()}
+	if !a.acceptBundle(h) {
+		a.holdBundle(h)
 	}
 }
 
-// acceptBundle reports whether the bundle is settled: accepted, or refused for good
-// (and alerted). False means it should be held. certMu is held by the caller.
-func (a *Agent) acceptBundle(cb *hubv1.CertBundle) bool {
-	c, err := a.zk.Accept(cb)
+// holdBundle keeps h to be offered again. The same bundle held before, and one that
+// waits for its dates under the same names, give way to it, so renewals do not use
+// the bound up. certMu is held by the caller.
+func (a *Agent) holdBundle(h *heldBundle) {
+	a.pending = slices.DeleteFunc(a.pending, func(o *heldBundle) bool {
+		return proto.Equal(o.cb, h.cb) || h.sans != nil && o.sans != nil && sameSANs(o.sans, h.sans)
+	})
+	a.pending = append(a.pending, h)
+	if len(a.pending) > maxHeldBundles {
+		a.pending = a.pending[1:]
+		a.al.Alert(alert.Alert{Code: alert.CertBundleRefused, Detail: "too many certificate bundles wait to be taken"})
+	}
+}
+
+// offerHeld offers every held bundle again, the oldest first, so that of two for the
+// same names the newer stays. certMu is held by the caller.
+func (a *Agent) offerHeld() {
+	held := a.pending
+	a.pending = nil
+	for _, h := range held {
+		if !a.acceptBundle(h) {
+			a.pending = append(a.pending, h)
+		}
+	}
+}
+
+// retryHeldBundles is offerHeld on the sweep: a date is reached, and a clock is set
+// right, with no message from anyone.
+func (a *Agent) retryHeldBundles() {
+	a.certMu.Lock()
+	defer a.certMu.Unlock()
+	a.offerHeld()
+	if a.refusalUnsaid {
+		a.sayRefusal()
+	}
+}
+
+// sayRefusal writes the line of a zone bundle that was refused for good. A block
+// intermediate's refusal has the same code and can repeat every minute, so a line the
+// bound held back is asked again on the sweep until it is written. certMu is held by
+// the caller.
+func (a *Agent) sayRefusal() {
+	a.refusalUnsaid = !alert.Raise(a.al, alert.Alert{Code: alert.CertBundleRefused, Detail: "a zone CertBundle was refused"})
+}
+
+// acceptBundle reports whether h is settled: taken, or refused for good (and
+// alerted). False means it should be held. certMu is held by the caller.
+func (a *Agent) acceptBundle(h *heldBundle) bool {
+	c, err := a.zk.Accept(h.cb)
+	h.sans = nil
+	if errors.Is(err, zonekeys.ErrNotValidNow) {
+		// It never takes the place of a certificate that is inside its dates: with a
+		// panel clock ahead, the new leaf is one that clients would refuse. With no such
+		// certificate it is taken as it is, as LoadAll takes a stored one: a client
+		// judges the dates, and a node clock that is off must not leave the zone with
+		// no certificate at all.
+		now := a.now()
+		a.mu.Lock()
+		valid := slices.ContainsFunc(a.zoneKeys, func(z *zonekeys.Cert) bool { return sameSANs(z.SANs, c.SANs) && z.ValidAt(now) })
+		a.mu.Unlock()
+		if valid {
+			h.sans = c.SANs
+			if !h.said {
+				// Raise: a line held back by the one-a-minute bound is asked again at the
+				// next offer.
+				h.said = alert.Raise(a.al, alert.Alert{Code: alert.CertBundleDates, Detail: "a CertBundle outside its dates by the node clock waits; the certificate held stays"})
+			}
+			return false
+		}
+		if err = a.zk.Keep(h.cb, c); err == nil {
+			a.al.Alert(alert.Alert{Code: alert.CertBundleDates, Detail: "a CertBundle outside its dates by the node clock was taken: none inside its dates is held for its names"})
+		}
+	}
+	if errors.Is(err, zonekeys.ErrStore) {
+		// A refusal of the moment like the others: a disk that was full takes the
+		// bundle at a later offer. The names let a newer bundle take its place.
+		h.sans = c.SANs
+		if !h.unstored {
+			detail := "a zone CertBundle could not be written to disk; it is tried again"
+			// The errno alone: it says why, and holds no path and nothing of the bundle.
+			var no syscall.Errno
+			if errors.As(err, &no) {
+				detail += ": " + no.Error()
+			}
+			h.unstored = alert.Raise(a.al, alert.Alert{Code: alert.CertBundleUnstored, Detail: detail})
+		}
+		return false
+	}
 	if err != nil {
 		if errors.Is(err, zonekeys.ErrNoZones) || errors.Is(err, zonekeys.ErrNotLiveZone) {
 			return false
 		}
-		a.al.Alert(alert.Alert{Code: alert.CertBundleRefused, Detail: "a CertBundle was refused"})
+		a.sayRefusal()
 		return true
 	}
 	a.mu.Lock()
@@ -596,6 +690,9 @@ func (a *Agent) acceptBundle(cb *hubv1.CertBundle) bool {
 	}
 	a.zoneKeys = append(kept, c)
 	a.mu.Unlock()
+	// What waited for the dates of these names is older than what was just taken:
+	// offered later, it would put the older certificate back.
+	a.pending = slices.DeleteFunc(a.pending, func(o *heldBundle) bool { return o.sans != nil && sameSANs(o.sans, c.SANs) })
 	a.publishZoneKey(c)
 	return true
 }
@@ -629,14 +726,46 @@ func (a *Agent) afterConfigCerts() {
 	// The file goes last: it is what a restart reads, and a dns that connects once the
 	// file is gone must not be handed the snapshot slot of the retired key.
 	a.zk.Prune(zs)
-	rest := a.pending[:0:0]
-	for _, h := range a.pending {
-		if a.acceptBundle(h.cb) {
-			continue
-		}
-		rest = append(rest, h)
+	a.offerHeld()
+}
+
+// loadZoneKeys is the start of the zone certificates: what is stored, with no hub. A
+// bundle that does not load is said aloud, or a node cut off from the hub would serve
+// no certificate for the zone and nothing about why (NODE-STATE-3). It runs in New,
+// before there is another goroutine.
+func (a *Agent) loadZoneKeys() {
+	certs, bad := a.zk.LoadAll()
+	a.zoneKeys, a.zkLost = certs, bad > 0
+	if a.zkLost {
+		a.al.Alert(alert.Alert{Code: alert.CertBundleUnreadable, Detail: "a stored zone certificate could not be loaded at start"})
 	}
-	a.pending = rest
+}
+
+// retryZoneKeys loads the stored bundles again while one of them did not load, since
+// what refused it can pass: a read that failed once, or a NodeConfig on disk that was
+// a generation old and did not name the zone yet. Without it the node would wait for
+// the hub to send the bundle again. A certificate already held is not replaced: what
+// came since the start is at least as new as the file. It does not alert again.
+func (a *Agent) retryZoneKeys() {
+	a.certMu.Lock()
+	defer a.certMu.Unlock()
+	if !a.zkLost {
+		return
+	}
+	certs, bad := a.zk.LoadAll()
+	a.zkLost = bad > 0
+	var found []*zonekeys.Cert
+	a.mu.Lock()
+	for _, c := range certs {
+		if !slices.ContainsFunc(a.zoneKeys, func(z *zonekeys.Cert) bool { return sameSANs(z.SANs, c.SANs) }) {
+			a.zoneKeys = append(a.zoneKeys, c)
+			found = append(found, c)
+		}
+	}
+	a.mu.Unlock()
+	for _, c := range found {
+		a.publishZoneKey(c)
+	}
 }
 
 func sameSANs(a, b []string) bool {
@@ -728,6 +857,7 @@ func upstreamHealth(in []sock.Health) []*hubv1.UpstreamHealth {
 // alertStaleBundles says once, for each CertBundle that has waited longer than the
 // grace for a NodeConfig that names its zone, that it names no live zone. A bundle
 // that only overtook its NodeConfig is settled within moments and never reaches this.
+// One that waits for its dates has its own line (acceptBundle).
 func (a *Agent) alertStaleBundles() {
 	grace := a.cfg.HeldBundleGrace
 	if grace == 0 {
@@ -736,9 +866,8 @@ func (a *Agent) alertStaleBundles() {
 	a.certMu.Lock()
 	defer a.certMu.Unlock()
 	for _, h := range a.pending {
-		if !h.alerted && a.now().Sub(h.at) >= grace {
-			h.alerted = true
-			a.al.Alert(alert.Alert{Code: alert.CertBundleRefused, Detail: "a CertBundle names no live zone"})
+		if h.sans == nil && !h.alerted && a.now().Sub(h.at) >= grace {
+			h.alerted = alert.Raise(a.al, alert.Alert{Code: alert.CertBundleRefused, Detail: "a CertBundle names no live zone"})
 		}
 	}
 }

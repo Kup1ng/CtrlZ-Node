@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"io/fs"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -167,13 +168,79 @@ func TestRefusals(t *testing.T) {
 	if certs, bad := f.st.LoadAll(); len(certs) != 0 || bad != 0 {
 		t.Errorf("a refused bundle was stored: %d %d", len(certs), bad)
 	}
-	// stored bundles that expired are skipped at start
+}
+
+// NODE-STATE-3: a node that starts with a wrong clock and no hub has no other copy
+// of its certificate. Catches: LoadAll judging the leaf's dates by the node clock.
+func TestStoredBundleLoadsWhateverTheNodeClockSays(t *testing.T) {
+	f := newFixture(t)
+	arrived := f.now
+	cb := f.bundle(zoneSANs, f.now.Add(time.Hour), &f.nodeKey.PublicKey)
+	if _, err := f.st.Accept(cb); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []time.Duration{-10 * 365 * 24 * time.Hour, 10 * 365 * 24 * time.Hour} {
+		f.now = arrived.Add(step)
+		if certs, bad := f.st.LoadAll(); len(certs) != 1 || bad != 0 {
+			t.Errorf("clock off by %v: %d certs, %d bad", step, len(certs), bad)
+		}
+		// Arrival is still judged: there the node keeps what it has and alerts.
+		if _, err := f.st.Accept(cb); err == nil {
+			t.Errorf("clock off by %v: a bundle outside its dates was accepted", step)
+		}
+	}
+}
+
+// Catches: Prune still judging dates, which would keep an expired bundle of a zone
+// that is gone for ever.
+func TestPruneRemovesAnExpiredBundleOfARetiredZone(t *testing.T) {
+	f := newFixture(t)
 	if _, err := f.st.Accept(f.bundle(zoneSANs, f.now.Add(time.Hour), &f.nodeKey.PublicKey)); err != nil {
 		t.Fatal(err)
 	}
 	f.now = f.now.Add(3 * time.Hour)
-	if certs, bad := f.st.LoadAll(); len(certs) != 0 || bad != 1 {
-		t.Errorf("expired: %d certs, %d bad", len(certs), bad)
+	f.st.Zones = func() []string { return []string{"dns.other.org"} }
+	if gone := f.st.Prune([]string{"dns.other.org"}); len(gone) != 1 {
+		t.Fatalf("removed %d bundles", len(gone))
+	}
+	if certs, bad := f.st.LoadAll(); len(certs) != 0 || bad != 0 {
+		t.Errorf("%d certs, %d bad after Prune", len(certs), bad)
+	}
+}
+
+// Catches: LoadAll dropping a read error, so the caller is told that nothing was lost.
+func TestLoadAllCountsWhatItCannotRead(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.st.Accept(f.bundle(zoneSANs, f.now.Add(time.Hour), &f.nodeKey.PublicKey)); err != nil {
+		t.Fatal(err)
+	}
+	dir := f.st.Root.Path(store.DirKeys)
+	ents, err := os.ReadDir(dir)
+	if err != nil || len(ents) == 0 {
+		t.Fatalf("setup: %v, %d files", err, len(ents))
+	}
+	for _, e := range ents {
+		if err := os.WriteFile(filepath.Join(dir, e.Name()), []byte("damaged"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if certs, bad := f.st.LoadAll(); len(certs) != 0 || bad == 0 {
+		t.Errorf("damaged: %d certs, %d bad", len(certs), bad)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if certs, bad := f.st.LoadAll(); len(certs) != 0 || bad != 0 {
+		t.Errorf("no directory: %d certs, %d bad", len(certs), bad)
+	}
+	if err := os.WriteFile(dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadDir(dir); errors.Is(err, fs.ErrNotExist) {
+		return // Windows calls this "not found"; on Linux, where nodes run, it is "not a directory"
+	}
+	if _, bad := f.st.LoadAll(); bad != 1 {
+		t.Errorf("unreadable directory: %d bad", bad)
 	}
 }
 
@@ -335,5 +402,36 @@ func TestChainsMadeByHubpkiHaveOneProbeRoot(t *testing.T) {
 				t.Fatalf("%d probe roots, want 1 and it is the CA", roots)
 			}
 		})
+	}
+}
+
+// NCLOCK-S1-1. Catches: a date refusal that cannot be told from a bad bundle, so the
+// agent has nothing to hold; the dates judged before the other checks, so a bundle
+// that is also wrong is held as if it were not; and Accept keeping what is outside its
+// dates.
+func TestADateRefusalIsToldApartAndNothingElseIs(t *testing.T) {
+	f := newFixture(t)
+	arrived := f.now
+	cb := f.bundle(zoneSANs, f.now.Add(time.Hour), &f.nodeKey.PublicKey)
+	foreign := f.bundle([]string{"dns.other.org", "*.dns.other.org", "*.verify.dns.other.org"}, f.now.Add(time.Hour), &f.nodeKey.PublicKey)
+	f.now = arrived.Add(-time.Hour)
+	if c, err := f.st.Accept(foreign); c != nil || !errors.Is(err, ErrNotLiveZone) {
+		t.Errorf("another zone's bundle with a wrong clock: cert %v, %v", c != nil, err)
+	}
+	c, err := f.st.Accept(cb)
+	if !errors.Is(err, ErrNotValidNow) || c == nil {
+		t.Fatalf("cert %v, %v", c != nil, err)
+	}
+	if c.ValidAt(f.now) || !c.ValidAt(arrived) {
+		t.Errorf("dates %d to %d", c.NotBefore, c.NotAfter)
+	}
+	if certs, _ := f.st.LoadAll(); len(certs) != 0 {
+		t.Fatalf("Accept stored %d", len(certs))
+	}
+	if err := f.st.Keep(cb, c); err != nil {
+		t.Fatal(err)
+	}
+	if certs, bad := f.st.LoadAll(); len(certs) != 1 || bad != 0 {
+		t.Errorf("after Keep: %d certs, %d bad", len(certs), bad)
 	}
 }

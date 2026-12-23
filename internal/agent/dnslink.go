@@ -287,7 +287,7 @@ func (a *Agent) writeServing(serving bool) {
 func (a *Agent) publishTableAndFacts() {
 	now := a.now()
 	st := a.push.Status()
-	tb := a.push.TableInUse(now.Unix())
+	tb := a.push.TableInUse(a.steadyUnix())
 	built := a.push.Table()
 
 	// The drain rule watches every table the node applies, in use or not.
@@ -400,7 +400,9 @@ func (a *Agent) sweepLoop(ctx context.Context) {
 		a.dropAppliedRevocations()
 		a.gateTick()
 		a.catalogRetryTick()
+		a.retryHeldBundles()
 		a.alertStaleBundles()
+		a.retryZoneKeys()
 		now := a.hubNow()
 		a.mu.Lock()
 		for k, c := range a.acmes {

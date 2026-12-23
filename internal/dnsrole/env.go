@@ -75,9 +75,11 @@ type Env struct {
 	// held is the role-check hold (SC 5.2b): the Plain listeners answer only the role TXT
 	// and REFUSED while it is set.
 	held atomic.Bool
-	// downSince is the Unix nanosecond since which the agent socket has been down, 0
-	// while it is up. A dns that has never connected counts from its own start.
-	downSince atomic.Int64
+	// downSince is when the agent socket went down, nil while it is up. A dns that has
+	// never connected counts from its own start. A time.Time and not Unix nanoseconds,
+	// so that it keeps its monotonic reading and a step of the node clock is not in the
+	// age.
+	downSince atomic.Pointer[time.Time]
 	now       func() time.Time // the clock, replaced by a test
 	zones     atomic.Pointer[[]names.Name]
 	imgName   atomic.Pointer[string]
@@ -126,7 +128,8 @@ type keyCert struct {
 func newEnv() *Env {
 	e := &Env{acme: map[string]sock.Acme{}, acmeSeq: map[string]uint64{}, now: time.Now, ctx: context.Background(), geo: geo.New()}
 	e.served, e.endServed = context.WithCancel(context.Background())
-	e.downSince.Store(e.now().UnixNano())
+	start := e.now()
+	e.downSince.Store(&start)
 	return e
 }
 
@@ -178,7 +181,7 @@ func (e *Env) Tables() TableState {
 	// last sent is the last run's: left as it is, a node whose agent is down would
 	// keep answering hostnames from a table the hub may have moved past, instead of
 	// falling back to its own view of its peers (SC 8a.5).
-	if ds := e.downSince.Load(); ds != 0 && e.now().Sub(time.Unix(0, ds)) >= panelStaleAfter {
+	if ds := e.downSince.Load(); ds != nil && e.now().Sub(*ds) >= panelStaleAfter {
 		st.Local.PanelStale = true
 	}
 	return st
@@ -373,9 +376,10 @@ func (e *Env) setLink(up bool) {
 	e.linkUp.Store(up)
 	e.facts.Store(nil)
 	if up {
-		e.downSince.Store(0)
+		e.downSince.Store(nil)
 	} else {
-		e.downSince.CompareAndSwap(0, e.now().UnixNano())
+		now := e.now()
+		e.downSince.CompareAndSwap(nil, &now) // the first moment of this outage
 	}
 }
 

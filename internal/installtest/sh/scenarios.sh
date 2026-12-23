@@ -1169,6 +1169,17 @@ sc_apply_debs() {
 	grep -q 'nothing to install' /tmp/out || fail "second rollback did something: $(cat /tmp/out)"
 	eq "$(ver unbound)" "$H" 'the host update after the second rollback'
 
+	# The command adds what an earlier unfinished run handed to apt: a package at either of its
+	# versions is put back, one the record only leaves alone is not, and a host update still stays.
+	printf 'unbound %s\nunbound %s\nlibunbound8 -\ndns-root-data -\n' "$N" "$K" >/tmp/rec2
+	run rollback --stage /tmp/old --before /tmp/rec2 || fail "rollback over two versions: $(cat /tmp/out)"
+	eq "$(ver unbound)" "$H" 'the host update was taken down by a record of two versions'
+	printf 'unbound %s\nunbound %s\nlibunbound8 -\ndns-root-data -\n' "$N" "$H" >/tmp/rec2
+	run rollback --stage /tmp/kept --before /tmp/rec2 || fail "rollback to the second version: $(cat /tmp/out)"
+	eq "$(ver unbound)" "$K" 'unbound at the second version of the record was not put back'
+	eq "$(ver libunbound8)" "$K" 'libunbound8 that the record leaves alone'
+	dpkg -i "/tmp/host/debs/unbound_${H}_all.deb" >/dev/null 2>&1 || fail 'the host update of unbound, again'
+
 	# Without a record the rollback puts back every owned package that differs.
 	run rollback --stage /tmp/kept || fail "rollback without a record: $(cat /tmp/out)"
 	eq "$(ver unbound)" "$K" 'unbound after the rollback without a record'

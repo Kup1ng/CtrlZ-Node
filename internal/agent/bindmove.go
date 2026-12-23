@@ -481,7 +481,7 @@ func (a *Agent) onProxyState(m *sock.Msg) {
 	}
 	s := m.ProxyState
 	a.bindRun.proxyUp.Store(s.Listening)
-	a.bindRun.proxyAt.Store(a.now().UnixNano())
+	a.bindRun.proxyAt.Store(a.stamp())
 	if ip, err := netip.ParseAddr(s.DNSBind); err == nil && !ip.IsUnspecified() && !ip.IsMulticast() {
 		ip = ip.Unmap()
 		a.bindRun.dnsBound.Store(&ip)
@@ -492,9 +492,9 @@ func (a *Agent) onProxyState(m *sock.Msg) {
 	}
 }
 
-func (a *Agent) proxyListens(now time.Time) bool {
+func (a *Agent) proxyListens() bool {
 	at := a.bindRun.proxyAt.Load()
-	return at != 0 && now.Sub(time.Unix(0, at)) < proxyStateFresh && a.bindRun.proxyUp.Load()
+	return at != 0 && a.since(at) < proxyStateFresh && a.bindRun.proxyUp.Load()
 }
 
 // finishDNSMove is the tail of a move that dns reported done, as finishDNSRestart is of a
@@ -533,7 +533,7 @@ func (a *Agent) bindError() hubv1.BindError {
 	if a.bindRun.dnsMoving.Load() && !a.bind.dnsSince.IsZero() && now.Sub(a.bind.dnsSince) >= judge {
 		return hubv1.BindError_BIND_ERROR_DNS_FAILED
 	}
-	if !a.bind.proxySince.IsZero() && now.Sub(a.bind.proxySince) >= judge && !a.proxyListens(now) {
+	if !a.bind.proxySince.IsZero() && now.Sub(a.bind.proxySince) >= judge && !a.proxyListens() {
 		return hubv1.BindError_BIND_ERROR_PROXY_FAILED
 	}
 	return hubv1.BindError_BIND_ERROR_UNSPECIFIED
@@ -561,7 +561,7 @@ func (a *Agent) checkMoves() {
 	}
 	poke := false
 	a.bind.mu.Lock()
-	if !a.bind.proxySince.IsZero() && now.Sub(a.bind.proxySince) >= judge && a.proxyListens(now) {
+	if !a.bind.proxySince.IsZero() && now.Sub(a.bind.proxySince) >= judge && a.proxyListens() {
 		a.bind.proxySince, a.bind.proxyGrace = time.Time{}, now.Add(bindGrace)
 	}
 	if a.bind.dnsOld.IsValid() && !a.bindRun.dnsMoving.Load() && !a.bind.dnsGrace.IsZero() && !now.Before(a.bind.dnsGrace) {

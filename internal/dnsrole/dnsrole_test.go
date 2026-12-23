@@ -539,7 +539,8 @@ func TestPanelIsStaleOnceTheAgentIsGoneFor30Seconds(t *testing.T) {
 	e := newEnv()
 	clock := time.Now()
 	e.now = func() time.Time { return clock }
-	e.downSince.Store(clock.UnixNano())
+	start := clock
+	e.downSince.Store(&start)
 	mem, _ := proto.Marshal(storetest.Table(3, 0))
 	m := &sock.Table{Member: mem, Version: 5, InUse: true, PanelStale: false, Self: storetest.NodeID(1), PeerDown: [][]byte{storetest.NodeID(2)}}
 	e.setLink(true)
@@ -565,7 +566,8 @@ func TestPanelIsStaleOnceTheAgentIsGoneFor30Seconds(t *testing.T) {
 	e2 := newEnv()
 	c2 := time.Now()
 	e2.now = func() time.Time { return c2 }
-	e2.downSince.Store(c2.UnixNano())
+	start2 := c2
+	e2.downSince.Store(&start2)
 	c2 = c2.Add(31 * time.Second)
 	if !e2.Tables().Local.PanelStale {
 		t.Fatal("a dns that never saw the agent is not stale after 30 s")

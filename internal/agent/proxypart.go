@@ -19,8 +19,9 @@ type proxyPart struct {
 	faults *Faults
 	now    func() time.Time
 
-	// at is the Unix nanosecond of the last proxy_state, 0 before the first.
-	at        atomic.Int64
+	// at is when the last proxy_state came, nil before the first. It is a time.Time and
+	// not a number, so that fresh keeps the monotonic reading.
+	at        atomic.Pointer[time.Time]
 	listening atomic.Bool
 	open      atomic.Uint32
 }
@@ -54,7 +55,8 @@ func (p *proxyPart) onDNS(m *sock.Msg) {
 	s := m.ProxyState
 	p.listening.Store(s.Listening)
 	p.open.Store(s.Open)
-	p.at.Store(p.now().UnixNano())
+	now := p.now()
+	p.at.Store(&now)
 	p.faults.Set(hubv1.NodeFault_NODE_FAULT_GRANTS_FULL, s.Full)
 }
 
@@ -62,7 +64,7 @@ func (p *proxyPart) onDNS(m *sock.Msg) {
 // last words must not stand for a state nobody has seen.
 func (p *proxyPart) fresh() bool {
 	at := p.at.Load()
-	return at != 0 && p.now().Sub(time.Unix(0, at)) < proxyStateFresh
+	return at != nil && p.now().Sub(*at) < proxyStateFresh
 }
 
 // Run ends with the agent; a stale `full` is cleared here, since no message will.

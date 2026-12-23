@@ -92,14 +92,14 @@ func TestAHostFaultAtDNSSchedulesAResendWithABackoff(t *testing.T) {
 	}
 	for i, want := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second} {
 		a.onCatalogAck(1, "io")
-		if got := time.Duration(a.catRetryAt.Load() - now.UnixNano()); got != want {
+		if got := time.Duration(a.catRetryAt.Load()) - a.elapsed(); got != want {
 			t.Fatalf("refusal %d: retry in %v, want %v", i+1, got, want)
 		}
 	}
 	for i := 0; i < 30; i++ {
 		a.onCatalogAck(1, "fault")
 	}
-	if got := time.Duration(a.catRetryAt.Load() - now.UnixNano()); got != catalog.BackoffMax {
+	if got := time.Duration(a.catRetryAt.Load()) - a.elapsed(); got != catalog.BackoffMax {
 		t.Fatalf("the backoff is %v, want the cap %v", got, catalog.BackoffMax)
 	}
 	a.onCatalogAck(1, "")

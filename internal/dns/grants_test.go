@@ -121,7 +121,7 @@ func redirectProfile(t testing.TB, loc uint16) ([]byte, [32]byte) {
 	return d, storetest.Hash(d)
 }
 
-func newProxyWorld(t *testing.T) (*world, *Grants, *agentRec) {
+func newProxyWorld(t *testing.T, tune ...func(*grant.Limits)) (*world, *Grants, *agentRec) {
 	t.Helper()
 	w := newWorldTuned(t, func(in *image.Input, put func(string, []byte, [32]byte)) {
 		for _, e := range []struct {
@@ -149,7 +149,11 @@ func newProxyWorld(t *testing.T) (*world, *Grants, *agentRec) {
 	w.h.cfg.Geo = fakeGeo{}
 	w.h.cfg.CachedA = w.res.CachedA
 	rec := &agentRec{}
-	g := newGrants(w.h, ProxyOptions{Send: rec.send, End: rec.end, Facts: func() ProxyFacts {
+	lim := grant.DefaultLimits()
+	for _, f := range tune {
+		f(&lim)
+	}
+	g := newGrants(w.h, ProxyOptions{Limits: lim, Send: rec.send, End: rec.end, Facts: func() ProxyFacts {
 		return ProxyFacts{Self: [16]byte(storetest.NodeID(0)), ProxyBind: netip.MustParseAddr("127.0.0.1"), DNSBind: netip.MustParseAddr("127.0.0.2")}
 	}})
 	w.h.grants = g

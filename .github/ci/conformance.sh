@@ -6,9 +6,10 @@ set -eu
 here=$(cd "$(dirname "$0")/../.." && pwd)
 sh "$here/scripts/go-pin-check.sh"
 # This folder is laid over every branch. A tree from before the fix of T-552 has no skip-rule step, and its script fails on a
-# healthy build, so there is nothing to judge.
+# healthy build, so there is nothing to judge. On main and on a bump a green job that judged nothing would be a false proof.
 if ! grep -q '^steps=.skip-rule' "$here/scripts/conformance.sh"; then
   echo "conformance job: this tree has the script from before the fix of T-552, nothing was judged"
+  case "${GITHUB_REF_NAME:-}" in main | ci/bump* | ci/conform*) exit 1 ;; esac
   exit 0
 fi
 export DEBIAN_FRONTEND=noninteractive

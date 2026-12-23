@@ -95,3 +95,14 @@ func TestTableInUseWaitsForAPushOrThirtySeconds(t *testing.T) {
 		t.Fatal("a table with no membership")
 	}
 }
+
+// NODE-STATE-2. Catches: TableInUse testing only `now-started >= InUseDelay`, which
+// refuses for the whole step when the clock it is handed was set back after Load. The
+// agent hands in elapsed time, so this is the second lock, not the first.
+func TestTableInUseAfterAClockSetBack(t *testing.T) {
+	f := newFixture(t, nil)
+	f.w.Load(storetest.Table(3, 0), now)
+	if f.w.TableInUse(now-3600) == nil {
+		t.Fatal("refused: an age below zero is not a real one")
+	}
+}

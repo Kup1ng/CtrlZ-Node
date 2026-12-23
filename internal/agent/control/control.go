@@ -114,8 +114,12 @@ type Client struct {
 
 	// recvSeq numbers the NodeConfigs and RoleHolds in the order the receive loop saw
 	// them, across streams (SeqOf).
-	recvSeq  atomic.Uint64
-	lastST   atomic.Int64 // unix nanos of the last ServerTime of this stream, 0 before one
+	recvSeq atomic.Uint64
+	// lastST is when the last ServerTime of this stream came, nil before one. A
+	// time.Time and not Unix nanoseconds, so that it keeps its monotonic reading: after
+	// a clock set back, a stream that had stalled would not be cut for the length of
+	// the step.
+	lastST   atomic.Pointer[time.Time]
 	streams  atomic.Uint64
 	ignored  atomic.Uint64
 	sendFail atomic.Uint64
@@ -274,7 +278,7 @@ func (c *Client) session(ctx context.Context) (gotServerTime bool) {
 	if err != nil {
 		return false
 	}
-	c.lastST.Store(0)
+	c.lastST.Store(nil)
 	send := func(m *hubv1.NodeMessage) error {
 		// A Send that does not finish (the hub reads nothing, or a relay holds the
 		// stream) ends the stream; nothing else waits on this goroutine but the
@@ -339,9 +343,9 @@ func (c *Client) session(ctx context.Context) (gotServerTime bool) {
 		}
 		// No ServerTime for ServerTimeTimeout: the hub cannot decide or something
 		// holds the stream. Open another.
-		last := time.Unix(0, c.lastST.Load())
-		if c.lastST.Load() == 0 {
-			last = began
+		last := began
+		if at := c.lastST.Load(); at != nil {
+			last = *at
 		}
 		if now.Sub(last) >= c.cfg.ServerTimeTimeout {
 			break
@@ -371,10 +375,10 @@ func (c *Client) session(ctx context.Context) (gotServerTime bool) {
 			t.Stop()
 			cancel()
 			<-recvDone
-			return c.lastST.Load() != 0
+			return c.lastST.Load() != nil
 		case <-recvDone:
 			t.Stop()
-			return c.lastST.Load() != 0
+			return c.lastST.Load() != nil
 		case <-c.snd.wake:
 		case <-c.snd.reports.wake:
 		case <-c.snd.outside.wake:
@@ -385,7 +389,7 @@ func (c *Client) session(ctx context.Context) (gotServerTime bool) {
 	}
 	cancel()
 	<-recvDone
-	return c.lastST.Load() != 0
+	return c.lastST.Load() != nil
 }
 
 // validServerTime refuses a clock that is not a date of this century.
@@ -443,7 +447,8 @@ func (c *Client) dispatch(m *hubv1.HubMessage) {
 			c.ignored.Add(1)
 			return
 		}
-		c.lastST.Store(c.cfg.Now().UnixNano())
+		at := c.cfg.Now()
+		c.lastST.Store(&at)
 		// The hub sends a RoleHold before the ServerTime that opens free gate (c). A
 		// worker applies the hold, so a ServerTime that follows it waits a moment for that
 		// worker, and a held node never answers free queries on a new stream (N-r2-4). The

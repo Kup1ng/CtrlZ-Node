@@ -3,11 +3,10 @@ package upgrade
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
-	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -18,6 +17,8 @@ import (
 	"time"
 
 	signv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/sign/v1"
+
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/unbound"
 )
 
 // `sudo ctrlz-node upgrade unbound <version>` and `upgrade os <version>` (p6-ops 7.3). The
@@ -29,8 +30,10 @@ import (
 //
 // The two differ after the install. `unbound` replaces the resolver, so it keeps the set it
 // installed root-owned, restarts the two processes and, when one does not run the new binary and
-// answer within a time, puts the previous set back. `os` upgrades what is installed and older,
-// restarts nothing and says whether the host asks for a reboot.
+// resolve within a time (see debs_health.go), puts the previous set back. What it holds the new set
+// to is written down until a set is known good, so that a second run after an unfinished one does
+// not take its measure from the broken set. `os` upgrades what is installed and older, restarts
+// nothing and says whether the host asks for a reboot.
 
 // Production paths of the package upgrades.
 const (
@@ -43,15 +46,19 @@ const (
 	DefaultServing = "/var/lib/ctrlz/serving"
 	// DefaultChain is the agent's directory of root envelopes (keys/roots).
 	DefaultChain = "/var/lib/ctrlz/keys/roots"
-	// DefaultHealth is how long a restarted resolver has to run the new binary and answer.
+	// DefaultUnboundConf is where the agent writes the two resolver configurations.
+	DefaultUnboundConf = "/etc/ctrlz/unbound"
+	// DefaultHealth is how long a restarted resolver has to run the new binary and resolve.
 	DefaultHealth = 120 * time.Second
 )
 
-// The two node resolvers: their units and the loopback addresses they answer on (package
-// agent/unbound DefaultParams; a test holds the two to each other).
-var resolvers = [...]struct{ unit, addr string }{
-	{"ctrlz-unbound.service", "127.0.0.10:5300"},
-	{"ctrlz-unbound-free.service", "127.0.0.11:5300"},
+// resolver is one node resolver: its unit, the loopback address it answers on and the name of its
+// configuration (package agent/unbound; a test holds the two to each other).
+type resolver struct{ unit, addr, conf string }
+
+var resolvers = [...]resolver{
+	{"ctrlz-unbound.service", "127.0.0.10:5300", unbound.ConfIdentified},
+	{"ctrlz-unbound-free.service", "127.0.0.11:5300", unbound.ConfFree},
 }
 
 // DebsKind is one of the two package upgrades.
@@ -77,9 +84,17 @@ type DebsEnv struct {
 	ServingFile string
 	// Proc is /proc: a resolver's main process is judged stale by what its exe and maps name.
 	Proc string
-	// Probe asks the resolver at addr for an answer; Health is how long it has, Poll how often it
-	// is asked, Sleep waits. A test replaces each.
+	// Probe asks the resolver at addr whether it answers `localhost.` as a working Unbound does; Health is how
+	// long it has, Poll how often it is asked, Sleep waits. A test replaces each.
 	Probe func(ctx context.Context, addr string) error
+	// Root and Name ask the resolver at addr a question that goes through its validator and
+	// iterator: `. SOA`, and a name nobody asked before. Outside walks the same way with no
+	// resolver, from the root servers given (debs_health.go).
+	Root, Name func(ctx context.Context, addr string) error
+	Outside    func(ctx context.Context, roots []netip.AddrPort) error
+	// ConfDir holds the two configurations the agent renders, RootHints is the hints file of the
+	// installed dns-root-data.
+	ConfDir, RootHints string
 	// Stale says whether process pid runs a binary that was replaced; nil reads Proc.
 	Stale  func(pid int) bool
 	Health time.Duration
@@ -94,7 +109,9 @@ func DefaultDebs() DebsEnv {
 	e := Default()
 	e.ChainDir = DefaultChain
 	return DebsEnv{Env: e, VersionsDir: DefaultVersions, KeepDir: DefaultKeep, ServingFile: DefaultServing, Proc: "/proc",
-		Probe: probeDNS, Health: DefaultHealth, Poll: time.Second, Sleep: time.Sleep}
+		Probe: unbound.ProbeLocalhost, Root: unbound.ProbeRootSOA, Name: unbound.ProbeRandomName, Outside: unbound.ProbeOutside,
+		ConfDir: DefaultUnboundConf, RootHints: unbound.DefaultParams(unbound.Identified).RootHints,
+		Health: DefaultHealth, Poll: time.Second, Sleep: time.Sleep}
 }
 
 // RunDebs is the subcommand `upgrade unbound|os <version> [--serving]` with the signal handling of
@@ -256,8 +273,18 @@ func (e DebsEnv) DoDebs(ctx context.Context, k DebsKind, v uint64, serving bool)
 	if err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
+	// What the new set will be held to is settled, and on disk, before anything changes. forgetBaseline takes
+	// the record away again once the resolvers are known to meet it; untouched does so after a run that
+	// changed nothing, and only for a record this run made, because an older one still stands for the
+	// run that left it.
+	was, first, err := e.heldTo(ctx)
+	if err != nil {
 		return err
+	}
+	untouched := func() {
+		if first {
+			e.forgetBaseline()
+		}
 	}
 	// From here the host changes, and a way back is promised for every failure after this point. An
 	// interrupt (the SSH session dropping is the usual one) must not cancel the way back: a command
@@ -268,46 +295,73 @@ func (e DebsEnv) DoDebs(ctx context.Context, k DebsKind, v uint64, serving bool)
 	// The script records, just before it asks apt to install, the version it hands to apt for each of
 	// the three packages (see apply-debs.sh). A record left by an earlier run is never taken for this
 	// one's.
-	before := filepath.Join(e.KeepDir, "unbound-before")
+	before := filepath.Join(e.KeepDir, handedName)
 	_ = os.Remove(before)
 	defer os.Remove(before)
-	if err := e.Runner.Run(ctx, e.Stdout, e.Stderr, "sh", script, "unbound", "--stage", stage, "--before", before); err != nil {
+	err = e.Runner.Run(ctx, e.Stdout, e.Stderr, "sh", script, "unbound", "--stage", stage, "--before", before)
+	// Whatever the script's verdict: what an earlier unfinished run handed to apt is this run's to take back too.
+	e.noteHanded(&was, before)
+	if err != nil {
 		ierr := "the install of the packages failed; see the messages above"
 		// No record: the script stopped before it asked apt to install, so nothing changed and nothing is
 		// put back. Without this, the rollback would take a host that is newer than the kept set (a
 		// security update of its own apt) down to the kept set after a refusal that touched nothing.
 		if _, serr := os.Lstat(before); serr != nil {
+			untouched()
 			return errors.New(ierr)
 		}
 		// The dry run only shows that the set resolves; apt can still fail in dpkg and leave some of the
 		// three packages replaced or half configured. The rollback installs only the packages whose
 		// version differs from the record, so it is a no-op (and reports so) when nothing had changed.
-		changed, rerr := e.putBack(ctx, script, prev, before)
+		changed, rerr := e.putBack(ctx, script, prev, before, &was)
 		switch {
 		case rerr != nil:
 			return errors.New(ierr + "; putting the previous set back failed too, the resolver needs attention by hand")
 		case changed:
-			if herr := e.restartBoth(ctx); herr != nil {
+			if herr := e.restartBoth(ctx, was, true); herr != nil {
+				fmt.Fprintf(e.Stderr, "after putting the previous set back: %v\n", herr)
+				fmt.Fprintf(e.Stderr, "note: %s\n", e.recordHint())
 				return errors.New(ierr + "; the previous set was put back, but the resolver is still not healthy")
 			}
+			e.forgetBaseline()
 			return errors.New(ierr + "; the previous set was put back")
 		}
+		untouched()
 		return errors.New(ierr)
 	}
-	if herr := e.restartBoth(ctx); herr != nil {
+	if herr := e.restartBoth(ctx, was, false); herr != nil {
+		// No record after a script that succeeded: it had nothing to install. Then only what an
+		// unfinished run before this one handed to apt is there to take back, and the script is told
+		// which versions those are. With none (a first run, a put-back that succeeded since, a run
+		// killed before it asked apt) nothing is put back: a rollback without a record takes a host that
+		// is newer than the kept set (its own apt's security update) down to it.
+		if _, serr := os.Lstat(before); serr != nil {
+			if !was.Handed.anyVersion() {
+				untouched()
+				fmt.Fprintf(e.Stderr, "the resolver is not healthy: %v\n", herr)
+				return errors.New("the resolver is not healthy; this run installed nothing, so nothing was put back")
+			}
+			if werr := (XrayEnv{}).writeAtomic(before, was.Handed.lines(), 0o600); werr != nil {
+				return fmt.Errorf("the resolver is not healthy, and what to take back could not be written; nothing was put back: %w", werr)
+			}
+		}
 		// The new package is installed and a resolver does not run it or does not answer: the set that
 		// ran before goes back, and the two processes are started on it again. The exit is non-zero
 		// in every case, and the installed number does not rise.
 		fmt.Fprintf(e.Stderr, "the resolver is not healthy on the new package (%v); putting the previous set back\n", herr)
-		if _, rerr := e.putBack(ctx, script, prev, before); rerr != nil {
+		if _, rerr := e.putBack(ctx, script, prev, before, &was); rerr != nil {
 			return errors.New("the new package is not healthy and the rollback failed too; the resolver needs attention by hand")
 		}
-		if herr2 := e.restartBoth(ctx); herr2 != nil {
+		if herr2 := e.restartBoth(ctx, was, true); herr2 != nil {
+			fmt.Fprintf(e.Stderr, "after putting the previous set back: %v\n", herr2)
+			fmt.Fprintf(e.Stderr, "note: %s\n", e.recordHint())
 			return errors.New("the new package was taken back, but the resolver is still not healthy")
 		}
-		return errors.New("the resolver did not run the new package and answer in time; the previous set is back")
+		e.forgetBaseline()
+		return errors.New("the resolver did not run the new package and resolve in time; the previous set is back")
 	}
 	keep = true
+	e.forgetBaseline()
 	if err := e.writeNumber(k, v); err != nil {
 		return err
 	}
@@ -316,16 +370,17 @@ func (e DebsEnv) DoDebs(ctx context.Context, k DebsKind, v uint64, serving bool)
 }
 
 // putBack runs the script's rollback onto the kept set prev, for the owned packages
-// the run that failed can have changed (the record before says which). changed is false when the script reported
+// the run that failed can have changed (the file at record says which). changed is false when the script reported
 // that there was nothing to install, so nothing needs a restart; any other success counts as a
 // change. A package the run changed goes to the kept set's version, which can be older than the one
 // the host had before the run (no .deb of that version is kept); the first run of a node has no
-// better set to offer.
-func (e DebsEnv) putBack(ctx context.Context, script, prev, before string) (changed bool, err error) {
+// better set to offer. A script that succeeded ends the runs' claim on what they handed to apt.
+func (e DebsEnv) putBack(ctx context.Context, script, prev, record string, was *before) (changed bool, err error) {
 	var out bytes.Buffer
-	if err := e.Runner.Run(ctx, io.MultiWriter(e.Stdout, &out), e.Stderr, "sh", script, "rollback", "--stage", prev, "--before", before); err != nil {
+	if err := e.Runner.Run(ctx, io.MultiWriter(e.Stdout, &out), e.Stderr, "sh", script, "rollback", "--stage", prev, "--before", record); err != nil {
 		return false, err
 	}
+	e.forgetHanded(was, record)
 	return !bytes.Contains(out.Bytes(), []byte("nothing to install")), nil
 }
 
@@ -391,63 +446,127 @@ func (e DebsEnv) pruneKept(now, before uint64) {
 	}
 }
 
-// restartBoth restarts the identified process and, once that is running the installed binary and
-// answers on loopback, the free one, as apply.sh does. It does not wait for the agent's stale
-// restart, which is limited to one in ten minutes (p4-nodes 7.1).
-func (e DebsEnv) restartBoth(ctx context.Context) error {
-	for _, r := range resolvers {
-		if err := e.Runner.Run(ctx, io.Discard, e.Stderr, "systemctl", "restart", r.unit); err != nil {
-			return fmt.Errorf("%s did not restart", r.unit)
+// restartBoth restarts the identified process and then the free one, and holds each to running the
+// installed binary and resolving what was. It does not wait for the agent's stale restart, which is
+// limited to one in ten minutes (p4-nodes 7.1).
+//
+// Forward (back false) it stops at the first that fails, so a new set that is bad for the identified
+// process never reaches the free one, as apply.sh does. On the way back both are restarted whatever
+// the first verdict is: the agent may already have moved either onto the broken files, and one left
+// there answers SERVFAIL until its next stale restart.
+func (e DebsEnv) restartBoth(ctx context.Context, was before, back bool) error {
+	var errs []error
+	for i, r := range resolvers {
+		err := e.restart(ctx, r.unit)
+		if err == nil {
+			err = e.waitHealthy(ctx, i, was)
 		}
-		if err := e.waitHealthy(ctx, r.unit, r.addr); err != nil {
-			return err
+		if err != nil {
+			errs = append(errs, err)
+			if !back {
+				break
+			}
 		}
+	}
+	return errors.Join(errs...)
+}
+
+func (e DebsEnv) restart(ctx context.Context, unit string) error {
+	if err := e.Runner.Run(ctx, io.Discard, e.Stderr, "systemctl", "restart", unit); err != nil {
+		return fmt.Errorf("%s did not restart", unit)
 	}
 	return nil
 }
 
-// waitHealthy waits for the main process of unit to run the binary on disk and answer at addr.
-func (e DebsEnv) waitHealthy(ctx context.Context, unit, addr string) error {
-	sleep := e.Sleep
-	if sleep == nil {
-		sleep = time.Sleep
-	}
-	poll := e.Poll
-	if poll <= 0 {
-		poll = time.Second
-	}
+// waitHealthy waits for the main process of resolver n to run the binary on disk, to answer as
+// Probe demands (a reply alone is not health, see unbound.ProbeLocalhost) and to resolve what was.
+//
+// A question that needs the network is the package's failure only if the outside answers. The walk
+// that finds that out is later than the last failed question, so a line that came back in between
+// would pass for a line that was good all along. The unit is therefore restarted once more, which
+// also drops what the process learned of unreachable servers, and asked again for a short while.
+func (e DebsEnv) waitHealthy(ctx context.Context, n int, was before) error {
+	r := resolvers[n]
 	health := e.Health
 	if health <= 0 {
 		health = DefaultHealth
 	}
-	now := e.Now
-	if now == nil {
-		now = time.Now
+	err := e.await(ctx, r, was.Could[n], health)
+	if e.excused(ctx, r, was, err) {
+		return nil
 	}
+	var u *unresolved
+	if errors.As(err, &u) && u.needsLine {
+		if rerr := e.restart(ctx, r.unit); rerr != nil {
+			return rerr
+		}
+		if err = e.await(ctx, r, was.Could[n], min(health, recheckHealth)); e.excused(ctx, r, was, err) {
+			return nil
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w", r.unit, err)
+	}
+	return nil
+}
+
+// await asks until the resolver is healthy or budget is over, and gives what was wrong at the last
+// look.
+func (e DebsEnv) await(ctx context.Context, r resolver, could ability, budget time.Duration) error {
+	poll := e.poll()
 	// The budget is the wall clock: a resolver that is up but silent costs its probe's own timeout on
 	// every round, so counting polls alone would stretch 120 s to several minutes. The poll count is
 	// kept as a second bound (it can only trip after at least that much sleeping) so a test with a
 	// fake sleep ends.
-	start := now()
-	var last error
+	start := e.now()
 	for waited := time.Duration(0); ; waited += poll {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		last = e.healthyOnce(ctx, unit, addr)
-		if last == nil {
-			return nil
+		last := e.healthyOnce(ctx, r, could)
+		if last == nil || waited >= budget || e.now().Sub(start) >= budget {
+			return last
 		}
-		if waited >= health || now().Sub(start) >= health {
-			return fmt.Errorf("%s: %w", unit, last)
-		}
-		sleep(poll)
+		e.sleep(poll)
 	}
 }
 
-func (e DebsEnv) healthyOnce(ctx context.Context, unit, addr string) error {
+// excused says whether the failure is one a cut line explains: a question that needs the network,
+// while the same walk without a resolver gets nowhere either. It says so to the operator.
+func (e DebsEnv) excused(ctx context.Context, r resolver, was before, err error) bool {
+	var u *unresolved
+	if !errors.As(err, &u) || !u.needsLine || e.Outside != nil && e.Outside(ctx, was.Roots) == nil {
+		return false
+	}
+	fmt.Fprintf(e.Stderr, "note: %s does not resolve %s and nothing outside answers either, so that is not held against the package\n", r.unit, u.what)
+	return true
+}
+
+func (e DebsEnv) now() time.Time {
+	if e.Now != nil {
+		return e.Now()
+	}
+	return time.Now()
+}
+
+func (e DebsEnv) sleep(d time.Duration) {
+	if e.Sleep != nil {
+		e.Sleep(d)
+		return
+	}
+	time.Sleep(d)
+}
+
+func (e DebsEnv) poll() time.Duration {
+	if e.Poll > 0 {
+		return e.Poll
+	}
+	return time.Second
+}
+
+func (e DebsEnv) healthyOnce(ctx context.Context, r resolver, could ability) error {
 	var out bytes.Buffer
-	if err := e.Runner.Run(ctx, &out, io.Discard, "systemctl", "show", "-p", "MainPID", "--value", unit); err != nil {
+	if err := e.Runner.Run(ctx, &out, io.Discard, "systemctl", "show", "-p", "MainPID", "--value", r.unit); err != nil {
 		return errors.New("the unit's process cannot be read")
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(out.String()))
@@ -464,10 +583,10 @@ func (e DebsEnv) healthyOnce(ctx context.Context, unit, addr string) error {
 	if e.Probe == nil {
 		return errors.New("no probe")
 	}
-	if err := e.Probe(ctx, addr); err != nil {
-		return errors.New("no answer on loopback")
+	if err := e.Probe(ctx, r.addr); err != nil {
+		return fmt.Errorf("no good answer on loopback: %w", err)
 	}
-	return nil
+	return e.resolves(ctx, r, could)
 }
 
 // staleRe is a mapped file under a system directory that is gone from disk: the process holds the
@@ -492,34 +611,4 @@ func (e DebsEnv) staleProcess(pid int) bool {
 		}
 	}
 	return false
-}
-
-// probeDNS asks the resolver at addr for `localhost. A`, which an Unbound answers from its own
-// built-in zone with no network, and takes any reply with the right id as an answer.
-func probeDNS(ctx context.Context, addr string) error {
-	var id [2]byte
-	if _, err := rand.Read(id[:]); err != nil {
-		return err
-	}
-	q := []byte{id[0], id[1], 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0}
-	q = append(q, 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0, 0, 1, 0, 1)
-	d := net.Dialer{Timeout: 2 * time.Second}
-	c, err := d.DialContext(ctx, "udp", addr)
-	if err != nil {
-		return err
-	}
-	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
-	if _, err := c.Write(q); err != nil {
-		return err
-	}
-	buf := make([]byte, 512)
-	n, err := c.Read(buf)
-	if err != nil {
-		return err
-	}
-	if n < 12 || buf[0] != id[0] || buf[1] != id[1] || buf[2]&0x80 == 0 {
-		return errors.New("not an answer to the query")
-	}
-	return nil
 }

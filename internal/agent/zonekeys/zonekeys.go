@@ -5,12 +5,13 @@
 //
 // What is checked before a bundle is kept: it opens with the node's key, the key
 // it holds is the one in the leaf, the chain is consistent (each certificate is
-// signed by the next), the leaf is valid now, and its names are exactly the
-// three of a live zone of the NodeConfig (`<zone>`, `*.<zone>`,
-// `*.verify.<zone>`, 4.3). The leaf is not chained to a root here: the node has
-// no anchor for the private zone CA in P4's key files, and the hub is the only
-// party that could send the bundle. Clients and probes verify it as any client
-// does. The private-CA root that the probes trust is taken from the bundle
+// signed by the next), its names are exactly the three of a live zone of the
+// NodeConfig (`<zone>`, `*.<zone>`, `*.verify.<zone>`, 4.3), and the leaf is valid
+// now. The last is judged by the node clock, at arrival only, and does not by itself
+// settle anything: see ErrNotValidNow and LoadAll. The leaf is not chained to a root
+// here: the node has no anchor for the private zone CA in P4's key files, and the hub
+// is the only party that could send the bundle. Clients and probes verify it as any
+// client does. The private-CA root that the probes trust is taken from the bundle
 // (CARoots).
 package zonekeys
 
@@ -23,6 +24,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"sort"
 	"strings"
@@ -53,13 +55,18 @@ type Cert struct {
 	SANs     []string
 	ChainPEM []byte
 	KeyDER   []byte // PKCS#8
-	NotAfter int64
+	// NotBefore and NotAfter are the leaf's, in Unix seconds.
+	NotBefore int64
+	NotAfter  int64
 	// Roots are the self-signed certificates of the chain that have the shape of the
 	// hub's zone CA (zoneCA), which the probes trust in private-CA mode. A chain of a
 	// public CA has none, even when its upload carries the self-signed root: that root
 	// is not ours to pin (T345F-SEC-R5-1).
 	Roots []*x509.Certificate
 }
+
+// ValidAt says whether t lies inside the leaf's dates.
+func (c *Cert) ValidAt(t time.Time) bool { return t.Unix() >= c.NotBefore && t.Unix() < c.NotAfter }
 
 // Store keeps the sealed bundles in keys/.
 type Store struct {
@@ -87,13 +94,27 @@ var (
 	ErrNotLiveZone = errors.New("zonekeys: the names are not those of a live zone")
 )
 
+// ErrNotValidNow is returned for a bundle that passes every other check while its
+// leaf is outside its dates by the node clock. It is about the moment too, and the
+// clock it is judged by may be the thing that is wrong, so the opened Cert comes back
+// with it: the caller decides by what it already holds whether to take it (Keep) or
+// to offer it again later.
+var ErrNotValidNow = errors.New("zonekeys: the leaf is not valid now")
+
+// ErrStore is returned when a bundle that passed could not be written. It says
+// nothing about the bundle (a full disk passes), so the caller keeps it and offers
+// it again: the hub sends it only once a stream.
+var ErrStore = errors.New("zonekeys: store")
+
 // Open unseals and checks a CertBundle. It stores nothing. With no live zone
 // known it refuses with ErrNoZones: a bundle of any names must not be kept and
 // served before the zone it is for is known (4.3, exactly the three names of a
-// live zone).
-func (s *Store) Open(cb *hubv1.CertBundle) (*Cert, error) { return s.open(cb, true) }
+// live zone). The Cert is nil on every refusal but ErrNotValidNow.
+func (s *Store) Open(cb *hubv1.CertBundle) (*Cert, error) { return s.open(cb, true, true) }
 
-func (s *Store) open(cb *hubv1.CertBundle, checkZones bool) (*Cert, error) {
+// open is Open with its two checks of the moment switched: a bundle read back from
+// disk has passed both when it arrived.
+func (s *Store) open(cb *hubv1.CertBundle, checkZones, checkDates bool) (*Cert, error) {
 	if cb == nil || cb.Kind != signv1.Kind_KIND_CERTS || len(cb.WrappedKey) == 0 || len(cb.WrappedKey) > maxBundle || len(cb.ChainPem) == 0 || len(cb.ChainPem) > maxBundle {
 		return nil, errors.New("zonekeys: not a certificate bundle")
 	}
@@ -113,10 +134,6 @@ func (s *Store) open(cb *hubv1.CertBundle, checkZones bool) (*Cert, error) {
 	if !samePublic(leaf.PublicKey, priv) {
 		return nil, errors.New("zonekeys: the key is not the leaf's key")
 	}
-	now := s.now()
-	if now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
-		return nil, errors.New("zonekeys: the leaf is not valid now")
-	}
 	for i := 0; i+1 < len(chain); i++ {
 		if err := chain[i].CheckSignatureFrom(chain[i+1]); err != nil {
 			return nil, errors.New("zonekeys: the chain is not consistent")
@@ -133,11 +150,15 @@ func (s *Store) open(cb *hubv1.CertBundle, checkZones bool) (*Cert, error) {
 			return nil, ErrNotLiveZone
 		}
 	}
-	c := &Cert{SANs: sans, ChainPEM: cb.ChainPem, KeyDER: keyDER, NotAfter: leaf.NotAfter.Unix()}
+	c := &Cert{SANs: sans, ChainPEM: cb.ChainPem, KeyDER: keyDER, NotBefore: leaf.NotBefore.Unix(), NotAfter: leaf.NotAfter.Unix()}
 	for _, x := range chain {
 		if zoneCA(x, sans) {
 			c.Roots = append(c.Roots, x)
 		}
+	}
+	// Last, so that ErrNotValidNow says that nothing else is wrong with the bundle.
+	if now := s.now(); checkDates && (now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter)) {
+		return c, ErrNotValidNow
 	}
 	return c, nil
 }
@@ -270,29 +291,47 @@ func fileName(sans []string) string {
 	return filePrefix + hex.EncodeToString(h[:8]) + fileSuffix
 }
 
-// Accept opens a bundle and, when it is good, stores it sealed by its SAN set,
-// replacing the earlier bundle for the same names.
+// Accept opens a bundle and, when it is good, keeps it. A bundle outside its dates
+// is not kept and comes back with its Cert and ErrNotValidNow; so does one that
+// could not be written, with ErrStore.
 func (s *Store) Accept(cb *hubv1.CertBundle) (*Cert, error) {
 	c, err := s.Open(cb)
 	if err != nil {
-		return nil, err
+		return c, err
 	}
-	b, err := proto.Marshal(cb)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.Root.WriteKey(fileName(c.SANs), b); err != nil {
-		return nil, fmt.Errorf("zonekeys: store: %w", err)
+	if err := s.Keep(cb, c); err != nil {
+		return c, err
 	}
 	return c, nil
 }
 
+// Keep stores a bundle sealed by its SAN set, replacing the earlier bundle for the
+// same names. c is what Open returned for cb, with no error or with ErrNotValidNow.
+func (s *Store) Keep(cb *hubv1.CertBundle, c *Cert) error {
+	b, err := proto.Marshal(cb)
+	if err != nil {
+		return err
+	}
+	if err := s.Root.WriteKey(fileName(c.SANs), b); err != nil {
+		return fmt.Errorf("%w: %w", ErrStore, err)
+	}
+	return nil
+}
+
 // LoadAll opens every stored bundle: at start, with no panel. A bundle that no
-// longer opens or has expired is skipped and counted in bad.
+// longer opens is skipped and counted in bad.
+//
+// The leaf's dates are not judged here. The node's clock at start may be wrong (a
+// dead RTC with the panel, its only time source, down), and a certificate refused by
+// it is not looked at again until the hub sends one. Serving a leaf that really is
+// outside its dates costs nothing more than serving none: the client judges them.
 func (s *Store) LoadAll() (certs []*Cert, bad int) {
 	ents, err := os.ReadDir(s.Root.Path(store.DirKeys))
-	if err != nil {
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil, 0
+	}
+	if err != nil {
+		return nil, 1 // not known how many are lost; the caller must not take it for none
 	}
 	for _, e := range ents {
 		n := e.Name()
@@ -312,7 +351,7 @@ func (s *Store) LoadAll() (certs []*Cert, bad int) {
 		// A bundle on disk passed the zone check when it was accepted. With no
 		// NodeConfig yet (a damaged config directory) it is still loaded, so dns has
 		// its certificate; Prune drops it once the NodeConfig says it is retired.
-		c, err := s.open(cb, len(zonesOf(s.Zones)) > 0)
+		c, err := s.open(cb, len(zonesOf(s.Zones)) > 0, false)
 		if err != nil {
 			bad++
 			continue
@@ -345,7 +384,7 @@ func (s *Store) Prune(zones []string) [][]string {
 		if err != nil || len(b) > maxBundle || proto.Unmarshal(b, cb) != nil {
 			continue
 		}
-		c, err := s.open(cb, false)
+		c, err := s.open(cb, false, false) // an expired bundle of a retired zone goes too
 		if err != nil || matchesAZone(c.SANs, zones) {
 			continue
 		}

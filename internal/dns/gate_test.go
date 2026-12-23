@@ -214,6 +214,42 @@ func TestUnvalidatedUDPOfAStaleClaimGetsTC(t *testing.T) {
 	}
 }
 
+// NCLOCK-C2-2: the validated hour of a claim is elapsed time. Catches:
+// lastValidated compared in hub time, so that a panel clock set back leaves the
+// claims of both Endpoints open to spoofed UDP for the whole step, and one set
+// forward closes a claim that was validated a moment ago.
+func TestTheValidatedHourOfAClaimIgnoresTheHubClock(t *testing.T) {
+	const step = 5 * time.Hour
+	w := newWorld(t)
+	w.setNow(time.Now().Truncate(time.Second))
+	udp := func(src string) listen.Reply {
+		return w.call(qopt{t: listen.UDP, src: src, validated: vptr(false)}, "www.example.com", dns.TypeA)
+	}
+	// The claims of A and of B.
+	srcs := []string{"127.0.0.1", "127.0.0.2"}
+	validate := func() {
+		for _, src := range srcs {
+			w.call(qopt{t: listen.TCP, src: src}, "www.example.com", dns.TypeA)
+		}
+	}
+	for _, skew := range []time.Duration{step, -step} {
+		w.hubSkew.Store(0)
+		validate()
+		w.hubSkew.Store(int64(skew))
+		for _, src := range srcs {
+			if r := udp(src); r.Msg.Truncated {
+				t.Fatalf("hub %v: %s validated a moment ago got TC=1", skew, src)
+			}
+		}
+		w.advance(61 * time.Minute)
+		for _, src := range srcs {
+			if r := udp(src); !r.Msg.Truncated {
+				t.Fatalf("hub %v: %s answered 61 min after its last validated query", skew, src)
+			}
+		}
+	}
+}
+
 // The refusal counters follow the order of 4b: Require Authorized IPs first, then
 // admin_state, then a revocation (p4n-W7-r2-1).
 func TestRefusalCounterOrder(t *testing.T) {

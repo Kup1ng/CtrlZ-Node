@@ -56,8 +56,9 @@ type PutReq struct {
 	// Privileged says the source is in a claim or an authorized prefix: only such a
 	// source may use the last quarter of the Endpoint's room.
 	Privileged bool
-	// ExpiresAt, for a forwarded Put, is the sender's expiry; it is cut to 4 h from
-	// now. Zero means 4 h.
+	// ExpiresAt, for a forwarded Put, is the sender's expiry on the table's own clock
+	// (After of what is left of it in hub time); it is cut to 4 h from now. Zero means
+	// 4 h.
 	ExpiresAt time.Time
 	// Short makes the holder live this long and no longer (a forwarded Grant that
 	// waits for the image to catch up, 4.5). Zero means the normal lifetime.
@@ -233,12 +234,10 @@ type waitKey struct {
 	src  netip.Addr
 }
 
-// NewTable makes a table. now may be nil.
+// NewTable makes a table. now is a clock of elapsed time, never hub time (clock.go);
+// nil means time.Now.
 func NewTable(lim Limits, now func() time.Time) *Table {
-	if now == nil {
-		now = time.Now
-	}
-	t := &Table{lim: lim, now: now, node: newPool(lim.NodeHolders), nodeFw: newPool(lim.NodeForwarded),
+	t := &Table{lim: lim, now: steady(now), node: newPool(lim.NodeHolders), nodeFw: newPool(lim.NodeForwarded),
 		eps: map[[16]byte]*epCount{}, srcN: map[any]int{}, waits: map[waitKey][]chan struct{}{}, waitSrc: map[netip.Addr]int{}}
 	for i := range t.shards {
 		t.shards[i].names = map[string]*nameSet{}
@@ -263,9 +262,27 @@ func (t *Table) Count(name string) {
 }
 
 // Full reports whether a node_cap refusal happened in the last 60 s (proxy_state.full).
+// A refusal dated after now is not one of them: it would read as full until that time
+// came back.
 func (t *Table) Full() bool {
 	at := t.fullAt.Load()
-	return at != 0 && t.now().Unix()-at < 60
+	if at == 0 {
+		return false
+	}
+	age := t.now().Unix() - at
+	return age >= 0 && age < 60
+}
+
+// Left is what remains of the life of a holder this table returned. It is how a
+// holder's expiry leaves the table: the caller adds it to hub time.
+func (t *Table) Left(h *Holder) time.Duration {
+	return time.Duration(h.Expires-t.now().Unix()) * time.Second
+}
+
+// After is the instant d from now on the table's clock, for PutReq.ExpiresAt. d is
+// what remains of an expiry dated in another clock.
+func (t *Table) After(d time.Duration) time.Time {
+	return time.Unix(t.now().Unix(), 0).Add(d)
 }
 
 // Holders is the number of holders in the table.

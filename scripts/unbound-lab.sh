@@ -1,7 +1,11 @@
 #!/bin/sh
-# T-031's injection test (internal/agent/unbound, build tag unboundlab) against a real Unbound:
-# the two rendered configurations of the node, a hostile root in the lab, and no private or
-# injected address may reach a client. Used by the job "unbound" of the GitHub workflow and by
+# The tests of internal/agent/unbound that need a real Unbound (build tag unboundlab), on the two
+# rendered configurations of the node. T-031's injection test: with a hostile root in the lab, no
+# private or injected address may reach a client. The health probe of the Unbound upgrade: with no
+# root it may ask, both answer localhost from the built-in zone; with a signed local root zone, in
+# the isolated shape and in the fresh one with its ZONEMD proof, they also answer the root and a
+# new name, and with a wrong trust anchor or a wrong digest they still answer localhost and
+# nothing else. Used by the job "unbound" of the GitHub workflow and by
 # scripts/conformance.sh.
 #
 # Needs: an installed unbound, and root or passwordless sudo for two host changes the test cannot
@@ -10,7 +14,7 @@
 # address added to lo, and it answers on port 53, which an unprivileged user may not bind until
 # net.ipv4.ip_unprivileged_port_start is lowered. Both are undone on exit when this script made them.
 #
-# The second test (TestRestartSeenLab) needs a running systemd and the same root or sudo: it
+# The restart test (TestRestartSeenLab) needs a running systemd and the same root or sudo: it
 # installs a throwaway ctrlz-unbound.service under /run, restarts it from outside the supervisor
 # and expects the supervisor to see the new main process. It refuses a host that has that unit.
 #
@@ -69,14 +73,18 @@ as_root systemctl daemon-reload
 as_root systemctl start "$unit"
 
 status=0
-go test -tags=unboundlab -run '^(TestInjectionLab|TestRestartSeenLab)$' -count=1 -v -timeout 10m ./internal/agent/unbound >"$out" 2>&1 || status=$?
+go test -tags=unboundlab -run '^(TestInjectionLab|TestRestartSeenLab|TestHealthProbeLab)$' -count=1 -v -timeout 10m ./internal/agent/unbound >"$out" 2>&1 || status=$?
 cat "$out"
-[ "$status" = 0 ] || { echo "unbound-lab: the test failed" >&2; exit 1; }
+[ "$status" = 0 ] || { echo "unbound-lab: a test failed" >&2; exit 1; }
 if grep -q -e '--- SKIP' -e 'no tests to run' "$out"; then
-  echo "unbound-lab: the test skipped or did not run, which is a failure" >&2
+  echo "unbound-lab: a test skipped or did not run, which is a failure" >&2
   exit 1
 fi
-for t in TestInjectionLab TestInjectionLab/identified TestInjectionLab/free TestInjectionLab/control_without_private-address TestRestartSeenLab; do
+for t in TestInjectionLab TestInjectionLab/identified TestInjectionLab/free TestInjectionLab/control_without_private-address \
+  TestRestartSeenLab \
+  TestHealthProbeLab TestHealthProbeLab/no_root_zone TestHealthProbeLab/isolated_root_zone TestHealthProbeLab/wrong_trust_anchor \
+  TestHealthProbeLab/fresh_root_zone TestHealthProbeLab/fresh_root_zone_with_a_wrong_digest \
+  TestHealthProbeLab/control_without_the_built-in_zone; do
   grep -q -e "^ *--- PASS: $t " "$out" || { echo "unbound-lab: no pass reported for $t" >&2; exit 1; }
 done
 echo "unbound-lab: ok"

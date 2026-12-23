@@ -40,7 +40,7 @@ transports|e2e of every transport, T-001 to T-004, T-548, T-549, listener behavi
 query-path|query path end to end, T-009, T-011, local blob answers, quarantine, nothing cached from a broken record|step_test ./internal/dns ./internal/querypath
 upstreams|upstream clients and admission pinned across a dnsproxy bump, T-550 (N6)|step_test ./internal/resolve
 queues|activity and counter queues bounded, drops counted, hub slow|step_test ./internal/telemetry ./internal/agent/telem
-unbound|T-031 injection test with a real Unbound (needs unbound and root or sudo)|step_unbound
+unbound|T-031 injection test and the upgrade health probe with a real Unbound (needs unbound and root or sudo)|step_unbound
 vuln|govulncheck on the built binary|step_vuln
 licences|licence scan of the modules in the built binary|step_licences'
 

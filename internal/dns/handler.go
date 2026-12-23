@@ -60,6 +60,12 @@ type Config struct {
 	// refusal of a class other than injected gives none (p4b-proxy 5.3). Optional.
 	GateClass func(names.Name) (netclass.Class, bool)
 	Now       func() time.Time
+	// Steady is the clock of everything that measures a length of time on the Grant
+	// side: how long a Grant lives, the rates and holds of the connection table, the
+	// spacing of the passes and the forwards. It only has to move as elapsed time does;
+	// nil means time.Now, whose monotonic reading no step of a clock moves. Never hand it
+	// hub time (NODE-STATE-1): Now is for the expiries that come from the hub.
+	Steady func() time.Time
 	// Recorder takes one Event for each query that reaches step 10 and one for each that
 	// 4b refuses (p5-analytics 4.1). Nil records nothing.
 	Recorder Recorder
@@ -69,7 +75,10 @@ type Config struct {
 // listener has done step 1.
 type Handler struct {
 	cfg Config
-	now func() time.Time
+	now func() time.Time // hub time (Config.Now)
+	// steady measures lengths of time (Config.Steady); start is its reading in New.
+	steady func() time.Time
+	start  time.Time
 
 	grants *Grants
 
@@ -96,10 +105,14 @@ func New(cfg Config) (*Handler, error) {
 	if cfg.Reporter == nil {
 		cfg.Reporter = nopReporter{}
 	}
-	h := &Handler{cfg: cfg, now: cfg.Now, verify: newVerifyTable(), seen: newSeenFilter()}
+	h := &Handler{cfg: cfg, now: cfg.Now, steady: cfg.Steady, verify: newVerifyTable(), seen: newSeenFilter()}
 	if h.now == nil {
 		h.now = time.Now
 	}
+	if h.steady == nil {
+		h.steady = time.Now
+	}
+	h.start = h.steady()
 	if cfg.Proxy != nil {
 		h.grants = newGrants(h, *cfg.Proxy)
 	}
@@ -219,6 +232,14 @@ func (h *Handler) ServeDNS(ctx context.Context, req *listen.Request) listen.Repl
 	return res.rep
 }
 
+// claimSec is the clock of a claim's validated hour: the Unix second of start plus
+// the time that has elapsed since. Not hub time, which a panel clock that is set
+// moves: back, spoofed UDP would be answered for as long as the step on top of the
+// hour (NCLOCK-C2-2).
+func (h *Handler) claimSec() int64 {
+	return h.start.Unix() + int64(h.steady().Sub(h.start)/time.Second)
+}
+
 // shapeRcode is the error for a message that is not one IN question of opcode
 // QUERY, or -1 when it is one.
 func shapeRcode(q *dns.Msg) int {
@@ -291,12 +312,12 @@ func (h *Handler) route(ctx context.Context, req *listen.Request, set *Settings,
 			// router that sends no cookie keeps the claim alive through its TCP
 			// retry, and spoofed UDP cannot (p4-nodes.md 7.6).
 			lv := id.claim.lastValidated.Load()
-			if lv == 0 || now.Unix()-lv > 3600 {
+			if lv == 0 || h.claimSec()-lv > 3600 {
 				return refuse(listen.Truncated(q))
 			}
 		}
 		if req.Validated {
-			id.claim.lastValidated.Store(now.Unix())
+			id.claim.lastValidated.Store(h.claimSec())
 		}
 	}
 	if isMyIP {

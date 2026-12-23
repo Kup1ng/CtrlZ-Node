@@ -106,7 +106,7 @@ type Writer struct {
 	rm sync.Mutex
 	v  view
 
-	// started is the node clock at Load, for TableInUse.
+	// started is Load's now, for TableInUse.
 	started int64
 
 	// Report state, for PeerView and for PanelStale (8a.4 Node apply step 5, 8a.5).
@@ -167,16 +167,22 @@ func (w *Writer) Table() *zone.Table { return w.table.Load() }
 const InUseDelay = 30
 
 // TableInUse is the table the node may answer Endpoint hostnames and name-server
-// names from at now (Unix seconds): the built table once a push was accepted in
-// this run or InUseDelay seconds have passed since Load, otherwise nil, which the
-// zone code answers with REFUSED. It never blocks on the writer.
+// names from at now: the built table once a push was accepted in this run or
+// InUseDelay seconds have passed since Load, otherwise nil, which the zone code
+// answers with REFUSED. It never blocks on the writer.
+//
+// now, like Load's, is in seconds of a clock that no step moves (the agent counts
+// elapsed time from its start): on the wall clock, a node that came up with its
+// RTC ahead and was then set back would refuse for the length of the step, with
+// the hub down, which is when the persisted table is all it has (NODE-STATE-2).
+// An age below zero therefore cannot be a real one, and counts as passed.
 func (w *Writer) TableInUse(now int64) *zone.Table {
 	t := w.table.Load()
 	if t == nil {
 		return nil
 	}
 	v := w.view()
-	if v.acceptedSinceStart || now-v.started >= InUseDelay {
+	if age := now - v.started; v.acceptedSinceStart || age >= InUseDelay || age < 0 {
 		return t
 	}
 	return nil
@@ -474,9 +480,9 @@ type LoadResult struct {
 }
 
 // Load rebuilds the writer's state at start, from the applied membership (nil
-// when no applied entry has carried a table) and the files in push/. now is the
-// node's own clock, used only to call manifest.Verify, which judges no expiry for
-// the policy role.
+// when no applied entry has carried a table) and the files in push/. now is in
+// the seconds of TableInUse; it is also handed to manifest.Verify, which judges no
+// expiry for the policy role.
 func (w *Writer) Load(member *policyv1.PairTable, now int64) LoadResult {
 	w.mu.Lock()
 	defer w.mu.Unlock()
