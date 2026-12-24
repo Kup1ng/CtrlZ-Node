@@ -1,0 +1,803 @@
+# Mutants of the Node: small edits of the source that break what a rule protects, and the
+# tests that must fail under each. A test that has never been seen failing proves nothing.
+#
+#   go run ./tools/mutants              apply each in a scratch copy and run its tests (CI)
+#   go run ./tools/mutants -only id     one of them
+#   go test ./internal/mutant           the registry itself: every edit still applies once,
+#                                       every test exists, every rule has a mutant
+#
+# Entry: id, rule (one of the rules below), why, edits (file, old, new; old occurs exactly
+# once in the file at its turn), must_fail (package and top-level tests). `linux: true`
+# marks tests that skip on other systems; the runner leaves those out there and says so.
+# The form is that of mutants.yaml of CtrlZ-Panel. Mutants of shared/ are registered in
+# the Panel, whose copy is canonical.
+#
+# The list is ordered by what a user would feel first.
+
+rules:
+  - {id: a1, from: "p5-analytics 11.2 A1, the analytics level of a query"}
+  - {id: N5, from: "p4-nodes 11.2 N5 and 7.5, step-1 limits, listeners and the firewall table"}
+  - {id: N6, from: "p4-nodes 11.2 N6, upstreams are built in one place"}
+  - {id: N7, from: "p4-nodes 11.2 N7 and SC 5.2a, no trace of names, addresses or secrets"}
+  - {id: N10, from: "p4-nodes 11.2 N10, the node glue between the cache and Post"}
+  - {id: N11, from: "p4-nodes 11.2 N11 and 7.1, who may use the agent socket and what the agent may do"}
+  - {id: N14, from: "p4-nodes 11.2 N14, the cost of a message before the limits and of a reply"}
+  - {id: cut, from: "p4-nodes 7.6a, an Endpoint with no usable policy gets no unfiltered answer"}
+  - {id: claims, from: "p4-nodes 11.5 and T-355, a deleted claim and a spoofed source identify nobody"}
+  - {id: state, from: "p4-nodes 7.2, the state and the config on disk survive damage"}
+  - {id: failover, from: "SC 8a.4 and 8a.5, the push, its version floor and the panel going away"}
+  - {id: refused, from: "p4-nodes 7.2a, refused blobs and the blob window"}
+  - {id: peer, from: "p4-nodes 4.5, the peer channel"}
+  - {id: free, from: "SC 5.2a and 5.2b, the free path"}
+  - {id: gate, from: "SC 5.2 step 8 and SC 11, the Sanity Gate"}
+  - {id: cookie, from: "p4-nodes 7.5, DNS cookies"}
+  - {id: offline, from: "p4-nodes 11.3 and T-035, the query path without the panel"}
+  - {id: T-359, from: "p4-nodes 11.5 and T-359, the agent fetches only from the hub"}
+
+mutants:
+  # --- analytics levels: what is recorded about a tenant's queries ---
+  - id: a1-client-override-ignored
+    rule: a1
+    why: A query is recorded at its Endpoint's level whatever its client's override says (P5 11.2 A1 'the override ignored').
+    edits:
+      - file: internal/dns/recorder.go
+        old: 'if l, ok := st.clientLevels[client]; ok {'
+        new: 'if l, ok := st.clientLevels[client]; ok && l == commonv1.AnalyticsLevel_ANALYTICS_LEVEL_UNSPECIFIED {'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestRecorderLevelsAndOutcomes, TestAnUnknownAnalyticsLevelRecordsNothing]
+
+  - id: a1-levels-read-from-compiled-stacks
+    rule: a1
+    why: The override of a client with no stack is dropped, as it would be if levels were read from the compiled view (P5 4.2, 11.2 A1).
+    edits:
+      - file: internal/dns/recorder.go
+        old: 'if !c.GetHasAnalyticsOverride() || len(c.GetClientHash()) != 16 {'
+        new: 'if !c.GetHasAnalyticsOverride() || len(c.GetClientHash()) != 16 || c.GetStack() == nil {'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestRecorderLevelsAndOutcomes]
+
+  - id: a1-do-not-log-read-after-the-counter
+    rule: a1
+    why: A query that matched a Do Not Log rule is counted before the flag is read (P5 3.1, 11.2 A1 'the flag read after the counter').
+    edits:
+      - file: internal/telemetry/telemetry.go
+        old: "if e.Flags&sharedpolicy.FlagDoNotLog != 0 {\n\t\treturn\n\t}\n\tif e.Action"
+        new: "if e.Action"
+      - file: internal/telemetry/telemetry.go
+        old: "s.mu.Unlock()\n\tif !admitted {"
+        new: "s.mu.Unlock()\n\tif !admitted || e.Flags&sharedpolicy.FlagDoNotLog != 0 {"
+    must_fail:
+      - pkg: ./internal/telemetry
+        tests: [TestLevelsWriteWhatTheContractSays]
+
+  # --- an answer a tenant's policy does not allow ---
+  - id: cut-degraded-endpoint-answered-without-filters
+    rule: cut
+    why: An Endpoint whose profile cannot be used is answered by the path with no profile, so what it blocks resolves.
+    edits:
+      - file: internal/dns/handler.go
+        old: 'soft := id.st.rec.AdminState == commonv1.AdminState_ADMIN_STATE_SOFT_DISABLED'
+        new: 'soft := id.st.rec.AdminState == commonv1.AdminState_ADMIN_STATE_SOFT_DISABLED || id.st.degraded'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestDegradedEndpointIsCut, TestACutEndpointIsServfailOnEveryTransportAndType]
+
+  - id: claims-deleted-claim-still-identifies
+    rule: claims
+    why: The prefix table of the old image is handed to the new one, so a source whose claim was deleted still gets the tenant's policy.
+    edits:
+      - file: internal/dns/serving.go
+        old: 's.cuts = old.cuts'
+        new: 's.cuts, s.prefixes = old.cuts, old.prefixes'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestADeletedClaimStopsIdentifying]
+
+  - id: claims-image-keeps-a-deleted-claim
+    rule: claims
+    linux: true
+    why: The image the agent builds still lists a claim the panel deleted, so its old source goes on getting that tenant's policy (p4-nodes 11.5 'the image keeps the claim').
+    edits:
+      - file: internal/store/apply/apply.go
+        old: 'imgName, err = image.Build(a.cfg.Root.W, a.cfg.Root.Path(store.DirImage), inputOf(work, tagOf(stateBytes)))'
+        new: "in := inputOf(work, tagOf(stateBytes))\n\t\tall := map[[16]byte]*policyv1.ClaimRecord{}\n\t\tmaps.Copy(all, a.cur.Q.Claims)\n\t\tmaps.Copy(all, work.Q.Claims)\n\t\tin.Claims = all\n\t\timgName, err = image.Build(a.cfg.Root.W, a.cfg.Root.Path(store.DirImage), in)"
+    must_fail:
+      - pkg: ./internal/querypath
+        tests: [TestDeletedClaimIsNotServedAsItsTenant]
+
+  - id: claims-spoofed-udp-uses-a-claim
+    rule: claims
+    why: A UDP query with no valid cookie is answered on a claim nobody validated lately, so a spoofed source gets the tenant's answers.
+    edits:
+      - file: internal/dns/handler.go
+        old: 'if req.Transport == listen.UDP && !req.Validated {'
+        new: 'if req.Transport == listen.UDP && !req.Validated && req.Free {'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestUnvalidatedUDPOfAStaleClaimGetsTC]
+
+  - id: offline-expiry-ignores-the-clock
+    rule: offline
+    why: A query is judged at time zero, so an expired rule and a lapsed Disable stay in force for as long as the panel is away.
+    edits:
+      - file: internal/dns/handler.go
+        old: 'Name: qn, QType: qtype, Now: now.Unix(), Src: req.Source.Addr().Unmap(),'
+        new: 'Name: qn, QType: qtype, Now: 0, Src: req.Source.Addr().Unmap(),'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestExpiryAndDisableLapseOnTheNodeClockOnEveryTransport]
+
+  # --- names, addresses and keys in logs, files and command lines ---
+  - id: n7-dns-logs-the-query-name
+    rule: N7
+    why: The DNS process writes every queried name to its log.
+    edits:
+      - file: internal/dns/handler.go
+        old: "\t\"errors\"\n\t\"net/netip\""
+        new: "\t\"errors\"\n\t\"log/slog\"\n\t\"net/netip\""
+      - file: internal/dns/handler.go
+        old: "\tif opt := q.IsEdns0(); opt != nil {\n\t\tin.DO = opt.Do()"
+        new: "\tslog.Debug(\"query\", \"name\", qn.String())\n\tif opt := q.IsEdns0(); opt != nil {\n\t\tin.DO = opt.Do()"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestN7NoTraceOfCanariesOnEveryTransport]
+
+  - id: n7-agent-logs-the-node-config
+    rule: N7
+    linux: true
+    why: A NodeConfig that does not validate is printed whole, with the key an old hub puts in it.
+    edits:
+      - file: internal/agent/hub.go
+        old: "\t\"errors\"\n\t\"slices\""
+        new: "\t\"errors\"\n\t\"fmt\"\n\t\"slices\""
+      - file: internal/agent/hub.go
+        old: 'a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: "a NodeConfig did not validate"})'
+        new: 'a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: fmt.Sprintf("a NodeConfig did not validate: %+v", c)})'
+    must_fail:
+      - pkg: ./internal/agent
+        tests: [TestN7AgentErrorPathsLeaveNoCanary]
+
+  - id: n7-install-takes-the-token-as-an-argument
+    rule: N7
+    why: node.sh takes the enrolment token on its command line, where every user of the host can read it.
+    edits:
+      - file: packaging/install/node.sh
+        old: "\t--token-stdin)"
+        new: "\t--token=*) TOKEN=${1#--token=} ;;\n\t--token-stdin)"
+    must_fail:
+      - pkg: ./internal/pkgcheck
+        tests: [TestRealPackagingIsClean]
+
+  - id: n7-install-puts-the-token-in-curls-arguments
+    rule: N7
+    why: node.sh hands the enrolment token to curl as an argument, where every user of the host can read it.
+    edits:
+      - file: packaging/install/node.sh
+        old: '-H "@$TOK/token.hdr"'
+        new: '-H "X-Enrol: $TOKEN"'
+    must_fail:
+      - pkg: ./internal/pkgcheck
+        tests: [TestRealPackagingIsClean]
+
+  # --- who may command the node ---
+  - id: n11-agent-socket-takes-any-user
+    rule: N11
+    why: The peer check of the node's sockets accepts whatever uid the kernel reports.
+    edits:
+      - file: internal/agent/sock/peers.go
+        old: 'if _, ok := allowed[uid]; !ok {'
+        new: 'if _, ok := allowed[uid]; !ok && false {'
+    must_fail:
+      - pkg: ./internal/agent/sock
+        tests: [TestPeerChecks]
+
+  - id: n11-polkit-grants-every-unit
+    rule: N11
+    why: The agent may start and stop any unit of the host, not only the node's own.
+    edits:
+      - file: packaging/polkit/50-ctrlz-agent.rules
+        old: "units.indexOf(action.lookup(\"unit\")) >= 0 &&\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/pkgcheck
+        tests: [TestRealPackagingIsClean]
+
+  - id: t-359-agent-accepts-a-url
+    rule: T-359
+    why: A bundle reference that is a URL or an absolute path is passed on instead of being refused.
+    edits:
+      - file: internal/agent/bundledl/bundledl.go
+        old: 'if strings.Contains(ref, ":") || strings.HasPrefix(ref, "/") || strings.HasPrefix(ref, `\`) {'
+        new: 'if strings.HasPrefix(ref, `\`) {'
+    must_fail:
+      - pkg: ./internal/agent/bundledl
+        tests: [TestRefusesAnythingOutsideTheHub]
+
+  # --- the state and the config on disk ---
+  - id: state-damaged-config-kept-as-previous
+    rule: state
+    why: A damaged current config is copied over the previous one, so both generations are lost and the node falls to Plain only.
+    edits:
+      - file: internal/store/nodecfg/nodecfg.go
+        old: 'if _, derr := decode(old); derr == nil {'
+        new: 'if _, derr := decode(old); derr == nil || derr != nil {'
+    must_fail:
+      - pkg: ./internal/store/nodecfg
+        tests: [TestACorruptCurrentIsNotPromotedToPrevious]
+
+  - id: state-exit-credentials-reach-the-disk
+    rule: state
+    why: The Xray fragments, which hold the credentials of the exits, are written into config/ and handed to dns.
+    edits:
+      - file: internal/store/nodecfg/nodecfg.go
+        old: 'x.FragmentJson = nil'
+        new: '_ = x'
+    must_fail:
+      - pkg: ./internal/store/nodecfg
+        tests: [TestSaveAndStripHoldNoXrayFragment]
+
+  # --- the push that moves clients between the nodes of a pair ---
+  - id: failover-floor-lost-with-the-used-file
+    rule: failover
+    why: A node that lost its used-push file forgets the highest version, so an older push moves clients back to a withdrawn primary.
+    edits:
+      - file: internal/store/push/push.go
+        old: "if pushVersion > w.highest {\n\t\t// The used file is written before the push"
+        new: "if pushVersion < w.highest {\n\t\t// The used file is written before the push"
+    must_fail:
+      - pkg: ./internal/store/push
+        tests: [TestAMissingUsedFileKeepsTheVersionFloor]
+
+  - id: failover-push-withdraws-nothing
+    rule: failover
+    why: A push that withdraws a dead primary changes nothing, so clients are still sent to it.
+    edits:
+      - file: internal/store/push/push.go
+        old: 't, err = buildTable(w.member, pt.Version, next)'
+        new: 't, err = buildTable(w.member, pt.Version, zone.FlagMap{})'
+    must_fail:
+      - pkg: ./internal/store/push
+        tests: [TestAcceptsAPushAndPutsItsFlagsInTheTable]
+
+  - id: failover-older-push-accepted
+    rule: failover
+    why: A push below the highest version seen is applied, so a replay undoes a withdrawal.
+    edits:
+      - file: internal/store/push/push.go
+        old: 'if pt.Version < w.highest {'
+        new: 'if pt.Version < w.highest && pt.Version == 0 {'
+    must_fail:
+      - pkg: ./internal/store/push
+        tests: [TestRefusals]
+
+  - id: failover-damaged-push-kept
+    rule: failover
+    why: A push on disk that fails its check is ignored and the flags of the used file are served anyway.
+    edits:
+      - file: internal/store/push/push.go
+        old: "if err := w.checkPersistedPush(now, &envBytes, &expires, &pushVersion); err != nil {\n\t\tres.Dropped = err\n\t\tw.dropFiles()\n\t\tw.rebuild()\n\t\treturn res\n\t}"
+        new: "_ = w.checkPersistedPush(now, &envBytes, &expires, &pushVersion)"
+    must_fail:
+      - pkg: ./internal/store/push
+        tests: [TestAPersistedPushThatFailsItsCheckIsDropped]
+
+  - id: failover-dns-never-finds-the-panel-gone
+    rule: failover
+    why: With its agent gone, dns keeps answering from the last table and never turns to its own view of the peers.
+    edits:
+      - file: internal/dnsrole/env.go
+        old: 'st.Local.PanelStale = true'
+        new: '_ = st.Local'
+    must_fail:
+      - pkg: ./internal/dnsrole
+        tests: [TestPanelIsStaleOnceTheAgentIsGoneFor30Seconds]
+
+  # --- refused blobs and the files dns still reads (Linux only) ---
+  - id: refused-profile-not-judged-again
+    rule: refused
+    linux: true
+    why: A new build does not look again at a profile the old one refused, so its Endpoint stays cut until the hub sends it anew.
+    edits:
+      - file: internal/store/apply/refused.go
+        old: 'if ref.Kind == policyv1.BlobKind_BLOB_KIND_BLOCK_PAGE || bound[h] {'
+        new: 'if ref.Kind == policyv1.BlobKind_BLOB_KIND_BLOCK_PAGE || bound[h] && ref.Kind != policyv1.BlobKind_BLOB_KIND_PROFILE {'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestANewBuildRecoversRefusedBlobsWithTheHubGone]
+
+  - id: refused-verdicts-dropped-on-a-full-disk
+    rule: refused
+    linux: true
+    why: The second look saves although a blob could not be staged, which ends a verdict for a file nobody looked at.
+    edits:
+      - file: internal/store/apply/refused.go
+        old: 'if rec.stageErr != nil {'
+        new: 'if rec.stageErr != nil && len(again) == 0 {'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestASecondLookThatCannotStageKeepsTheVerdicts]
+
+  - id: refused-old-image-binding-over-a-newer-state
+    rule: refused
+    linux: true
+    why: A start whose state is at the image's seq takes the image's binding for every Endpoint, undoing a newer policy.
+    edits:
+      - file: internal/store/apply/apply.go
+        old: 'return a.takeServed(a.cur, im, slices.Collect(maps.Keys(a.cur.Q.Degraded)))'
+        new: 'return a.takeServed(a.cur, im, slices.Collect(maps.Keys(a.cur.Q.Endpoints)))'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAStateAheadOfItsImageKeepsItsOwnBinding]
+
+  - id: refused-file-deleted-while-dns-reads-it
+    rule: refused
+    linux: true
+    why: A profile file is deleted as soon as dns acknowledges a later image, with no grace, so a query still on the old one fails.
+    edits:
+      - file: internal/store/apply/blobgc.go
+        old: 'for l.waiting.set && now.Sub(l.waiting.at) >= grace {'
+        new: 'for l.waiting.set && now.Sub(l.waiting.at) >= grace-grace {'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestABlobFileWaitsForDnsToServeAnImageWithoutIt]
+
+  - id: refused-held-put-forgotten
+    rule: refused
+    linux: true
+    why: The record of an Endpoint whose profile was refused is not kept, so no later look can bring its policy back (p4-nodes 11.5 'no Blocked').
+    edits:
+      - file: internal/store/apply/refused.go
+        old: 'w.Blocked = blocked'
+        new: 'w.Blocked = map[[16]byte]*policyv1.EndpointRecord{}'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAStillBadBlobStaysRefusedAndIsNotReadAgain, TestAPutRefusedByARetryIsKept]
+
+  - id: refused-kind-not-kept
+    rule: refused
+    linux: true
+    why: What kind of blob was refused is not stored, so a later build has to guess it from bytes it may no longer have.
+    edits:
+      - file: internal/store/apply/refused.go
+        old: 'w.Refused = refused'
+        new: 'w.Refused = map[[32]byte]*policyv1.BlobRef{}'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAStillBadBlobStaysRefusedAndIsNotReadAgain]
+
+  - id: refused-all-judged-again-at-the-start
+    rule: refused
+    linux: true
+    why: A new build switches every Endpoint at its start, so a rollback inside the upgrade watch loses the bindings the old build had (p4-nodes 11.5 'all of it at the start').
+    edits:
+      - file: internal/store/apply/refused.go
+        old: "if a.cfg.RejudgeAfter > 0 {\n\t\tlook = a.judgedCut\n\t}"
+        new: "if a.cfg.RejudgeAfter < 0 {\n\t\tlook = a.judgedCut\n\t}"
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestTheSecondLookWaitsForTheUpgradeWatch]
+
+  - id: refused-nothing-judged-again-at-the-start
+    rule: refused
+    linux: true
+    why: A cut Endpoint waits out the whole upgrade watch without DNS although this build can read its profile (p4-nodes 11.5 'none of it at the start').
+    edits:
+      - file: internal/store/apply/refused.go
+        old: "if a.cfg.RejudgeAfter > 0 {\n\t\tlook = a.judgedCut\n\t}"
+        new: "if a.cfg.RejudgeAfter > 0 {\n\t\treturn loaded, nil\n\t}"
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestACutEndpointDoesNotWaitForTheUpgradeWatch]
+
+  - id: refused-failed-second-look-given-up
+    rule: refused
+    linux: true
+    why: A second look that could not save is not owed any more, so its blobs stay refused until the next start.
+    edits:
+      - file: internal/store/apply/refused.go
+        old: 'look, a.judgeAt, ran = a.judged, now.Add(a.cfg.RejudgeAfter), true'
+        new: 'look, a.judgeOwed, ran = a.judged, false, true'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestALaterSecondLookThatCannotSaveKeepsTheVerdicts]
+
+  - id: refused-no-early-look-for-the-cut
+    rule: refused
+    linux: true
+    why: After a failed look a cut Endpoint waits an hour for DNS, long after the disk takes writes again.
+    edits:
+      - file: internal/store/apply/refused.go
+        old: 'const cutLookAgain = 30 * time.Second'
+        new: 'const cutLookAgain = 30 * time.Hour'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAFailedSecondLookIsMadeAgain]
+
+  - id: refused-whole-look-made-early
+    rule: refused
+    linux: true
+    why: The early retry for the cut Endpoints also switches the others, before the upgrade watch is over.
+    edits:
+      - file: internal/store/apply/refused.go
+        old: 'look := a.judgedCut'
+        new: 'look := a.judged'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAFailedSecondLookIsMadeAgain]
+
+  - id: refused-build-name-kept-over-a-new-verdict
+    rule: refused
+    linux: true
+    why: A verdict given during the wait is filed under the build before, so that build never looks at it again after a rollback (p4-nodes 11.5 'the name kept').
+    edits:
+      - file: internal/store/apply/refused.go
+        old: "if w.Decoder != a.cfg.Decoder {\n\t\t\t\tw.Decoder = \"\"\n\t\t\t}"
+        new: ""
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAVerdictOfTheWaitIsNotTheOlderBuilds]
+
+  - id: refused-nothing-noted-after-a-failed-look
+    rule: refused
+    linux: true
+    why: A start whose second look failed notes no stray file, so they fill the disk that made the look fail.
+    edits:
+      - file: internal/store/apply/apply.go
+        old: 'rep.Orphans = a.noteOrphans(promotable)'
+        new: "if rep.RejudgeErr == nil {\n\t\trep.Orphans = a.noteOrphans(promotable)\n\t}"
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAFailedSecondLookStillFreesWhatItCannotHavePromoted]
+
+  - id: refused-everything-noted-after-a-failed-look
+    rule: refused
+    linux: true
+    why: A start whose second look failed also notes the blobs that look had put into blobs/, which are deleted before the look is made again.
+    edits:
+      - file: internal/store/apply/apply.go
+        old: 'promotable = cur.Q.Quarantined'
+        new: 'promotable = nil'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAFailedSecondLookStillFreesWhatItCannotHavePromoted]
+
+  - id: refused-image-of-a-failed-retry-not-sent
+    rule: refused
+    linux: true
+    why: A Retry that builds the image owed and then fails to save does not tell dns, which goes on serving the older one.
+    edits:
+      - file: internal/agent/logwork.go
+        old: "res := a.app.Retry(ctx)\n\ta.unsaid(&res.Report)"
+        new: "res := a.app.Retry(ctx)\n\tif res.Err != nil {\n\t\tres.Image = \"\"\n\t}\n\ta.unsaid(&res.Report)"
+    must_fail:
+      - pkg: ./internal/agent
+        tests: [TestAFailedRetryStillSendsTheImageItBuilt]
+
+  - id: refused-released-files-deleted-only-after-a-commit
+    rule: refused
+    linux: true
+    why: On a full disk the released files are the room the entry needs, and they are only deleted once it has applied, so it never does.
+    edits:
+      - file: internal/store/apply/apply.go
+        old: "a call that fails must not be what keeps them.\n\ta.deleteReleased()\n"
+        new: "a call that fails must not be what keeps them.\n"
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAFullDiskIsFreedByTheCallThatNeedsTheRoom]
+
+  - id: refused-released-files-deleted-after-the-rebuild
+    rule: refused
+    linux: true
+    why: The image a failed swap owes is built before the released files are deleted, so on a full disk it fails again.
+    edits:
+      - file: internal/store/apply/apply.go
+        old: "that the image and the state below have the room.\n\ta.deleteReleased()\n\ta.fixImage(&res)"
+        new: "that the image and the state below have the room.\n\ta.fixImage(&res)\n\ta.deleteReleased()"
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAReleasedFileMakesRoomForTheImageStillToBuild]
+
+  - id: refused-notes-kept-past-a-failed-state-write
+    rule: refused
+    linux: true
+    why: A file that a state write named before it reported an error is deleted, and the next start reads a state whose blob is gone.
+    edits:
+      - file: internal/store/apply/blobgc.go
+        old: "delete(a.doomed, h)\n\t\t\ta.unsure[h] = struct{}{}"
+        new: "a.unsure[h] = struct{}{}"
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAFailedStateWriteKeepsTheBlobsItNames]
+
+  - id: refused-held-back-files-never-noted-again
+    rule: refused
+    linux: true
+    why: A file held back for a failed state write is never noted again, so it stays on the disk for ever.
+    edits:
+      - file: internal/store/apply/apply.go
+        old: "if _, ok := open[h]; !ok {\n\t\t\ta.doomed[h] = since"
+        new: "if _, ok := open[h]; !ok {\n\t\t\t_ = since"
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestTheNextStateWriteReleasesWhatTheFailedOneHeld]
+
+  - id: refused-file-deleted-one-commit-later
+    rule: refused
+    linux: true
+    why: A file is deleted one commit after it left the state, whatever dns serves, so a query on the older image fails (p4-nodes 11.5 'the delete one commit later').
+    edits:
+      - file: internal/store/apply/blobgc.go
+        old: 'upTo, ok := a.acks.released(a.cfg.Mono(), a.cfg.BlobGrace)'
+        new: 'upTo, ok := a.currentID()'
+      - file: internal/store/apply/blobgc.go
+        old: 'if upTo.before(since) {'
+        new: 'if !since.before(upTo) {'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestABlobFileWaitsForDnsToServeAnImageWithoutIt]
+      - pkg: ./internal/querypath
+        tests: [TestBlobStaysWhileDNSServesTheOldImage]
+
+  # --- the peer channel ---
+  - id: peer-key-not-in-the-table-accepted
+    rule: peer
+    why: Any certificate of the node CA with a live node's name is trusted, whatever its key, so a replaced key still speaks for the node.
+    edits:
+      - file: internal/peer/view.go
+        old: 'return n != nil && n.live && n.spki == spki'
+        new: 'return n != nil && n.live && (n.spki == spki || spki != [32]byte{})'
+    must_fail:
+      - pkg: ./internal/peer
+        tests: [TestCertificateChecks]
+
+  - id: peer-former-peer-connection-kept
+    rule: peer
+    why: A node that stopped being the pair peer keeps the connections it was admitted with.
+    edits:
+      - file: internal/peer/trust.go
+        old: 'if pl == nil || pl.id != c.node || (has && !v.trusts(c.node, spki)) {'
+        new: 'if pl == nil || (has && !v.trusts(c.node, spki)) {'
+    must_fail:
+      - pkg: ./internal/peer
+        tests: [TestFormerPairPeerConnectionIsClosedWhenThePairMoves]
+
+  # --- the free path: an open resolver ---
+  - id: free-hop-guard-skips-free-ip
+    rule: free
+    why: A query from another node's address is served on FREE_IP, so two nodes can forward to each other without end.
+    edits:
+      - file: internal/dns/handler.go
+        old: "if sv.nodeIPs[req.Source.Addr().Unmap()] {\n\t\t\tif counts && req.Free {"
+        new: "if sv.nodeIPs[req.Source.Addr().Unmap()] && !req.Free {\n\t\t\tif counts && req.Free {"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestNodeSourcesGetNoReplyOnEitherListener]
+
+  - id: free-no-response-limit
+    rule: free
+    why: UDP with no cookie is answered in full above the response rate, so the node amplifies a flood at a spoofed victim.
+    edits:
+      - file: internal/dns/free.go
+        old: 'if unvalidated && f.rl.Over(prefix) {'
+        new: 'if unvalidated && f.rl.Over(prefix) && prefix.Bits() < 0 {'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestFreeResponseLimit]
+
+  - id: free-on-while-the-agent-is-gone
+    rule: free
+    why: dns keeps the free path open on the last facts after its agent went away, so switching free DNS off has no effect.
+    edits:
+      - file: internal/dnsrole/env.go
+        old: 'if !e.linkUp.Load() || f == nil {'
+        new: 'if f == nil {'
+    must_fail:
+      - pkg: ./internal/dnsrole
+        tests: [TestFreeGateSplitsTheFactsAndIsOffWhileTheLinkIsDown]
+
+  # --- answers nobody should get ---
+  - id: gate-injected-answer-reaches-the-client
+    rule: gate
+    why: An injected block-page or private address for a public name is handed to the client.
+    edits:
+      - file: internal/policy/glue.go
+        old: 'if v := r.Cache.Gate().Check(n, a); !v.OK {'
+        new: 'if v := r.Cache.Gate().Check(n, a); !v.OK && a == nil {'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestSanityGateRejectsInjectedAnswers]
+
+  - id: cookie-not-bound-to-the-source
+    rule: cookie
+    why: A server cookie made for one address verifies for any other, so a spoofed source passes as validated.
+    edits:
+      - file: internal/dns/cookie/cookie.go
+        old: "a := src.Unmap().As16()\n\th.Write(a[:])"
+        new: "_ = src"
+    must_fail:
+      - pkg: ./internal/dns/cookie
+        tests: [TestMakeVerify]
+
+  # --- step-1 limits and listeners (N5): each of these turns real users away or lets one user take the node ---
+  - id: n5-tcp53-limit-per-source
+    rule: N5
+    why: New TCP connections to port 53 are limited per source, so users behind one carrier address are turned away.
+    edits:
+      - file: internal/dns/limits/registry.go
+        old: 'Key: Key{Kind: KeyNone}, Rate: tcpNewPerSecond, Burst: tcpNewBurst},'
+        new: 'Key: Key{Kind: KeySource, V4Bits: 32, V6Bits: 128}, Rate: tcpNewPerSecond, Burst: tcpNewBurst},'
+    must_fail:
+      - pkg: ./internal/dns/limits
+        tests: [TestDefaultRegistryIsValidAndCheckedClean]
+
+  - id: n5-encrypted-limit-per-ipv6-address
+    rule: N5
+    why: The limit of encrypted transports is keyed on a single IPv6 address, which one host has no end of.
+    edits:
+      - file: internal/dns/limits/registry.go
+        old: '{"v6-56", 0, 56, 4},'
+        new: '{"v6-56", 0, 128, 4},'
+    must_fail:
+      - pkg: ./internal/dns/limits
+        tests: [TestDefaultRegistryIsValidAndCheckedClean]
+
+  - id: n5-no-48-aggregate
+    rule: N5
+    why: Nothing limits a whole /48, so one customer with a /48 takes the node's connections.
+    edits:
+      - file: internal/dns/limits/registry.go
+        old: "{\"v6-48\", 0, 48, 16},\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/dns/limits
+        tests: [TestDefaultRegistryNumbers]
+
+  - id: n5-doq-limit-counts-initials
+    rule: N5
+    why: The DoQ connection limit counts packets whose address is not proven, so spoofed Initials use up a victim's share.
+    edits:
+      - file: internal/dns/listen/quic.go
+        old: 'if err != nil || !ci.AddrVerified {'
+        new: 'if err != nil {'
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestNewTokenDoesNotValidateAnAddress]
+
+  - id: n5-query-cap-per-connection
+    rule: N5
+    why: A TCP or DoT connection is closed after a fixed number of queries, which breaks a client that keeps it open.
+    edits:
+      - file: internal/dns/listen/stream.go
+        old: "br := bufio.NewReaderSize(conn, 4096)\n\tfor {"
+        new: "br := bufio.NewReaderSize(conn, 4096)\n\tfor served := 0; served < 100; served++ {"
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestPipelinedOutOfOrderAndNoQueryCap]
+
+  - id: n5-write-deadline-fires-with-a-query-unread
+    rule: N5
+    why: The write deadline runs for a query that arrived after the write began, which cuts a slow but working client.
+    edits:
+      - file: internal/dns/listen/quiet.go
+        old: 'wantStall := len(q.active) > 0 && q.oldOpen == 0 && q.stallAfter > 0'
+        new: 'wantStall := len(q.active) > 0 && q.stallAfter > 0'
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestQuietHoldOffIsOnlyForQueriesThatWereOpenFirst]
+
+  - id: n5-doh-with-no-idle-deadline
+    rule: N5
+    why: An idle DoH connection is never closed, so idle connections collect until the node has none left.
+    edits:
+      - file: internal/dns/limits/registry.go
+        old: '{Transport: DoH, Port: 443, IdleTimeout: idle,'
+        new: '{Transport: DoH, Port: 443, IdleTimeout: 0,'
+    must_fail:
+      - pkg: ./internal/dns/limits
+        tests: [TestDefaultRegistryIsValidAndCheckedClean]
+
+  - id: n5-doh-with-no-handshake-deadline
+    rule: N5
+    why: A client that opens a DoH connection and never finishes the TLS handshake holds it for ever (p4-nodes 11.2 N5).
+    edits:
+      - file: internal/dns/limits/registry.go
+        old: "WriteStallOnlyWhenQuiet: true,\n\t\t\tHandshakeTimeout: hs, ReadHeaderTimeout: hs, BodyTimeout: body,\n\t\t\tMaxHeaderBytes: 16 << 10, MaxBodyBytes: MaxQuery, MaxStreams: 100, HandlerTimeout: hto, MaxInFlight: infl,\n\t\t\tH2MaxFrame"
+        new: "WriteStallOnlyWhenQuiet: true,\n\t\t\tHandshakeTimeout: 0, ReadHeaderTimeout: hs, BodyTimeout: body,\n\t\t\tMaxHeaderBytes: 16 << 10, MaxBodyBytes: MaxQuery, MaxStreams: 100, HandlerTimeout: hto, MaxInFlight: infl,\n\t\t\tH2MaxFrame"
+    must_fail:
+      - pkg: ./internal/dns/limits
+        tests: [TestDefaultRegistryIsValidAndCheckedClean]
+
+  - id: n5-doh-body-read-with-no-cap
+    rule: N5
+    why: A DoH request body of any size is read into memory (p4-nodes 11.2 N5).
+    edits:
+      - file: internal/dns/listen/doh.go
+        old: 'if r.ContentLength < 0 || r.ContentLength > max {'
+        new: "_ = max\n\tif r.ContentLength < 0 {"
+      - file: internal/dns/listen/doh.go
+        old: 'b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, max))'
+        new: 'b, err := io.ReadAll(r.Body)'
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestDoHSizeCaps, TestDoHQueryCap]
+
+  - id: n5-doh-body-cap-above-the-query-limit
+    rule: N5
+    why: A DoH request body is read up to a cap above the largest query.
+    edits:
+      - file: internal/dns/listen/doh.go
+        old: "max = int64(h.set.MaxBodyBytes)\n\t}"
+        new: "max = int64(h.set.MaxBodyBytes) * 4\n\t}"
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestDoHQueryCap]
+
+  - id: n5-doh-default-header-limit
+    rule: N5
+    why: The DoH server keeps the library's header limit of 1 MiB.
+    edits:
+      - file: internal/dns/listen/doh.go
+        old: "IdleTimeout:                  c.set.IdleTimeout,\n\t\tMaxHeaderBytes:               c.set.MaxHeaderBytes,"
+        new: "IdleTimeout:                  c.set.IdleTimeout,"
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestListenerSettingsInForce]
+
+  - id: n5-firewall-rate-limits-port-53
+    rule: N5
+    why: The firewall table drops queries above a rate, which the limits of 7.5 are the only place for.
+    edits:
+      - file: internal/agent/nft/nft.go
+        old: "{{.Fam}} daddr {{.DNSIP}} udp dport 53 notrack\n"
+        new: "{{.Fam}} daddr {{.DNSIP}} udp dport 53 limit rate 100/second accept\n\t\t{{.Fam}} daddr {{.DNSIP}} udp dport 53 notrack\n"
+    must_fail:
+      - pkg: ./internal/agent/nft
+        tests: [TestNothingRatesOrMeters]
+
+  # --- upstreams and parsing ---
+  - id: n6-upstream-built-past-the-constructor
+    rule: N6
+    why: A second file builds upstream clients, past the check for a bootstrap address and a timeout.
+    edits:
+      - file: internal/querypath/router.go
+        old: "import (\n"
+        new: "import (\n\t_ \"github.com/AdguardTeam/dnsproxy/upstream\"\n"
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestOnlyNewUpstreamBuildsClients]
+
+  - id: n14-library-parser-on-a-client-message
+    rule: N14
+    why: A stream message is parsed by the library before it is priced, so one small message costs megabytes.
+    edits:
+      - file: internal/dns/listen/stream.go
+        old: 'if wiresafe.Query(m, buf) != nil {'
+        new: 'if m.Unpack(buf) != nil || wiresafe.Query(m, buf) != nil {'
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestListenersNeverUnpackThemselves]
+
+  - id: n14-hip-back-in-the-library
+    rule: N14
+    why: The one record type that expands without bound is parsed again.
+    edits:
+      - file: internal/dns/wiresafe/reply.go
+        old: 'func init() { delete(dns.TypeToRR, dns.TypeHIP) }'
+        new: 'func init() {}'
+    must_fail:
+      - pkg: ./internal/dns/wiresafe
+        tests: [TestNoTypeExpandsItsRData]
+
+  # --- the node glue of the query path ---
+  - id: n10-cache-holds-what-post-made
+    rule: N10
+    why: The answer is shaped for one client before it is cached, so the next client, of any tenant, gets that one's view of it (p4-nodes 11.2 N10, Post before the cache).
+    edits:
+      - file: internal/policy/glue.go
+        old: '_ = r.Cache.PutGen(r.Segment, key, n, a, gen)'
+        new: "kept := *a\n\tpost := sharedpolicy.PostDefault(&sharedpolicy.Input{Name: n, QType: qtype}, a)\n\tkept.Answer, kept.Authority = post.Answer.Answer, post.Answer.Authority\n\tif !post.Answer.AD {\n\t\tkept.Validation = sharedpolicy.Insecure\n\t}\n\t_ = r.Cache.PutGen(r.Segment, key, n, &kept, gen)"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestTheCacheHoldsTheTrueAnswer]
