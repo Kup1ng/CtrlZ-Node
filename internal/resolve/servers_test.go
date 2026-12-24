@@ -19,6 +19,8 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -191,10 +193,34 @@ func startDoT(t testing.TB, cert tls.Certificate, delay ...time.Duration) (netip
 type dohServer struct {
 	hits   counter
 	h2Hits counter
+	// open is how many connections the server holds now, peak the most it ever held.
+	open, peak atomic.Int64
+	// busy is how many requests are being answered.
+	busy atomic.Int64
+}
+
+// wait is the delay a test server holds req for: none for a name under "fast.".
+func wait(req *dns.Msg, delay time.Duration) time.Duration {
+	if len(req.Question) == 1 && strings.HasPrefix(req.Question[0].Name, "fast.") {
+		return 0
+	}
+	return delay
 }
 
 // startDoH serves DoH on one loopback port at /dns-query and at /custom.
 func startDoH(t testing.TB, cert tls.Certificate, delay ...time.Duration) (netip.AddrPort, *dohServer) {
+	t.Helper()
+	var d time.Duration
+	if len(delay) > 0 {
+		d = delay[0]
+	}
+	return startDoHStreams(t, cert, d, 0)
+}
+
+// startDoHStreams is startDoH for a server that advertises streams concurrent
+// streams a connection (0 is Go's own 250). Public resolvers advertise about 100,
+// and a client's connection bound only shows against a limit it can reach.
+func startDoHStreams(t testing.TB, cert tls.Certificate, delay time.Duration, streams int) (netip.AddrPort, *dohServer) {
 	t.Helper()
 	d := &dohServer{}
 	mux := http.NewServeMux()
@@ -215,7 +241,16 @@ func startDoH(t testing.TB, cert tls.Certificate, delay ...time.Duration) (netip
 			http.Error(w, "bad", http.StatusBadRequest)
 			return
 		}
-		sleepFor(delay)
+		d.busy.Add(1)
+		select {
+		case <-time.After(wait(req, delay)):
+		case <-r.Context().Done():
+			// The client gave the query up. A resolver drops the work and frees the
+			// stream; Go counts it against the limit until the handler returns.
+			d.busy.Add(-1)
+			return
+		}
+		d.busy.Add(-1)
 		d.hits.n.Add(1)
 		if r.ProtoMajor == 2 {
 			d.h2Hits.n.Add(1)
@@ -242,9 +277,127 @@ func startDoH(t testing.TB, cert tls.Certificate, delay ...time.Duration) (netip
 		ReadHeaderTimeout: 5 * time.Second,
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12,
 			GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { d.hits.conns.Add(1); return nil, nil }},
+		ConnState: func(_ net.Conn, st http.ConnState) {
+			switch st {
+			case http.StateNew:
+				raise(&d.peak, d.open.Add(1))
+			case http.StateClosed, http.StateHijacked:
+				d.open.Add(-1)
+			}
+		},
+	}
+	if streams > 0 {
+		srv.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: streams}
 	}
 	go func() { _ = srv.ServeTLS(ln, "", "") }()
 	t.Cleanup(func() { _ = srv.Close() })
+	return netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port)), d
+}
+
+// raise makes peak at least v.
+func raise(peak *atomic.Int64, v int64) {
+	for p := peak.Load(); v > p && !peak.CompareAndSwap(p, v); p = peak.Load() {
+	}
+}
+
+// pipeDoT is a DoT server that answers pipelined queries concurrently and out of
+// order, as RFC 7766 asks of a server and as public resolvers do. miekg's server,
+// which startDoT uses, handles one query of a connection at a time, so behind a
+// delay it would measure its own queue and not the client.
+type pipeDoT struct {
+	hits counter // n: queries answered; conns: TLS handshakes started
+	// open is how many connections are up now, peak the most there ever were.
+	open, peak atomic.Int64
+	// busy is how many queries are being answered.
+	busy atomic.Int64
+}
+
+// pipeDoTOptions: delay before each answer (none for a name under "fast.");
+// perConn queries in flight on one connection, past which the server reads no
+// further (0 is 100); dropAfter queries read on a connection, the next one closes
+// it unanswered (0 is never).
+type pipeDoTOptions struct {
+	delay     time.Duration
+	perConn   int
+	dropAfter int
+}
+
+func startPipeDoT(t testing.TB, cert tls.Certificate, opt pipeDoTOptions) (netip.AddrPort, *pipeDoT) {
+	t.Helper()
+	if opt.perConn == 0 {
+		opt.perConn = 100
+	}
+	d := &pipeDoT{}
+	var ln net.Listener
+	port := scanPorts(t, func(p int) error {
+		var err error
+		ln, err = net.Listen("tcp", netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(p)).String())
+		return err
+	})
+	tc := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12,
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { d.hits.conns.Add(1); return nil, nil }}
+	var mu sync.Mutex
+	conns := map[net.Conn]struct{}{}
+	done := false
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		done = true
+		for c := range conns {
+			_ = c.Close()
+		}
+	})
+	serveConn := func(c net.Conn) {
+		defer func() {
+			mu.Lock()
+			delete(conns, c)
+			mu.Unlock()
+			d.open.Add(-1)
+			_ = c.Close()
+		}()
+		dc := &dns.Conn{Conn: tls.Server(c, tc)}
+		slots := make(chan struct{}, opt.perConn)
+		var wmu sync.Mutex
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		for read := 0; ; read++ {
+			req, err := dc.ReadMsg()
+			if err != nil || (opt.dropAfter != 0 && read == opt.dropAfter) {
+				return // the deferred Wait lets the answers under way go first
+			}
+			slots <- struct{}{}
+			wg.Add(1)
+			go func() {
+				defer func() { <-slots; wg.Done() }()
+				d.busy.Add(1)
+				time.Sleep(wait(req, opt.delay))
+				d.busy.Add(-1)
+				d.hits.n.Add(1)
+				wmu.Lock()
+				defer wmu.Unlock()
+				_ = dc.WriteMsg(answerA(req))
+			}()
+		}
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			if done {
+				mu.Unlock()
+				_ = c.Close()
+				return
+			}
+			conns[c] = struct{}{}
+			mu.Unlock()
+			raise(&d.peak, d.open.Add(1))
+			go serveConn(c)
+		}
+	}()
 	return netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port)), d
 }
 

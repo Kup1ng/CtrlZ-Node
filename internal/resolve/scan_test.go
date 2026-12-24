@@ -41,13 +41,13 @@ func TestOnlyNewUpstreamBuildsClients(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The udp and DoH kinds never reach dnsproxy: they return before the options
-	// are built.
+	// The udp, DoH and DoT kinds never reach dnsproxy: they return before the
+	// options are built.
 	s := string(b)
 	j := strings.Index(s, "upstream.AddressToUpstream(")
-	for _, branch := range []string{"UPSTREAM_KIND_UDP {\n\t\t// Our own client", "UPSTREAM_KIND_DOH {\n\t\t// D66"} {
+	for _, branch := range []string{"UPSTREAM_KIND_UDP {\n\t\t// Our own client", "UPSTREAM_KIND_DOH {\n\t\t// D66", "UPSTREAM_KIND_DOT {\n\t\t// T-551"} {
 		if i := strings.Index(s, branch); i < 0 || j < 0 || i > j {
-			t.Fatal("the udp and DoH branches of NewUpstream must come before the dnsproxy constructor")
+			t.Fatal("the udp, DoH and DoT branches of NewUpstream must come before the dnsproxy constructor")
 		}
 	}
 }

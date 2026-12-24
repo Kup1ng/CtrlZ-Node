@@ -43,9 +43,9 @@ var (
 	// is refused unless it is a doh upstream and the node has a dialer for it
 	// (p4b-proxy 8.3). Dialling it directly would send the query from this node's
 	// own address, which is the opposite of what the hub asked for. The other kinds
-	// stay refused for good: the plain client dials for each exchange and
-	// dnsproxy's DoT pool has no bound, so a flood of misses would use up the ports
-	// of an exit.
+	// stay refused for good: the plain client dials for each exchange, so a flood
+	// of misses would use up the ports of an exit, and DoT and DoQ have no dialer
+	// for a location.
 	ErrViaLocation = errors.New("resolve: via_location upstreams are not supported")
 	// ErrBadQuery: the query to forward has no single question.
 	ErrBadQuery = errors.New("resolve: query must carry exactly one question")
@@ -130,10 +130,10 @@ type Upstream struct {
 	timeout   time.Duration
 }
 
-// NewUpstream builds an upstream client from cfg. udp and DoH are our own
-// clients (D66), which look at a reply before the DNS library parses it
-// (NODE-DNS-1); DoT and DoQ wrap dnsproxy's upstream.AddressToUpstream, never
-// its other constructors. It refuses a config with no bootstrap address or a zero
+// NewUpstream builds an upstream client from cfg. udp, DoH (D66) and DoT
+// (T-551) are our own clients, which look at a reply before the DNS library
+// parses it (NODE-DNS-1); DoQ wraps dnsproxy's upstream.AddressToUpstream,
+// never its other constructors. It refuses a config with no bootstrap address or a zero
 // timeout: dnsproxy silently accepts both, and then asks the host resolver or
 // runs with no deadline.
 func NewUpstream(cfg Config) (*Upstream, error) {
@@ -174,13 +174,20 @@ func NewUpstream(cfg Config) (*Upstream, error) {
 		return &Upstream{u: c, kind: cfg.Kind, bootstrap: bootstrap, timeout: cfg.Timeout}, nil
 	}
 
+	if cfg.Kind == commonv1.UpstreamKind_UPSTREAM_KIND_DOT {
+		// T-551: DoT is our own client, never dnsproxy's (see dot.go).
+		c, err := newDoTClient(rawURL, bootstrap, cfg.RootCAs, cfg.Timeout)
+		if err != nil {
+			return nil, err
+		}
+		return &Upstream{u: c, kind: cfg.Kind, bootstrap: bootstrap, timeout: cfg.Timeout}, nil
+	}
+
 	opts := &upstream.Options{
 		Logger:    slog.New(slog.DiscardHandler),
 		RootCAs:   cfg.RootCAs,
 		Timeout:   cfg.Timeout,
 		Bootstrap: upstream.StaticResolver{bootstrap},
-		// No h3: DoH3 upstreams are not a node_upstreams kind (D51).
-		HTTPVersions: []upstream.HTTPVersion{upstream.HTTPVersion2, upstream.HTTPVersion11},
 	}
 	u, err := upstream.AddressToUpstream(rawURL, opts)
 	if err != nil {
@@ -335,19 +342,20 @@ func checkBootstrap(a netip.Addr) error {
 }
 
 // Exchange sends req and returns the reply. It returns within one Timeout, and
-// at once when ctx ends, whatever the transport does: dnsproxy's DoT dial has
-// a fixed 10 s handshake limit that ignores Options.Timeout and ctx, so the
-// bound is enforced here. A call abandoned that way finishes inside dnsproxy on
-// its own deadline and its result is dropped.
+// at once when ctx ends, whatever the transport does: the bound is enforced
+// here because a client of a library (dnsproxy's DoQ) may hold a call past its
+// deadline. A call abandoned that way finishes inside the client on its own
+// deadline and its result is dropped.
 //
 // req must carry exactly one question (dnsproxy indexes it unchecked and
 // panics on none). The reply must carry the same question (name compared
 // without case, type and class): no other code checks that for DoT, DoH and
-// DoQ, so such a server could otherwise answer for another name. A reply and
+// DoQ, whose clients match a reply to its query by ID or stream alone, so such
+// a server could otherwise answer for another name. A reply and
 // an error are never returned together.
 //
 // The query that leaves the node always carries a fresh random ID, never the
-// caller's: the plain client and dnsproxy send it as it is, and a client that
+// caller's: the plain client and DoQ send it as it is, and a client that
 // knows the ID of the node's plain UDP query only has the source port left to
 // guess when it sprays forged replies. The reply gets the caller's ID back, and
 // req is not modified.

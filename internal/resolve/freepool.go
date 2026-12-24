@@ -17,6 +17,8 @@ import (
 	"github.com/miekg/dns"
 
 	commonv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/common/v1"
+
+	"github.com/Kup1ng/CtrlZ-Node/internal/dns/freelimit"
 )
 
 // The connection pools of the free path (SC 5.2a, Free resolver, W9).
@@ -31,6 +33,13 @@ import (
 // connections with pipelining (RFC 7766) for a udp upstream, 2 connections for
 // dot, doh and doq, 64 free misses in flight on one connection, and a slot
 // that replaces a closed connection at most 10 times a second.
+//
+// The streams of a pool are shared out by class, as the slots of the miss cap
+// are: a miss of a source that may be spoofed (freelimit.Unverified) takes one of
+// at most half of them, and one is kept for the health check. Without that, the
+// spoofable half of the miss cap (128) is every stream of a dot, doh or doq
+// upstream (2 x 64), and a small spoofed flood of slow names gets every proven
+// client's miss REFUSED (T-403-node-dns-1).
 const (
 	FreeTCPConns   = 4
 	FreeTLSConns   = 2
@@ -42,9 +51,9 @@ const (
 // REFUSED (7: "every free connection of its upstream full").
 var (
 	ErrFreePoolFull = errors.New("resolve: every free connection of the upstream is full")
-	errSlotFull     = errors.New("resolve: free connection full")
-	errRedial       = errors.New("resolve: free connection was closed a moment ago")
-	errConnClosed   = errors.New("resolve: free connection closed")
+	errSlotFull     = errors.New("resolve: connection full")
+	errRedial       = errors.New("resolve: connection was closed a moment ago")
+	errConnClosed   = errors.New("resolve: connection closed")
 )
 
 // slot is one connection of a pool, or one stand-in for it.
@@ -65,6 +74,12 @@ type FreePool struct {
 	slots     []slot
 	rr        atomic.Uint32
 	full      atomic.Uint64
+
+	// streams is how many queries the connections carry at once; busy of them are
+	// taken by free misses, spoofable of those by sources that may be spoofed.
+	streams         int
+	mu              sync.Mutex
+	busy, spoofable int
 }
 
 // NewFreePool builds the pool of an upstream row. It takes the same Config as
@@ -123,6 +138,7 @@ func newFreePool(cfg Config, redialGap time.Duration) (*FreePool, error) {
 		// One Transport, never replaced (D66), with the pool's two connections as its
 		// bound and a limit on how fast it may dial.
 		c.tr.MaxConnsPerHost, c.tr.MaxIdleConnsPerHost, c.tr.MaxIdleConns = FreeTLSConns, FreeTLSConns, FreeTLSConns
+		c.maxConns, c.checkConn = FreeTLSConns, false
 		inner := c.tr.DialContext
 		lim := newDialLimit(redialGap/time.Duration(FreeTLSConns), FreeTLSConns)
 		// net/http dials again for a request it cannot place while the connections it has
@@ -130,10 +146,16 @@ func newFreePool(cfg Config, redialGap time.Duration) (*FreePool, error) {
 		// itself: no dial while it has its connections, and a replacement only at the
 		// redial rate. A request that is refused a dial is tried again (limitedSlot).
 		c.tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			// The look at the pool saves a token of the limit; the bound itself is the
+			// client's, which counts the dials under way.
 			if c.poolOpen() >= FreeTLSConns || !lim.allow() {
 				return nil, errRedial
 			}
-			return inner(ctx, network, addr)
+			conn, err := inner(ctx, network, addr)
+			if errors.Is(err, errDialBound) {
+				return nil, errRedial
+			}
+			return conn, err
 		}
 		p.slots = append(p.slots, &limitedSlot{x: c, cap: FreeStreamCap * FreeTLSConns, closer: c, retryDial: true})
 	case commonv1.UpstreamKind_UPSTREAM_KIND_DOQ:
@@ -145,7 +167,47 @@ func newFreePool(cfg Config, redialGap time.Duration) (*FreePool, error) {
 	default:
 		return nil, fmt.Errorf("%w: %d", ErrBadKind, cfg.Kind)
 	}
+	p.streams = FreeStreamCap * len(p.slots)
+	if cfg.Kind == commonv1.UpstreamKind_UPSTREAM_KIND_DOH {
+		// One Transport stands for both connections.
+		p.streams = FreeStreamCap * FreeTLSConns
+	}
 	return p, nil
+}
+
+// admit takes a stream of the pool for one call, or says that the class of the
+// call has none left. release gives it back. A health check is not counted: the
+// stream it uses is the one no miss may take, and a member never has two checks
+// out, so a flood cannot make a working upstream look dark.
+func (p *FreePool) admit(ctx context.Context) (release func(), ok bool) {
+	if isCheck(ctx) {
+		return func() {}, true
+	}
+	unverified := freelimit.Unverified(ctx)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.busy >= p.streams-1 || (unverified && p.spoofable >= p.streams/2) {
+		return nil, false
+	}
+	p.busy++
+	if unverified {
+		p.spoofable++
+	}
+	return func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.busy--
+		if unverified {
+			p.spoofable--
+		}
+	}, true
+}
+
+// turnAway counts and marks a call the pool has no stream for.
+func (p *FreePool) turnAway(ctx context.Context) error {
+	p.full.Add(1)
+	markFull(ctx)
+	return ErrFreePoolFull
 }
 
 func tlsConfig(name string, roots *x509.CertPool) *tls.Config {
@@ -153,8 +215,8 @@ func tlsConfig(name string, roots *x509.CertPool) *tls.Config {
 }
 
 // Exchange sends req on a free connection of the upstream. It returns
-// ErrFreePoolFull when every connection is at its in-flight limit, and never
-// opens a connection beyond the pool. Like Upstream.Exchange it sends a fresh
+// ErrFreePoolFull when every connection is at its in-flight limit, or the streams
+// of the call's class are all taken, and never opens a connection beyond the pool. Like Upstream.Exchange it sends a fresh
 // ID, checks the question of the reply and puts the caller's ID back.
 func (p *FreePool) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error) {
 	if len(req.Question) != 1 {
@@ -163,6 +225,12 @@ func (p *FreePool) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error)
 	out := req.Copy()
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
+
+	release, ok := p.admit(ctx)
+	if !ok {
+		return nil, p.turnAway(ctx)
+	}
+	defer release()
 
 	var err error
 	start := int(p.rr.Add(1))
@@ -187,9 +255,7 @@ func (p *FreePool) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error)
 		}
 	}
 	if sawFull {
-		p.full.Add(1)
-		markFull(ctx)
-		return nil, ErrFreePoolFull
+		return nil, p.turnAway(ctx)
 	}
 	return nil, err
 }
@@ -210,23 +276,54 @@ func (p *FreePool) Close() error {
 
 // ---- a connection that pipelines (RFC 7766)
 
-// connSlot is one persistent TCP or TLS connection with up to FreeStreamCap
-// queries in flight on it, each under its own ID, answered in any order.
+// connSlot is one persistent TCP or TLS connection with up to limit queries in
+// flight on it, each under its own ID, answered in any order. The free pool and
+// the identified DoT client (dot.go) are both made of these, never sharing one.
 type connSlot struct {
 	dial        func(context.Context) (net.Conn, error)
 	dialTimeout time.Duration
 	gap         time.Duration
+	// limit is FreeStreamCap unless the owner says otherwise before the first
+	// exchange; checkRoom is how many more a health check may take.
+	limit, checkRoom int
+	// everyWaiter gives the error of a failed dial to every query that waited for
+	// it. Without it they dial again one after another, and a server that takes
+	// long to fail holds each of them to its deadline, which leaves nothing for
+	// the next upstream.
+	everyWaiter bool
 
 	mu       sync.Mutex
 	cn       *pipeConn
-	dialing  chan struct{}
+	dialing  *dialAttempt
 	lastDial time.Time
 	inflight int
 	closed   bool
 }
 
+// dialAttempt is one dial of a slot, which the queries that need it wait for.
+// err is written before done is closed and only read after.
+type dialAttempt struct {
+	done chan struct{}
+	err  error
+}
+
 func newConnSlot(dial func(context.Context) (net.Conn, error), dialTimeout, gap time.Duration) *connSlot {
-	return &connSlot{dial: dial, dialTimeout: dialTimeout, gap: gap}
+	return &connSlot{dial: dial, dialTimeout: dialTimeout, gap: gap, limit: FreeStreamCap}
+}
+
+// room is how many queries in flight ctx may bring the connection to.
+func (s *connSlot) room(ctx context.Context) int {
+	if isCheck(ctx) {
+		return s.limit + s.checkRoom
+	}
+	return s.limit
+}
+
+// load is the queries in flight on the slot, and whether its connection is up.
+func (s *connSlot) load() (inflight int, live bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inflight, s.cn != nil && !s.cn.dead()
 }
 
 func (s *connSlot) exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error) {
@@ -235,7 +332,7 @@ func (s *connSlot) exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error)
 		s.mu.Unlock()
 		return nil, errConnClosed
 	}
-	if s.inflight >= FreeStreamCap {
+	if s.inflight >= s.room(ctx) {
 		s.mu.Unlock()
 		return nil, errSlotFull
 	}
@@ -257,6 +354,11 @@ func (s *connSlot) exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error)
 // dial is old enough. Queries that arrive while a dial is out wait for it, so a
 // cold start with many queries is one dial, and queries that find a failed dial
 // get errRedial at once instead of each trying again.
+//
+// The dial belongs to the slot, not to the query that started it, so it runs in
+// its own goroutine and every query, the first included, waits for it no longer
+// than its own deadline: in upstream mode a blackholed first upstream otherwise
+// keeps the whole deadline, and nothing is left for the second (T-403-node-dns-3).
 func (s *connSlot) conn(ctx context.Context) (*pipeConn, error) {
 	for {
 		s.mu.Lock()
@@ -268,45 +370,48 @@ func (s *connSlot) conn(ctx context.Context) (*pipeConn, error) {
 			s.mu.Unlock()
 			return pc, nil
 		}
-		if d := s.dialing; d != nil {
-			s.mu.Unlock()
-			select {
-			case <-d:
-				continue
-			case <-ctx.Done():
-				return nil, fmt.Errorf("resolve: free connection: %w", ctx.Err())
+		d, started := s.dialing, false
+		if d == nil {
+			if time.Since(s.lastDial) < s.gap {
+				s.mu.Unlock()
+				return nil, errRedial
 			}
+			d, started = &dialAttempt{done: make(chan struct{})}, true
+			s.dialing, s.lastDial = d, time.Now()
+			go s.dialOne(d)
 		}
-		if time.Since(s.lastDial) < s.gap {
-			s.mu.Unlock()
-			return nil, errRedial
-		}
-		d := make(chan struct{})
-		s.dialing, s.lastDial = d, time.Now()
 		s.mu.Unlock()
-
-		// The dial belongs to the slot, not to the query that started it.
-		dctx, cancel := context.WithTimeout(context.Background(), s.dialTimeout)
-		c, err := s.dial(dctx)
-		cancel()
-
-		s.mu.Lock()
-		if err == nil && !s.closed {
-			s.cn = newPipeConn(c, 2*s.dialTimeout)
-		} else if err == nil {
-			_ = c.Close()
-			err = errConnClosed
-		}
-		s.dialing = nil
-		close(d)
-		s.mu.Unlock()
-		if err != nil {
-			if errors.Is(err, errConnClosed) {
-				return nil, err
+		select {
+		case <-d.done:
+			// The query that started the dial reports its cause; the others look again,
+			// unless the slot is told otherwise.
+			if d.err != nil && (started || s.everyWaiter) {
+				return nil, d.err
 			}
-			return nil, fmt.Errorf("resolve: free connection: dial: %w", err)
+		case <-ctx.Done():
+			return nil, fmt.Errorf("resolve: connection: %w", ctx.Err())
 		}
 	}
+}
+
+func (s *connSlot) dialOne(d *dialAttempt) {
+	ctx, cancel := context.WithTimeout(context.Background(), s.dialTimeout)
+	defer cancel()
+	c, err := s.dial(ctx)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case err != nil:
+		d.err = fmt.Errorf("resolve: connection: dial: %w", err)
+	case s.closed:
+		_ = c.Close()
+		d.err = errConnClosed
+	default:
+		s.cn = newPipeConn(c, s.dialTimeout)
+	}
+	s.dialing = nil
+	close(d.done)
 }
 
 func (s *connSlot) Close() error {
@@ -339,10 +444,13 @@ type pipeConn struct {
 	// queries is kept, so a name whose servers never reply costs only its own query.
 	lastRead  atomic.Int64
 	deadAfter time.Duration
+	// writeLimit is how long a write may take before the peer is taken to read no
+	// more.
+	writeLimit time.Duration
 }
 
-func newPipeConn(c net.Conn, deadAfter time.Duration) *pipeConn {
-	pc := &pipeConn{c: c, dc: &dns.Conn{Conn: c}, pending: map[uint16]chan []byte{}, deadAfter: deadAfter}
+func newPipeConn(c net.Conn, timeout time.Duration) *pipeConn {
+	pc := &pipeConn{c: c, dc: &dns.Conn{Conn: c}, pending: map[uint16]chan []byte{}, deadAfter: 2 * timeout, writeLimit: timeout}
 	pc.lastRead.Store(time.Now().UnixNano())
 	go pc.read()
 	return pc
@@ -419,9 +527,15 @@ func (pc *pipeConn) exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error
 		pc.mu.Unlock()
 	}
 	pc.wmu.Lock()
-	if dl, ok := ctx.Deadline(); ok {
-		_ = pc.c.SetWriteDeadline(dl)
+	// The connection is every query's: one whose own time ran out while it waited
+	// to write leaves without writing. The write deadline is the connection's and not
+	// the query's, so only a peer that stops reading ends the connection.
+	if err := ctx.Err(); err != nil {
+		pc.wmu.Unlock()
+		forget()
+		return nil, fmt.Errorf("resolve: exchange: %w", err)
 	}
+	_ = pc.c.SetWriteDeadline(time.Now().Add(pc.writeLimit))
 	err := pc.dc.WriteMsg(q)
 	pc.wmu.Unlock()
 	if err != nil {
@@ -440,7 +554,7 @@ func (pc *pipeConn) exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error
 		if time.Since(time.Unix(0, pc.lastRead.Load())) > pc.deadAfter {
 			pc.fail()
 		}
-		return nil, fmt.Errorf("resolve: free exchange: %w", ctx.Err())
+		return nil, fmt.Errorf("resolve: exchange: %w", ctx.Err())
 	}
 }
 
@@ -467,14 +581,23 @@ func (s *limitedSlot) exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, err
 		return nil, errSlotFull
 	}
 	defer s.n.Add(-1)
-	resp, err := s.x.Exchange(ctx, req)
-	for try := 0; s.retryDial && errors.Is(err, errRedial) && try < 4; try++ {
+	if !s.retryDial {
+		return s.x.Exchange(ctx, req)
+	}
+	return retryRedial(ctx, s.x, req)
+}
+
+// retryRedial asks x, and again briefly while its pool refuses the dial the request
+// would need.
+func retryRedial(ctx context.Context, x Exchanger, req *dns.Msg) (*dns.Msg, error) {
+	resp, err := x.Exchange(ctx, req)
+	for try := 0; errors.Is(err, errRedial) && try < 4; try++ {
 		select {
 		case <-time.After(20 * time.Millisecond):
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		resp, err = s.x.Exchange(ctx, req)
+		resp, err = x.Exchange(ctx, req)
 	}
 	return resp, err
 }
@@ -509,11 +632,24 @@ func (l *dialLimit) allow() bool {
 	return true
 }
 
-// poolOpen is how many connections the client holds right now.
+// poolOpen is how many connections the client holds or is dialling right now.
 func (c *dohClient) poolOpen() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.conns)
+	return len(c.conns) + c.dialing
+}
+
+// ---- a health check
+
+type checkKey struct{}
+
+// asCheck marks ctx as a health check, which may use the stream a pool keeps from
+// its misses. Only the Router's probes carry it.
+func asCheck(ctx context.Context) context.Context { return context.WithValue(ctx, checkKey{}, true) }
+
+func isCheck(ctx context.Context) bool {
+	v, _ := ctx.Value(checkKey{}).(bool)
+	return v
 }
 
 // ---- which lookup met a full pool

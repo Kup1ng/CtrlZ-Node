@@ -17,6 +17,7 @@ import (
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/listen"
 	"github.com/Kup1ng/CtrlZ-Node/internal/grant"
+	"github.com/Kup1ng/CtrlZ-Node/internal/resolve/account"
 )
 
 // Domain Test (p5-analytics 10.1, 10.2 step 3). The node that would serve the Endpoint runs
@@ -67,6 +68,8 @@ func (h *Handler) DomainTest(ctx context.Context, t *hubv1.DomainTest) *hubv1.Do
 	}
 	st := sv.endpoint(ep)
 	qtype := uint16(t.Qtype)
+	ctx = account.With(ctx, accountOf(st.rec, st.id))
+	ctx = account.WithSource(ctx, account.Source{Endpoint: st.id})
 
 	// A stub resolver's question: RD set, CD and DO clear, so the test shows what an ordinary
 	// client gets. The source is the browser's address, which only source geo reads.

@@ -18,6 +18,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/listen"
 	"github.com/Kup1ng/CtrlZ-Node/internal/grant"
+	"github.com/Kup1ng/CtrlZ-Node/internal/resolve/account"
 )
 
 // The pair side of Grants (p4b-proxy 4.5): what dns hands the agent to forward to
@@ -413,6 +414,10 @@ func (g *Grants) decideForward(ctx context.Context, f *peerv1.GrantForward, send
 		}
 	}
 	offer := sharedpolicy.GrantOffer{Kind: uint8(f.GrantKind), Location: uint16(f.Location), DialHost: dial}
+	// The forward's lookups count in the holder's account, as its query's did on the
+	// sender.
+	ctx = account.With(ctx, accountOf(rec, st.id))
+	ctx = account.WithSource(ctx, account.Source{Endpoint: st.id}) // the sender forwards proven sources only
 	// A CNAME walk that failed is not waited for again by the passes below.
 	look := &onceResolver{inner: boundResolver{ctx: ctx, inner: h.cfg.Resolver}}
 	fin, ok := sharedpolicy.AcceptGrant(in, stack, &env, look, offer)
@@ -446,7 +451,7 @@ func (g *Grants) decideForward(ctx context.Context, f *peerv1.GrantForward, send
 	}
 	res := g.table.Put(req)
 	if res.Verdict == grant.Ok && out.Kind == grant.KindRedirect {
-		g.warmA(dialOrName(qn, out))
+		g.warmA(dialOrName(qn, out), accountOf(rec, st.id))
 	}
 	return res.Verdict == grant.Ok
 }

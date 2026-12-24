@@ -20,6 +20,7 @@ package querypath
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net"
 	"net/netip"
@@ -186,6 +187,14 @@ func withNodeDefaults(env nodeEnv, opt Options) Options {
 	return opt
 }
 
+// identifiedResolver is the resolver of every listener but the free one.
+func (j *Join) identifiedResolver() *policy.Resolver {
+	return &policy.Resolver{Cache: j.Cache, Segment: cache.Shared, Backend: &j.be, Rejected: func() { j.cnt.rejected.Add(1) },
+		// An account at its share of an upstream's streams fails its own lookup only
+		// (p4-nodes 7.7).
+		Shed: func(err error) bool { return errors.Is(err, resolve.ErrStreamShare) }}
+}
+
 // New builds the query path over env and sink and starts its goroutines, which end
 // with env.Context().
 func New(env *dnsrole.Env, sink *dnsrole.Sink, opt Options) (*Join, error) {
@@ -203,7 +212,7 @@ func New(env *dnsrole.Env, sink *dnsrole.Sink, opt Options) (*Join, error) {
 	// (D42 fails closed, p6-catalog 11.3); a test or another caller may still pass its own.
 	opt = withNodeDefaults(env, opt)
 	j := &Join{env: env, sink: sink, opt: opt, Cache: cache.New(opt.Cache), start: sample{at: time.Now()}, via: dns.NewVia(), testSlots: make(chan struct{}, domainTestsAtOnce)}
-	res := &policy.Resolver{Cache: j.Cache, Segment: cache.Shared, Backend: &j.be, Rejected: func() { j.cnt.rejected.Add(1) }}
+	res := j.identifiedResolver()
 	rep := reporter{sink: sink}
 	recorder := j.newRecorder()
 	free, err := j.newFree(opt.Free)

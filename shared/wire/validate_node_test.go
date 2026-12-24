@@ -13,6 +13,7 @@ import (
 	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
 	policyv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/policy/v1"
 	"github.com/Kup1ng/CtrlZ-Shared/names"
+	"github.com/Kup1ng/CtrlZ-Shared/reason"
 )
 
 const goodLabel = "abcdefghijklmnopqrstuvwxy2"
@@ -212,8 +213,10 @@ func TestEveryNodeMessageMemberHasAValidator(t *testing.T) {
 // FuzzValidateNodeMessage: whatever bytes a node sends, decoding them and
 // validating the result never panics, and a block page that validates has an
 // https link or none.
-func FuzzValidateNodeMessage(f *testing.F) {
-	for _, m := range []*hubv1.NodeMessage{
+// nodeMessageSeeds is one valid message of every member of NodeMessage, at a receiver's clock of 100.
+// TestEveryStreamMemberHasAFuzzSeed holds that a member added to the proto gets one here.
+func nodeMessageSeeds() []*hubv1.NodeMessage {
+	return []*hubv1.NodeMessage{
 		{Body: &hubv1.NodeMessage_LearnedIp{LearnedIp: &hubv1.LearnedIP{EndpointId: make([]byte, 16), SourceIp: []byte{1, 2, 3, 4}, Protocol: 1, ObservedAt: 100}}},
 		{Body: &hubv1.NodeMessage_Heartbeat{Heartbeat: &hubv1.Heartbeat{NodeTime: 5, NodeVersion: "1", BlobMajorMax: 1}}},
 		{Body: &hubv1.NodeMessage_BlockUnblockRequest{BlockUnblockRequest: &hubv1.BlockUnblockRequest{EndpointId: make([]byte, 16), ProfileId: make([]byte, 16), QnameWire: []byte{1, 'a', 0}, At: 1}}},
@@ -222,7 +225,16 @@ func FuzzValidateNodeMessage(f *testing.F) {
 			XrayConfigs: []*hubv1.XrayConfigState{{Id: make([]byte, 16), State: hubv1.XrayConfigStateKind_XRAY_CONFIG_STATE_KIND_APPLIED, Error: "e"}},
 			Proxy:       &hubv1.ProxyState{Listening: true}, Faults: []hubv1.NodeFault{hubv1.NodeFault_NODE_FAULT_XRAY_DOWN},
 			XrayUpgrade: &hubv1.XrayUpgradeState{Version: "v26.11.9", FailedIds: [][]byte{make([]byte, 16)}}, BindError: hubv1.BindError_BIND_ERROR_DNS_FAILED}}},
-	} {
+		{Body: &hubv1.NodeMessage_ApplyResult{ApplyResult: &hubv1.ApplyResult{Seq: 1}}},
+		{Body: &hubv1.NodeMessage_QuarantineReport{QuarantineReport: &hubv1.QuarantineReport{Scope: hubv1.Scope_SCOPE_ENTRY, Reason: string(reason.BadSection)}}},
+		{Body: &hubv1.NodeMessage_RevocationAck{RevocationAck: &hubv1.RevocationAck{RevSeq: 1}}},
+		{Body: &hubv1.NodeMessage_AcmeAck{AcmeAck: &hubv1.AcmeAck{TokenId: []byte{1}}}},
+		{Body: &hubv1.NodeMessage_DomainTestResult{DomainTestResult: goodResult()}},
+	}
+}
+
+func FuzzValidateNodeMessage(f *testing.F) {
+	for _, m := range nodeMessageSeeds() {
 		b, err := proto.Marshal(m)
 		if err != nil {
 			f.Fatal(err)

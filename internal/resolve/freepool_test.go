@@ -167,7 +167,8 @@ func TestFreePoolPipelinesOverTCPAndMatchesReplies(t *testing.T) {
 }
 
 // No free miss opens a connection beyond its pool, and the pool holds at most 64
-// misses in flight on each of its connections: the next gets ErrFreePoolFull.
+// queries in flight on each of its connections, one of them kept for the health
+// check: the miss past that gets ErrFreePoolFull.
 func TestFreePoolNeverExceedsItsConnectionsAndStreams(t *testing.T) {
 	f := &tcpFake{onQuery: func(*dns.Msg, func(*dns.Msg)) {}} // never answers
 	ap := startTCPFake(t, f)
@@ -176,7 +177,7 @@ func TestFreePoolNeverExceedsItsConnectionsAndStreams(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	capTotal := FreeTCPConns * FreeStreamCap
+	capTotal := FreeTCPConns*FreeStreamCap - 1 // what misses may take
 	total := capTotal + 40
 	var full, timedOut, other atomic.Int64
 	var wg sync.WaitGroup
@@ -219,12 +220,13 @@ func TestFreePoolMarksOnlyTheCallItTurnedAway(t *testing.T) {
 	}
 	defer p.Close()
 	var wg sync.WaitGroup
-	for i := 0; i < FreeTCPConns*FreeStreamCap; i++ {
+	const fill = FreeTCPConns*FreeStreamCap - 1
+	for i := 0; i < fill; i++ {
 		wg.Add(1)
 		go func() { defer wg.Done(); _, _ = p.Exchange(context.Background(), qn(i)) }()
 	}
 	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-		if f.queries.Load() >= int64(FreeTCPConns*FreeStreamCap) {
+		if f.queries.Load() >= fill {
 			break
 		}
 	}
@@ -356,8 +358,8 @@ func TestFreePoolDoTUsesItsOwnTwoConnections(t *testing.T) {
 	}
 }
 
-// DoH: one Transport with two connections, 64 streams each. The 129th miss is
-// refused at once.
+// DoH: one Transport with two connections, 64 streams each, one of them kept for
+// the health check. The 128th miss is refused at once.
 func TestFreePoolDoHHoldsTwoConnections(t *testing.T) {
 	started := time.Now()
 	cert, roots := testCert(t)
@@ -388,7 +390,7 @@ func TestFreePoolDoHHoldsTwoConnections(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	capTotal := FreeTLSConns * FreeStreamCap
+	capTotal := FreeTLSConns*FreeStreamCap - 1
 	var ok, full atomic.Int64
 	var wg sync.WaitGroup
 	for i := 0; i < capTotal+30; i++ {
@@ -582,11 +584,12 @@ func TestFreeRouterMarksALookupAFullPoolTurnedAway(t *testing.T) {
 	fill, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
 	defer cancel()
 	var wg sync.WaitGroup
-	for i := 0; i < FreeTCPConns*FreeStreamCap; i++ {
+	const misses = FreeTCPConns*FreeStreamCap - 1
+	for i := 0; i < misses; i++ {
 		wg.Add(1)
 		go func() { defer wg.Done(); _, _, _ = r.Exchange(fill, qn(i)) }()
 	}
-	for deadline := time.Now().Add(3 * time.Second); f.queries.Load() < int64(FreeTCPConns*FreeStreamCap) && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+	for deadline := time.Now().Add(3 * time.Second); f.queries.Load() < misses && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
 	}
 	ctx, mark := WithFullMark(context.Background())
 	if _, _, err := r.Exchange(ctx, qn(7777)); err == nil || !mark.Full() {

@@ -11,7 +11,7 @@ package querypath_test
 //   - syncFree: a NodeConfig change that does not swap the free Router and purge the
 //     Free segment keeps answering from the old route.
 //
-// Linux only (the agent socket is a unix socket with chmod). Host ports 5380 to 5391, kept apart from the ranges other packages scan.
+// Linux only (the agent socket is a unix socket with chmod). Host ports 5380 to 5391 and 5396 to 5398, kept apart from the ranges other packages scan.
 
 import (
 	"context"
@@ -163,12 +163,12 @@ func (l *joinLab) ask(name string, rd bool) (*dns.Msg, error) {
 	return framedAsk(cn, m)
 }
 
-// upstreamPair is one upstream that answers over UDP (the identified path and the
-// health checks) and over TCP (the free pool dials TCP for a udp row). dark makes
-// the TCP side read every query and answer none.
+// upstreamPair is one upstream that answers over UDP (the identified path) and
+// over TCP (the free pool dials TCP for a udp row, its health check included).
+// dark makes the TCP side hold every fill name, unanswered, and answer the rest.
 type upstreamPair struct {
-	addr   string
-	frames atomic.Int64 // queries the dark TCP side read
+	addr  string
+	fills atomic.Int64 // queries for a fill name the dark TCP side read
 }
 
 func startUpstreamPair(t *testing.T, ip string, dark bool) *upstreamPair {
@@ -207,10 +207,31 @@ func startUpstreamPair(t *testing.T, ip string, dark bool) *upstreamPair {
 					if _, err := io.ReadFull(c, lb[:]); err != nil {
 						return
 					}
-					if _, err := io.CopyN(io.Discard, c, int64(binary.BigEndian.Uint16(lb[:]))); err != nil {
+					b := make([]byte, binary.BigEndian.Uint16(lb[:]))
+					if _, err := io.ReadFull(c, b); err != nil {
 						return
 					}
-					p.frames.Add(1)
+					m := new(dns.Msg)
+					if m.Unpack(b) != nil || len(m.Question) != 1 {
+						continue
+					}
+					if strings.HasPrefix(strings.ToLower(m.Question[0].Name), "fill") {
+						p.fills.Add(1)
+						continue
+					}
+					a := new(dns.Msg)
+					a.SetReply(m)
+					if m.Question[0].Qtype == dns.TypeA {
+						a.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: m.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300}, A: net.ParseIP(ip).To4()}}
+					}
+					out, err := a.Pack()
+					if err != nil {
+						return
+					}
+					// One goroutine reads and writes this connection, so no lock is needed.
+					if _, err := c.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(out))), out...)); err != nil {
+						return
+					}
 				}
 			}()
 		}
@@ -309,7 +330,8 @@ func TestFreeJoinSwapsItsRouterAndPurgesOnAConfigChange(t *testing.T) {
 // The full-pool seam (SC 5.2a point 7): when every free connection of the upstream is
 // at its in-flight limit, a miss that finds no answer is REFUSED and counted
 // over_miss_cap, not SERVFAIL. The upstream reads every query and answers none, so
-// the pool of one udp row (4 connections of 64 streams) fills with 256 misses.
+// the pool of one udp row (4 connections of 64 streams, one kept for the health
+// check) fills with 255 misses; the fill sends 256 and the last is refused.
 func TestFreeJoinRefusesWhenTheUpstreamPoolIsFull(t *testing.T) {
 	local := newFakeUnbound(t, "127.0.0.1", 0, ipV1)
 	free := newFakeUnbound(t, "127.0.0.1", 0, ipFree)
@@ -319,7 +341,7 @@ func TestFreeJoinRefusesWhenTheUpstreamPoolIsFull(t *testing.T) {
 
 	// The free path answers only once the agent's facts and the image have reached dns, which
 	// happens after OnReady. A fill written before that is REFUSED as off and never reaches the
-	// upstream, so the count of frames below stays under 256 for good (red-1 of the GitHub run
+	// upstream, so the count of fills below stays short for good (red-1 of the GitHub run
 	// 46213304883, on a loaded host). A query with RD=0 is refused as RD0 only past the gate
 	// (SC 5.2a point 1, then point 2) and never touches the pool, so it tells that the path is on.
 	eventually(t, 30*time.Second, "the free path is on", func() bool {
@@ -329,8 +351,8 @@ func TestFreeJoinRefusesWhenTheUpstreamPoolIsFull(t *testing.T) {
 	})
 
 	// The fill is written at once over a few connections and never read. A miss holds
-	// its stream for policy.FetchDeadline (8 s), so the pool is full only while all 256
-	// are in flight together. One connection a query took seconds to deliver on a
+	// its stream for policy.FetchDeadline (8 s), so the pool is full only while all of
+	// them are in flight together. One connection a query took seconds to deliver on a
 	// loaded host (SYN retransmits on a full accept queue): the first fills had expired
 	// before the last arrived, which left room for the one-too-many query, and the
 	// silent upstream turned that into an i/o timeout (red-1 of INT2 review 3).
@@ -362,13 +384,75 @@ func TestFreeJoinRefusesWhenTheUpstreamPoolIsFull(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	eventually(t, 30*time.Second, "every connection full", func() bool { return up.frames.Load() >= fill })
+	eventually(t, 30*time.Second, "every connection full", func() bool { return up.fills.Load() >= fill-1 })
 
 	r, err := l.ask("one-too-many.example.net", true)
 	if err != nil || r.Rcode != dns.RcodeRefused {
 		t.Fatalf("a full pool answered %v %v, want REFUSED", r, err)
 	}
-	eventually(t, 10*time.Second, "the refusal counted over_miss_cap", func() bool {
-		return l.counted(freeCountKey{commonv1.Protocol_PROTOCOL_TCP, telemetryv1.FreeOutcome_FREE_OUTCOME_OVER_MISS_CAP, uint32(dns.RcodeRefused)}) >= 1
+	// Two: the fill's own 256th and the one too many.
+	eventually(t, 10*time.Second, "the refusals counted over_miss_cap", func() bool {
+		return l.counted(freeCountKey{commonv1.Protocol_PROTOCOL_TCP, telemetryv1.FreeOutcome_FREE_OUTCOME_OVER_MISS_CAP, uint32(dns.RcodeRefused)}) >= 2
 	})
+}
+
+// The class split of the free pools through the real Join (T-403-node-dns-1): a
+// spoofed flood of names the upstream never answers, more than the pool has
+// streams and under the miss cap, takes half of the streams and no more, and the
+// miss of a client on TCP is answered beside it.
+//
+// Mutations: FreeServer does not mark an unvalidated miss, or policy fetches on a
+// context without the mark, or the pool does not read it: 255 fills reach the
+// upstream and the TCP miss is REFUSED.
+func TestFreeJoinSpoofedSlowMissesLeaveStreamsForTheProven(t *testing.T) {
+	local := newFakeUnbound(t, "127.0.0.1", 0, ipV1)
+	free := newFakeUnbound(t, "127.0.0.1", 0, ipFree)
+	up := startUpstreamPair(t, ipV2, true)
+	cfg := labConfig(t, 1, commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM, upstreamRow('D', up.addr, 20000))
+	// A miss cap far above the pool, so that the pool is what bounds the flood.
+	l := startJoinLab(t, 5396, local.addr, querypath.FreeOptions{Unbound: netip.MustParseAddrPort(free.addr), MissCap: 10000}, cfg)
+
+	eventually(t, 30*time.Second, "the free path is on", func() bool {
+		r, err := l.ask("ready.example.net", false)
+		return err == nil && r.Rcode == dns.RcodeRefused &&
+			l.counted(freeCountKey{commonv1.Protocol_PROTOCOL_TCP, telemetryv1.FreeOutcome_FREE_OUTCOME_RD0, uint32(dns.RcodeRefused)}) >= 1
+	})
+
+	// Plain UDP with no cookie, from 16 networks, 25 queries each: under every
+	// per-source bound, so all of them are misses.
+	const half = resolve.FreeTCPConns * resolve.FreeStreamCap / 2
+	const sources, each = 16, 25
+	to := &net.UDPAddr{IP: net.ParseIP(freeBindAddr), Port: int(l.ports.DNS)}
+	sent := 0
+	for i := range sources {
+		cn, err := net.DialUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 50, byte(i), 1)}, to)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cn.Close() })
+		for j := range each {
+			b, err := q("fill"+strconv.Itoa(i)+"-"+strconv.Itoa(j)+".example.net", dns.TypeA).Pack()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := cn.Write(b); err != nil {
+				t.Fatal(err)
+			}
+			// Paced, so that the listener's receive buffer drops none.
+			if sent++; sent%20 == 0 {
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+	}
+	eventually(t, 5*time.Second, "half of the streams taken by the flood", func() bool { return up.fills.Load() >= half })
+
+	// Held for the whole of policy.FetchDeadline (8 s), so the pool is still as full
+	// as the flood can make it when the client on TCP asks.
+	r, err := l.ask("fast.example.net", true)
+	if err != nil || !hasA(r, ipV2) {
+		t.Fatalf("a TCP miss beside the spoofed flood: %v %v", r, err)
+	}
+	if n := up.fills.Load(); n != half {
+		t.Fatalf("%d of the flood's misses reached the upstream, want %d", n, half)
+	}
 }

@@ -215,7 +215,7 @@ func bytesPerExchange(fn func()) uint64 {
 }
 
 // Every hostile reply of 64 KiB costs a bounded amount through every client: 8 MiB
-// on our own, 16 MiB on dnsproxy's, which parse for themselves. Our own refuse
+// on our own, 16 MiB on dnsproxy's (DoQ), which parses for itself. Our own refuse
 // the ones whose names are over the budget. Mutations: the library's Unpack in
 // place of readReply in any one client (it takes the PTR and RP replies); HIP
 // back in dns.TypeToRR (35 MB a reply).
@@ -241,7 +241,7 @@ func TestHostileRepliesCostLittle(t *testing.T) {
 		own  bool // whether NewUpstream builds our own client for the kind
 	}{
 		{"udp", commonv1.UpstreamKind_UPSTREAM_KIND_UDP, s.plain, true},
-		{"dot", commonv1.UpstreamKind_UPSTREAM_KIND_DOT, s.dot, false},
+		{"dot", commonv1.UpstreamKind_UPSTREAM_KIND_DOT, s.dot, true},
 		{"doh", commonv1.UpstreamKind_UPSTREAM_KIND_DOH, s.doh, true},
 		{"doq", commonv1.UpstreamKind_UPSTREAM_KIND_DOQ, s.doq, false},
 	} {

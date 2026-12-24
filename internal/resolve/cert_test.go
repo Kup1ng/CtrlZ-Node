@@ -16,15 +16,15 @@ import (
 // Every encrypted client the node has toward an upstream refuses a certificate it cannot trust: one
 // for another name, and one signed by an authority it does not hold. An upstream sits across a path
 // that others can read and write, so a client that accepts either hands every tenant's queries, and
-// the answers to them, to whoever stands there. DoT and DoQ are dnsproxy's clients, DoH and the
+// the answers to them, to whoever stands there. DoQ is dnsproxy's client; DoT, DoH and the
 // three free pools are our own on crypto/tls and quic-go, so a bump of any of those libraries can
 // lose the check in one of them and leave the others whole. Each row has its own control: the same
 // server and the same constructor with the right name and the right root answer, so a refusal
 // cannot be a server that does not work.
 //
-// Mutations caught, each InsecureSkipVerify true: in NewUpstream's upstream.Options (rows dot and
-// doq), in the tls.Config of newDoHClient (rows doh and free doh), in tlsConfig of freepool.go (rows
-// free dot and free doq). A dnsproxy or quic-go release that stops passing the server name or the
+// Mutations caught, each InsecureSkipVerify true: in NewUpstream's upstream.Options (row doq), in
+// the tls.Config of newDoHClient (rows doh and free doh), in tlsConfig of freepool.go (rows dot, free
+// dot and free doq). A dnsproxy or quic-go release that stops passing the server name or the
 // roots on turns the rows of its clients red.
 func TestUpstreamCertificateRefused(t *testing.T) {
 	cert, roots := testCert(t)

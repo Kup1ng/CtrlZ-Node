@@ -22,6 +22,8 @@ import (
 	"github.com/Kup1ng/CtrlZ-Shared/names"
 	"github.com/Kup1ng/CtrlZ-Shared/route"
 	"github.com/Kup1ng/CtrlZ-Shared/wire"
+
+	"github.com/Kup1ng/CtrlZ-Node/internal/resolve/replycheck"
 )
 
 // Exchanger sends one query and returns the reply. *Upstream is one; the local
@@ -373,9 +375,18 @@ func healthyFirst(in []*member) ([]*member, int) {
 	return out, np
 }
 
+// WithReplyCheck gives Exchange a second reason to try the next candidate: a reply
+// usable refuses. The caller's check of an answer (the Sanity Gate) runs after the
+// walk would otherwise have ended at the first injected reply, although the next
+// upstream answers (T-403-node-dns-2). usable runs on the caller's goroutine.
+func WithReplyCheck(ctx context.Context, usable func(*dns.Msg) bool) context.Context {
+	return replycheck.With(ctx, usable)
+}
+
 // Exchange resolves req along its route. It fails over to the next candidate on
-// a transport error and on SERVFAIL or REFUSED, and returns the last reply when
-// none does better. The query is never changed.
+// a transport error, on SERVFAIL or REFUSED and on a reply the check of
+// WithReplyCheck refuses, and returns a reply it passed over when none does
+// better. The query is never changed.
 func (r *Router) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, string, error) {
 	if len(req.Question) != 1 {
 		return nil, "", ErrBadQuery
@@ -384,7 +395,9 @@ func (r *Router) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, string, 
 	if qn, ok := questionName(req.Question[0].Name); ok {
 		rt = r.Route(&qn, req.Question[0].Qtype)
 	}
-	var last *dns.Msg
+	var last, unusable *dns.Msg
+	shared := false // a member had no stream for the account of this lookup
+	usable := replycheck.From(ctx)
 	cands, npref := r.candidates(rt)
 	for i, m := range cands {
 		if ctx.Err() != nil {
@@ -404,6 +417,13 @@ func (r *Router) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, string, 
 		seen := m.replies.Load()
 		resp, err := m.X.Exchange(cctx, req)
 		cancel()
+		if errors.Is(err, ErrFreePoolFull) || errors.Is(err, ErrStreamShare) {
+			// Turned away by our own bound: nothing was sent, so it says nothing of the
+			// member, and a flood that fills a pool, or one account's slow names, must
+			// not move the order.
+			shared = shared || errors.Is(err, ErrStreamShare)
+			continue
+		}
 		if err != nil {
 			// A caller that gave up says nothing about the member, and neither does
 			// a failure while the member was answering other queries.
@@ -428,10 +448,28 @@ func (r *Router) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, string, 
 			last = resp
 			continue
 		}
+		if usable != nil && !usable(resp) {
+			// An injected or private answer for a public name: ask the next one (R25). It
+			// is a reply, so the member stays counted as answering.
+			if unusable == nil {
+				unusable = resp
+			}
+			continue
+		}
 		return resp, rt, nil
+	}
+	// With nothing better, the caller gets the reply its check refused, ahead of a
+	// SERVFAIL: it refuses it again and learns why the name failed.
+	if unusable != nil {
+		return unusable, rt, nil
 	}
 	if last != nil {
 		return last, rt, nil
+	}
+	if shared {
+		// The resolver asks again for a caller of another account that shared the
+		// fetch (policy.Resolver.Shed).
+		return nil, rt, fmt.Errorf("%w: %w", ErrStreamShare, ErrNoPath)
 	}
 	return nil, rt, ErrNoPath
 }
@@ -612,7 +650,7 @@ var tlds = [...]string{"com", "net", "org"}
 // probeOnce runs one check of a member and says whether it passed and how long
 // it took on the monotonic clock. A stopped router does not wait out a probe.
 func (r *Router) probeOnce(m *member, tld string) (bool, time.Duration) {
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	ctx, cancel := context.WithTimeout(asCheck(context.Background()), probeTimeout)
 	defer cancel()
 	go func() {
 		select {

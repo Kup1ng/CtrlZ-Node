@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -500,5 +501,110 @@ func TestDoHClientRecoversAfterStalledHandshakes(t *testing.T) {
 		if _, err := u.Exchange(context.Background(), query("example.com")); err != nil {
 			t.Fatalf("query %d after the peer recovered: %v", i, err)
 		}
+	}
+}
+
+// Queries in flight past what the connections carry wait for a stream: they open
+// no connection. MaxConnsPerHost does not hold this by itself (see doh.go).
+// Mutation caught: the dialer refusing no dial, where this burst opens more
+// than the bound.
+//
+// The servers here and below allow 100 streams, what net/http assumes of a new
+// connection until it has read the server's own figure: with a lower one a burst
+// onto a fresh connection can overrun it, and the server resets those streams.
+func TestDoHClientNeverDialsPastItsBound(t *testing.T) {
+	cert, roots := testCert(t)
+	at, srv := startDoHStreams(t, cert, 200*time.Millisecond, 100)
+	u, err := NewUpstream(Config{Kind: commonv1.UpstreamKind_UPSTREAM_KIND_DOH, Address: at.String(), RootCAs: roots, Timeout: 20 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = u.Close() })
+	c := u.u.(*dohClient)
+	const over = dohMaxConns*100 + 400 // more than the connections carry
+	var warm int64
+	for wave := range 3 {
+		if n, err := atOnce(context.Background(), u, over, "a.example.com"); n != 0 {
+			t.Fatalf("wave %d: %d of %d failed: %v", wave, n, over, err)
+		}
+		c.mu.Lock()
+		peak := c.peak
+		c.mu.Unlock()
+		if peak > dohMaxConns {
+			t.Fatalf("wave %d: %d connections at once, want at most %d", wave, peak, dohMaxConns)
+		}
+		if wave == 0 {
+			warm = srv.hits.conns.Load()
+		}
+	}
+	if got := srv.hits.conns.Load(); got != warm {
+		t.Fatalf("%d handshakes after the first burst, %d after it: the pool churns", warm, got)
+	}
+}
+
+// A dial under way holds its place, so a slow exit is not given more connections than
+// its bound while the first ones are being made. Mutation caught: a dialer that looks
+// at the open connections alone (with a dial of 200 ms the dial rate lets far more than
+// eight begin). That a dial passes from dialling to open under one lock is not tested:
+// the window of the old fault is microseconds wide.
+func TestViaDoHCountsTheDialsUnderWay(t *testing.T) {
+	c, err := newDoHClient("https://upstream.example/dns-query", loopback, nil, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dials atomic.Int64
+	cfg := Config{ViaLocation: 1, Via: func(context.Context, uint32, netip.AddrPort) (net.Conn, error) {
+		dials.Add(1)
+		time.Sleep(200 * time.Millisecond)
+		near, far := net.Pipe()
+		t.Cleanup(func() { _ = far.Close() })
+		return near, nil
+	}}
+	b := newViaDoHRate(c, loopback, cfg, time.Millisecond)
+	t.Cleanup(func() { _ = b.Close() })
+	var wg sync.WaitGroup
+	for range 100 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := c.tr.DialContext(context.Background(), "tcp", "upstream.example:443")
+			if err != nil && !errors.Is(err, errDialBound) {
+				t.Errorf("a dial: %v", err)
+			}
+		}()
+		time.Sleep(time.Millisecond) // the rate has a dial to give every time
+	}
+	wg.Wait()
+	c.mu.Lock()
+	open, dialing := len(c.conns), c.dialing
+	c.mu.Unlock()
+	if got := dials.Load(); got != viaConns || open != viaConns || dialing != 0 {
+		t.Fatalf("%d dials, %d connections open, %d dialling, want %d, %d, 0", got, open, dialing, viaConns, viaConns)
+	}
+}
+
+// A health check gets through when slow names hold every stream. Mutation caught:
+// the dialer with no extra place for a check.
+func TestDoHCheckHasItsOwnConnection(t *testing.T) {
+	cert, roots := testCert(t)
+	at, srv := startDoHStreams(t, cert, 4*time.Second, 100)
+	u, err := NewUpstream(Config{Kind: commonv1.UpstreamKind_UPSTREAM_KIND_DOH, Address: at.String(), RootCAs: roots, Timeout: 30 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = u.Close() })
+	done := make(chan int64, 1)
+	go func() {
+		n, _ := atOnce(context.Background(), u, 100*dohMaxConns, "slow.example.com")
+		done <- n
+	}()
+	serverHolds(t, &srv.busy, 100*dohMaxConns)
+	ctx, cancel := context.WithTimeout(asCheck(context.Background()), 2*time.Second)
+	defer cancel()
+	if _, err := u.Exchange(ctx, query("fast.example.com")); err != nil {
+		t.Fatalf("the check did not get through: %v", err)
+	}
+	if n := <-done; n != 0 {
+		t.Fatalf("%d of the slow queries failed", n)
 	}
 }

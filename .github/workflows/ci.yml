@@ -21,7 +21,9 @@
 #     or a queue place. It is removed with .github/ci/xray-vuln.sh when the next Xray bump has its own record;
 #   - the job conformance (T-552; Plan.md D54) runs the whole of scripts/conformance.sh on main and on branches named ci/full-*,
 #     ci/bump* and ci/conform*, and nowhere else: it repeats what tests, unbound and scan already judge on every branch;
-#   - seven jobs at once, eight where conformance runs. The Panel's run peaks at 19, so both together are 26 and the last six queue
+#   - the jobs mutants (the exit conditions of the P4 gate, T-403, and T-405) run the list of mutants.yaml in two parts
+#     (.github/ci/mutants.sh) and skip on the experiment branches like the others. A tree without the list passes with a warning;
+#   - nine jobs at once, ten where conformance runs. The Panel's run peaks at 19, so both together are 28 and the last eight queue
 #     on the 20 of the free account (a queued job waits, it does not fail).
 name: ci
 
@@ -82,6 +84,38 @@ jobs:
       # result or a skip that is not on its list of by-design skips, and says what was skipped.
       - name: go test
         run: go run ./.github/ci/shardrun module .
+
+  # The mutants (mutants.yaml of the tree): a test that was never seen failing on the defect it guards against proves nothing.
+  # internal/mutant runs each one on a copy of the tree: the named test passes unchanged, the changed tree compiles, the test
+  # fails. Two parts; how long a part takes has not been measured on a runner. ci/github/node-mutants.test.mjs holds the matrix to
+  # every part of the count it names.
+  mutants:
+    name: mutants ${{ matrix.shard }}
+    if: startsWith(github.ref, 'refs/heads/ci/p4b-b0-x') == false && startsWith(github.ref, 'refs/heads/ci/xray-vuln') == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - "1/2"
+          - "2/2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            shared/go.sum
+      - name: Check the compiler
+        run: sh scripts/go-pin-check.sh
+      - name: Run this part of the mutants
+        env:
+          SHARD_JSON: ${{ toJSON(matrix.shard) }}
+        run: sh .github/ci/mutants.sh
 
   # The lab build (tag ctrlz_lab): the module and shared/ with the P4 fault-test build. No release job
   # builds the files and the golden-vector cases that only this tag builds, so this job is what runs

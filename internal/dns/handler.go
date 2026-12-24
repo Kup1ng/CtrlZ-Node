@@ -19,6 +19,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/listen"
 	"github.com/Kup1ng/CtrlZ-Node/internal/grant"
 	"github.com/Kup1ng/CtrlZ-Node/internal/policy"
+	"github.com/Kup1ng/CtrlZ-Node/internal/resolve/account"
 )
 
 // Config is what a Handler needs from its caller.
@@ -219,6 +220,14 @@ func (h *Handler) ServeDNS(ctx context.Context, req *listen.Request) listen.Repl
 	}
 	h.learn(req, &id, &g, now)
 
+	if id.st != nil {
+		// Every lookup of this query, its CNAME hops and those of its Grant
+		// included, counts in the account's share of an upstream's streams, under
+		// its Endpoint and apart from the proven ones when the source may be spoofed.
+		ctx = account.With(ctx, accountOf(id.st.rec, id.st.id))
+		ctx = account.WithSource(ctx, account.Source{Endpoint: id.st.id,
+			Unverified: req.Transport == listen.UDP && !req.Validated})
+	}
 	res := h.route(ctx, req, set, sv, &id, g, qn, now)
 	if res.rec.on && h.cfg.Recorder != nil && id.st != nil {
 		h.record(req, &id, &qn, &res, sv, now, start)

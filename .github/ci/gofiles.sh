@@ -17,8 +17,9 @@
 # the set ctrlz_lab, run by the job "tests (lab)" (.github/ci/lab.sh of each overlay): the
 # lab-tagged files and the lab-only golden vectors run there, and no release job builds them. The
 # second set, unboundlab, is the Node's T-031 test against a real Unbound, run by the job "unbound"
-# (.github/ci/unbound.sh), which runs that one package with the tag on the go test command line (the Panel has no such job and no such set); the
-# test files that need it are built by that job only. A file
+# (.github/ci/unbound.sh), which runs that one package with the tag on the go test command line, and T-559's flood lab of internal/querypath, run
+# the same way by the job "flood lab" of load.yml; the last, loadtest, is the Node's T-551 load test of internal/resolve, run by the job
+# "upstream load" of load.yml. The Panel has no such jobs and no such sets; the test files that need them are built by those jobs only. A file
 # built under neither is refused. The table is keyed by the module path of the repository root, so a
 # repository that has no such job keeps the default build alone. The Panel runs this script on
 # shared/ only (its planner proves the root module), so for the Panel the table judges the lab files
@@ -26,9 +27,7 @@
 # GOFLAGS=-tags=<set> must name a set of the table, so a tag set that a job runs and this table
 # does not know is refused too.
 #
-# Exceptions. There is one list of test files that no job builds, by design, each with its reason
-# (excepted below): paths relative to the repository root and nothing else. A test that must be
-# left out is named there, in review, and never by a rename that nobody notices.
+# There is no list of exceptions: a test file that no job builds is refused, whatever the reason.
 set -eu
 dir=$(cd "${1:?usage: gofiles.sh <module directory> <repository root>}" && pwd)
 root=$(cd "${2:?usage: gofiles.sh <module directory> <repository root>}" && pwd)
@@ -44,25 +43,11 @@ bad=0
 # new one is a reviewed change that adds the job (ci.yml), names it here, and is read against the
 # workflow by ci/github/gofiles.test.mjs.
 case "$(cd "$root" && go list -m)" in
-  github.com/Kup1ng/CtrlZ-Node) tagsets="ctrlz_lab unboundlab ctrlz_xraylab" ;;
+  github.com/Kup1ng/CtrlZ-Node) tagsets="ctrlz_lab unboundlab ctrlz_xraylab loadtest" ;;
   # The Panel has no job that runs unboundlab, so a Panel test behind it would be built by no job.
   github.com/Kup1ng/CtrlZ-Panel) tagsets="ctrlz_lab" ;;
   *) tagsets="" ;;
 esac
-
-# Test files that no job builds, on purpose, by path relative to the repository root. Each needs its
-# reason here, and the same file is refused under any other path.
-excepted() {
-  case "$1" in
-    # T-551, the load measurement of the resolver (build tag loadtest): minutes long and dependent on
-    # the machine, so it is run by hand when the resolver changes and never by a job.
-    internal/resolve/load_test.go) return 0 ;;
-  esac
-  return 1
-}
-# The directory of this module relative to the repository root, with its slash, for excepted().
-prefix=""
-[ "$dir" = "$root" ] || prefix="${dir#"$root"/}/"
 
 # The tags that the environment builds with (GOFLAGS=-tags=...) are a job's own tag set, and the
 # default build here is the one without them, so the script judges the same files in every job.
@@ -120,7 +105,6 @@ unbuilt=$(find . \( -name .git -o -name testdata -o -name vendor -o -name node_m
     done
     [ "$skip" = 1 ] && continue
     printf '%s\n' "$built" | grep -qxF -- "$f" && continue
-    excepted "$prefix${f#./}" && continue
     printf '%s\n' "$f"
   done)
 if [ -n "$unbuilt" ]; then
@@ -153,4 +137,4 @@ if [ -n "$unlisted" ]; then
   bad=1
 fi
 [ "$bad" = 0 ] || exit 1
-echo "gofiles: ok ($mod: every Go module is run, every Go test file is built by the default build or a tag set of a job (${tagsets:-none}) or is excepted, every Go directory is listed)"
+echo "gofiles: ok ($mod: every Go module is run, every Go test file is built by the default build or a tag set of a job (${tagsets:-none}), every Go directory is listed)"

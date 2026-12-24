@@ -179,6 +179,26 @@ func TestConcurrentMissesCoalesce(t *testing.T) {
 	}
 }
 
+// The cache holds the true answer and Post runs on every request after it (SC 5.10): what
+// one client is not shown must still be there for the next, who may be another tenant. The
+// glue vectors cannot see this order, because they bring their own resolver. Mutation
+// caught: the glue stores what Post made of the answer, here without the AD of a client
+// that asked for DNSSEC.
+func TestTheCacheHoldsTheTrueAnswer(t *testing.T) {
+	w := newWorld(t)
+	plain := w.call(qopt{t: listen.DoT, sni: rid(epB) + "." + testZone}, "secure.example.com", dns.TypeA)
+	if plain.Msg.AuthenticatedData {
+		t.Fatal("AD for a client that did not ask")
+	}
+	asked := w.call(qopt{t: listen.DoT, sni: rid(epR) + "." + testZone, do: true}, "secure.example.com", dns.TypeA)
+	if !asked.Msg.AuthenticatedData {
+		t.Fatal("no AD from the entry another tenant's plain query filled")
+	}
+	if n := w.back.hitCount("secure.example.com", dns.TypeA); n != 1 {
+		t.Fatalf("%d fetches: the second answer did not come from the cache, so this proves nothing", n)
+	}
+}
+
 // DNSSEC: the node asks with DO, so the reply for a client that asked for it carries
 // AD when the answer is Secure, and one that did not ask gets no AD (5.11).
 func TestADBitOnlyForClientsThatAskedForIt(t *testing.T) {

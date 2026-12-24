@@ -22,6 +22,7 @@ import (
 	sharedpolicy "github.com/Kup1ng/CtrlZ-Shared/policy"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/cache"
+	"github.com/Kup1ng/CtrlZ-Node/internal/resolve/replycheck"
 )
 
 // Backend is the router the resolver sends misses to. *resolve.Router is one;
@@ -57,6 +58,13 @@ type Resolver struct {
 	// answers with that. The cause rides in the answer, so a caller that shared the
 	// fetch sees it too.
 	Refusal func(err error) bool
+
+	// Shed, when set, picks the Backend errors that mean the account of the lookup
+	// was turned away: it, or the source inside it, holds its share of an upstream's
+	// streams (p4-nodes 7.7). The fetch is shared between callers of every account,
+	// so a caller that only joined such a fetch asks once more, under its own account
+	// and source. The answer stays SERVFAIL.
+	Shed func(err error) bool
 
 	// SrcPayload is the EDNS payload size of the query sent upstream.
 	SrcPayload uint16
@@ -110,33 +118,70 @@ func (r *Resolver) GateClass(n names.Name) (netclass.Class, bool) {
 // error: the evaluator turns it into SERVFAIL (SC 5.12), and nothing failed is
 // stored.
 func (r *Resolver) Lookup(ctx context.Context, n names.Name, qtype uint16, p sharedpolicy.ResolveParams) (*sharedpolicy.TrueAnswer, error) {
+	a, mine := r.lookup(ctx, n, qtype, p)
+	if a.RCode == rcodeShed && !mine {
+		a, _ = r.lookup(ctx, n, qtype, p)
+	}
+	if a.RCode == rcodeShed {
+		return failedAnswer(n), nil
+	}
+	return a, nil
+}
+
+// rcodeShed marks, between fetch and Lookup, the failed answer of a fetch whose
+// account was turned away. It is no DNS RCODE and leaves Lookup in no answer.
+const rcodeShed uint16 = 0xffff
+
+// lookup is one pass of Lookup: mine says that the answer is of a fetch this call
+// began, so made under this caller's own account.
+func (r *Resolver) lookup(ctx context.Context, n names.Name, qtype uint16, p sharedpolicy.ResolveParams) (answer *sharedpolicy.TrueAnswer, mine bool) {
 	// Read before the route and the backend are used: a Purge after this point
 	// (a resolve change) makes the Put of this fetch a no-op (p4n-W7-r2-3).
 	gen := r.Cache.Generation(r.Segment)
 	key := cache.KeyOf(n, qtype, sharedpolicy.ClassIN, p, r.Backend.Route(&n, qtype))
 	if a, ok := r.Cache.Get(r.Segment, key); ok {
-		return a, nil
+		return a, false
 	}
+	// The fetch is shared and belongs to no caller, so it does not end with ctx
+	// (cache.Do). It keeps ctx's values, which say what the free pools need to know
+	// of the miss that started it (freelimit.Unverified, account).
+	base := context.WithoutCancel(ctx)
+	// Written by the flight this call starts, and read only after Do returned its
+	// answer, which is after the flight ended.
+	started := false
 	a, err := r.Cache.Do(r.Segment, key, ctx.Done(), func() (*sharedpolicy.TrueAnswer, error) {
-		return r.fetch(n, qtype, p, key, gen), nil
+		started = true
+		return r.fetch(base, n, qtype, p, key, gen), nil
 	})
 	if err != nil {
-		return failedAnswer(n), nil
+		return failedAnswer(n), false
 	}
-	return a, nil
+	return a, started
 }
 
 func failedAnswer(n names.Name) *sharedpolicy.TrueAnswer {
 	return &sharedpolicy.TrueAnswer{RCode: sharedpolicy.RCodeServFail, Failed: true, Chain: []names.Name{n}}
 }
 
-func (r *Resolver) fetch(n names.Name, qtype uint16, p sharedpolicy.ResolveParams, key cache.Key, gen uint64) *sharedpolicy.TrueAnswer {
+func (r *Resolver) fetch(base context.Context, n names.Name, qtype uint16, p sharedpolicy.ResolveParams, key cache.Key, gen uint64) *sharedpolicy.TrueAnswer {
 	d := r.Deadline
 	if d <= 0 {
 		d = FetchDeadline
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), d)
+	ctx, cancel := context.WithTimeout(base, d)
 	defer cancel()
+
+	// The router asks the next upstream when the gate would refuse a reply (R25),
+	// so an answer injected on the way to the first one does not fail the name.
+	passedOver := 0
+	ctx = replycheck.With(ctx, func(m *dns.Msg) bool {
+		a := TrueAnswerFromMsg(n, m)
+		if a.Failed || r.Cache.Gate().Check(n, a).OK {
+			return true
+		}
+		passedOver++
+		return false
+	})
 
 	q := new(dns.Msg)
 	q.SetQuestion(NameToDNS(n), qtype)
@@ -157,18 +202,32 @@ func (r *Resolver) fetch(n names.Name, qtype uint16, p sharedpolicy.ResolveParam
 		if err != nil && r.Refusal != nil && r.Refusal(err) {
 			a.RCode = sharedpolicy.RCodeRefused
 		}
+		if err != nil && r.Shed != nil && r.Shed(err) {
+			a.RCode = rcodeShed
+		}
 		return a
 	}
 	a := TrueAnswerFromMsg(n, resp)
+	// The gate judges what the client would be handed as well as what is stored:
+	// an injected answer reaches nobody (SC 5.2 step 8).
+	var v cache.Verdict
+	if !a.Failed {
+		v = r.Cache.Gate().Check(n, a)
+		// Each refused reply counts once: the walk has counted this one already when it
+		// is the one it came back with, and a Backend that ran no check has not.
+		if !v.OK && passedOver == 0 {
+			passedOver = 1
+		}
+	}
+	if r.Rejected != nil {
+		for range passedOver {
+			r.Rejected()
+		}
+	}
 	if a.Failed {
 		return a
 	}
-	// The gate judges what the client would be handed as well as what is stored:
-	// an injected answer reaches nobody (SC 5.2 step 8).
-	if v := r.Cache.Gate().Check(n, a); !v.OK {
-		if r.Rejected != nil {
-			r.Rejected()
-		}
+	if !v.OK {
 		r.noteGate(n, v.Class)
 		return failedAnswer(n)
 	}

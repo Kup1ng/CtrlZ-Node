@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -27,8 +28,21 @@ import (
 // upstream. A tenant, or a free-DNS user whose misses reach the same upstream,
 // could make it slow on purpose and take descriptors and conntrack entries
 // without limit (docs/research/p4-t551.md section 6, point 5). Here the
-// Transport is created once and never replaced, so MaxConnsPerHost is a bound on
-// the upstream whatever errors happen.
+// Transport is created once and never replaced, and the bound is held by the
+// dialer itself: MaxConnsPerHost alone is not one. net/http takes an HTTP/2
+// connection that has no stream left for a lost one, gives its slot back and
+// dials another, so queries in flight past what the connections carry opened as
+// many connections as there were queries (T-551's load test). A query takes a stream
+// from the client's gate before it is posted (gate.go), so the dialer refuses one
+// only for a server that allows fewer streams than public resolvers do.
+
+// dohStreams is how many queries the gate lets each connection carry, what public
+// resolvers allow.
+const dohStreams = 100
+
+// dohDialSettle is how long after a dial a refusal is still taken for the new
+// connection not being ready, not for the server allowing few streams.
+const dohDialSettle = 500 * time.Millisecond
 
 // dohMaxConns bounds the connections to one DoH upstream. HTTP/2 multiplexes
 // about 100 streams on each, so eight carry some 800 queries in flight, which at
@@ -37,6 +51,9 @@ import (
 // that speaks only HTTP/1.1 gets one query per connection, so eight in flight;
 // such an upstream is a poor choice and the cap is what keeps it harmless.
 const dohMaxConns = 8
+
+// errDialBound is the dialer's refusal: the client has its connections.
+var errDialBound = errors.New("every connection is busy")
 
 // An HTTP/2 connection that has been idle for dohSendPing gets a PING, and one
 // that does not answer within dohPingTimeout is closed. The Transport is never
@@ -69,7 +86,19 @@ type dohClient struct {
 	// dialled, as this client saw them: a test reads them, because a server sees
 	// a closed connection later than the client lets go of its slot.
 	peak, total int
-	closed      bool
+	// dialing are the dials under way, which count toward the bound like the
+	// connections they become.
+	dialing int
+	// maxConns is that bound and checkConn whether a health check may pass it by one.
+	// A pool sets its own before the first dial.
+	maxConns  int
+	checkConn bool
+	dialed    time.Time // when the last connection was added
+	closed    bool
+	// gate shares the streams out among the queries; health checks pass it by.
+	gate *streamGate
+	// refusals counts the queries and checks the dialer refused, for the tests.
+	refusals atomic.Int64
 }
 
 // newDoHClient builds the client for rawURL (https://name:port/path, the name
@@ -93,17 +122,22 @@ func newDoHClientPing(rawURL string, dial netip.Addr, roots *x509.CertPool, time
 		return nil, fmt.Errorf("%w: port", ErrBadAddress)
 	}
 	target := net.JoinHostPort(dial.String(), port)
-	c := &dohClient{timeout: timeout, conns: map[net.Conn]struct{}{}}
+	c := &dohClient{timeout: timeout, conns: map[net.Conn]struct{}{}, gate: newStreamGate(dohMaxConns, dohStreams),
+		maxConns: dohMaxConns, checkConn: true}
 	d := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
 	tr := &http.Transport{
 		// The only address this client may dial is the bootstrap address. The
 		// address in the URL, a name, is never looked up (T-550, rule 9).
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			conn, err := d.DialContext(ctx, network, target)
-			if err != nil {
-				return nil, err
+			// The context keeps the values of the request that asked for the dial.
+			most := c.maxConns
+			// A health check may take one connection more than the queries can, so a
+			// flood of slow names that fills every stream does not make a working
+			// upstream look dead.
+			if c.checkConn && isCheck(ctx) {
+				most++
 			}
-			return c.track(conn), nil
+			return c.dial(most, func() (net.Conn, error) { return d.DialContext(ctx, network, target) })
 		},
 		TLSClientConfig: &tls.Config{
 			ServerName: u.Hostname(), // the tls_name, or the host when there is none
@@ -134,11 +168,32 @@ func newDoHClientPing(rawURL string, dial netip.Addr, roots *x509.CertPool, time
 	return c, nil
 }
 
-// track remembers a connection so Close can end the busy ones too: closing the
-// idle connections of an http.Transport leaves any that still carry a stream.
-func (c *dohClient) track(conn net.Conn) net.Conn {
+// dial makes one connection where fewer than most are open or being dialled, and
+// errDialBound where not. The place is held from before the dial until the connection
+// is counted, and passes from the one figure to the other under one lock: a dial that
+// has just ended is never in neither, where another dial would not see it.
+func (c *dohClient) dial(most int, open func() (net.Conn, error)) (net.Conn, error) {
+	c.mu.Lock()
+	if len(c.conns)+c.dialing >= most {
+		c.mu.Unlock()
+		return nil, errDialBound
+	}
+	c.dialing++
+	c.mu.Unlock()
+	conn, err := open()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.dialing--
+	if err != nil {
+		return nil, err
+	}
+	return c.track(conn), nil
+}
+
+// track remembers a connection so Close can end the busy ones too: closing the
+// idle connections of an http.Transport leaves any that still carry a stream.
+// It needs c.mu.
+func (c *dohClient) track(conn net.Conn) net.Conn {
 	if c.closed {
 		_ = conn.Close()
 		return conn
@@ -146,6 +201,7 @@ func (c *dohClient) track(conn net.Conn) net.Conn {
 	t := &trackedConn{Conn: conn, owner: c}
 	c.conns[t] = struct{}{}
 	c.total++
+	c.dialed = time.Now()
 	if len(c.conns) > c.peak {
 		c.peak = len(c.conns)
 	}
@@ -176,6 +232,75 @@ func (c *dohClient) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
+	if isCheck(ctx) {
+		return c.check(ctx, wire)
+	}
+	t, err := c.gate.acquire(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("doh: %w", err)
+	}
+	replied := false
+	defer func() { t.done(replied) }()
+	out, err := c.send(t, wire)
+	if err != nil && t.recalled() {
+		return nil, fmt.Errorf("doh: %w", ErrStreamShare)
+	}
+	replied = err == nil
+	return out, err
+}
+
+// send posts the query on the stream of t, under the context of the ticket, which ends
+// the post when the gate calls the stream back.
+func (c *dohClient) send(t *streamTicket, wire []byte) (*dns.Msg, error) {
+	for {
+		out, err := c.post(t.ctx, wire)
+		if !errors.Is(err, errDialBound) {
+			return out, err
+		}
+		// No stream on any connection and no connection to add. The query has not
+		// left the node, so it is safe to try again.
+		c.refusals.Add(1)
+		if err := t.refused(t.ctx, c.settled()); err != nil {
+			return nil, fmt.Errorf("doh: %w", err)
+		}
+	}
+}
+
+// settled says that no connection is being made, so the streams that are there are
+// all there will be.
+func (c *dohClient) settled() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.dialing == 0 && time.Since(c.dialed) >= dohDialSettle
+}
+
+// check posts a health check, which takes no stream from the gate. Refused a
+// stream and a connection, it has the gate keep the next one given back and looks
+// again, ever less often; a member has one check out at a time. While connections are
+// being made the refusal says nothing about the server, as for a query (send): the check
+// then only looks again. Otherwise one check on a row that is opening its connections
+// would take the gate down to what is in flight, and refuse a busy account on an idle
+// upstream until the limit has climbed back.
+func (c *dohClient) check(ctx context.Context, wire []byte) (*dns.Msg, error) {
+	for wait := refusedWaitMin; ; wait = min(2*wait, refusedWaitMax) {
+		out, err := c.post(ctx, wire)
+		if !errors.Is(err, errDialBound) {
+			return out, err
+		}
+		c.refusals.Add(1)
+		if c.settled() {
+			c.gate.makeRoom()
+		}
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return nil, fmt.Errorf("doh: %w", ctx.Err())
+		}
+	}
+}
+
+// post is one RFC 8484 request with the packed query wire.
+func (c *dohClient) post(ctx context.Context, wire []byte) (*dns.Msg, error) {
 	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, bytes.NewReader(wire))
 	if err != nil {
 		return nil, errors.New("doh: cannot build the request")

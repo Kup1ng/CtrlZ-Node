@@ -19,6 +19,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/cache"
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/listen"
 	"github.com/Kup1ng/CtrlZ-Node/internal/grant"
+	"github.com/Kup1ng/CtrlZ-Node/internal/resolve/account"
 )
 
 // This file is the dns side of P4b's Grants (p4b-proxy 4, 5.3): the glue between the
@@ -317,7 +318,7 @@ func (g *Grants) put(ctx context.Context, c *putCall) grant.PutResult {
 		return res
 	}
 	if out.Kind == grant.KindRedirect {
-		g.warmA(dialOrName(c.qn, out))
+		g.warmA(dialOrName(c.qn, out), accountOf(c.id.st.rec, c.id.st.id))
 	}
 	if res.Offer {
 		// The stored outcome, not this query's own decision: a holder that joined a live
@@ -394,7 +395,7 @@ func (g *Grants) asn(a netip.Addr) uint32 {
 
 // warmA starts the background A lookup of a new kind 1 holder's dial name, so 5.3
 // finds it in the cache. Bounded: at most 64 run at once.
-func (g *Grants) warmA(n names.Name) {
+func (g *Grants) warmA(n names.Name, acct account.ID) {
 	if g.h.cfg.Resolver == nil {
 		return
 	}
@@ -405,7 +406,9 @@ func (g *Grants) warmA(n names.Name) {
 	}
 	go func() {
 		defer func() { <-g.warm }()
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		// The name is the holder's, so its account's share of the streams is what the
+		// lookup spends.
+		ctx, cancel := context.WithTimeout(account.With(context.Background(), acct), 2*time.Second)
 		defer cancel()
 		_, _ = g.h.cfg.Resolver.Lookup(ctx, n, sharedpolicy.TypeA, sharedpolicy.ResolveParams{})
 	}()
@@ -667,7 +670,8 @@ func (g *Grants) dialAddrs(ctx context.Context, dial names.Name, ep [16]byte) (a
 	}
 	g.aWaits[ep]++
 	g.mu.Unlock()
-	cctx, cancel := context.WithTimeout(ctx, aWait)
+	actx := account.WithSource(account.With(ctx, accountOfForward(g.h.srv.Load(), ep[:])), account.Source{Endpoint: ep})
+	cctx, cancel := context.WithTimeout(actx, aWait)
 	ans, err := g.h.cfg.Resolver.Lookup(cctx, dial, sharedpolicy.TypeA, p)
 	cancel()
 	g.mu.Lock()

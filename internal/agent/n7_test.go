@@ -36,6 +36,8 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protowire"
+
 	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
 	signv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/sign/v1"
 
@@ -105,9 +107,17 @@ func TestN7AgentErrorPathsLeaveNoCanary(t *testing.T) {
 	l.cfg.Alert = teeAlerts{mem: l.alerts, out: sinks}
 	sinks.Control(t)
 
-	proof := make([]byte, 32)
-	if _, err := rand.Read(proof); err != nil {
+	// Printable, so that a text form of a message that holds it (%+v writes unknown bytes as
+	// a quoted string) holds it as it is and the scan below can see it.
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
 		t.Fatal(err)
+	}
+	proof := []byte(hex.EncodeToString(raw))
+	// What a hub from before D82 sends: its proof_key at field 12, unknown to this node.
+	oldHub := func(c *hubv1.NodeConfig) *hubv1.NodeConfig {
+		c.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 12, protowire.BytesType), proof))
+		return c
 	}
 	nodeKey, _ := x509.MarshalPKCS8PrivateKey(l.idp.node)
 	other, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -118,13 +128,16 @@ func TestN7AgentErrorPathsLeaveNoCanary(t *testing.T) {
 	_ = s.Send(serverTime())
 
 	// 1. A NodeConfig that does not validate.
-	bad := testNodeConfig(1)
+	bad := oldHub(testNodeConfig(1))
 	bad.DnsBindIp = []byte{1, 2} // neither an IPv4 nor an IPv6 address
+	// A node with no config of its own has raised this alert at its start. Only one more of it is the refusal; without
+	// that the good config below overtakes the bad one, which then is never looked at.
+	before := l.alerts.Count(alert.ConfigFallback)
 	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: bad}})
-	eventually(t, "the refusal", func() bool { return l.alerts.Count(alert.ConfigFallback) > 0 })
+	eventually(t, "the refusal", func() bool { return l.alerts.Count(alert.ConfigFallback) > before })
 
 	// 2. A good one, so the zone is live.
-	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: testNodeConfig(2)}})
+	_ = s.Send(&hubv1.HubMessage{Body: &hubv1.HubMessage_NodeConfig{NodeConfig: oldHub(testNodeConfig(2))}})
 	eventually(t, "the config", func() bool { return lastHB(s).NodeConfigVersion == 2 })
 
 	// 3. A CertBundle for the live zone that does not open: sealed to another key.

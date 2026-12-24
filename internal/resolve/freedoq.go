@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -45,7 +44,7 @@ type doqSlot struct {
 
 	mu       sync.Mutex
 	conn     *quic.Conn
-	dialing  chan struct{}
+	dialing  *dialAttempt
 	lastDial time.Time
 	inflight int
 	closed   bool
@@ -132,7 +131,8 @@ func (s *doqSlot) exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error) 
 
 // connection returns the live connection, dialling one when there is none and the
 // last dial is at least gap old. Queries that arrive while a dial is out wait for
-// it; queries that find a failed dial inside the gap get errRedial at once.
+// it; queries that find a failed dial inside the gap get errRedial at once. As for
+// a connSlot, the dial runs on its own and no query waits past its own deadline.
 func (s *doqSlot) connection(ctx context.Context) (*quic.Conn, error) {
 	for {
 		s.mu.Lock()
@@ -144,48 +144,49 @@ func (s *doqSlot) connection(ctx context.Context) (*quic.Conn, error) {
 			s.mu.Unlock()
 			return c, nil
 		}
-		if d := s.dialing; d != nil {
-			s.mu.Unlock()
-			select {
-			case <-d:
-				continue
-			case <-ctx.Done():
-				return nil, fmt.Errorf("resolve: free doq: %w", ctx.Err())
+		d, started := s.dialing, false
+		if d == nil {
+			if time.Since(s.lastDial) < s.gap {
+				s.mu.Unlock()
+				return nil, errRedial
 			}
+			d, started = &dialAttempt{done: make(chan struct{})}, true
+			s.dialing, s.lastDial = d, time.Now()
+			go s.dialOne(d)
 		}
-		if time.Since(s.lastDial) < s.gap {
-			s.mu.Unlock()
-			return nil, errRedial
-		}
-		d := make(chan struct{})
-		s.dialing, s.lastDial = d, time.Now()
 		s.mu.Unlock()
-
-		// The dial belongs to the slot, not to the query that started it.
-		if s.dialHook != nil {
-			s.dialHook()
-		}
-		dctx, cancel := context.WithTimeout(context.Background(), s.timeout)
-		c, err := quic.DialAddr(dctx, s.addr, s.tc, &quic.Config{MaxIdleTimeout: 30 * time.Second, KeepAlivePeriod: 10 * time.Second})
-		cancel()
-
-		s.mu.Lock()
-		if err == nil && !s.closed {
-			s.conn = c
-		} else if err == nil {
-			_ = c.CloseWithError(doqCodeNoError, "")
-			err = errConnClosed
-		}
-		s.dialing = nil
-		close(d)
-		s.mu.Unlock()
-		if err != nil {
-			if errors.Is(err, errConnClosed) {
-				return nil, err
+		select {
+		case <-d.done:
+			if started && d.err != nil {
+				return nil, d.err
 			}
-			return nil, fmt.Errorf("resolve: free doq: dial: %w", err)
+		case <-ctx.Done():
+			return nil, fmt.Errorf("resolve: free doq: %w", ctx.Err())
 		}
 	}
+}
+
+func (s *doqSlot) dialOne(d *dialAttempt) {
+	if s.dialHook != nil {
+		s.dialHook()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
+	defer cancel()
+	c, err := quic.DialAddr(ctx, s.addr, s.tc, &quic.Config{MaxIdleTimeout: 30 * time.Second, KeepAlivePeriod: 10 * time.Second})
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case err != nil:
+		d.err = fmt.Errorf("resolve: free doq: dial: %w", err)
+	case s.closed:
+		_ = c.CloseWithError(doqCodeNoError, "")
+		d.err = errConnClosed
+	default:
+		s.conn = c
+	}
+	s.dialing = nil
+	close(d.done)
 }
 
 func (s *doqSlot) Close() error {

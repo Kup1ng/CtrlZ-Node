@@ -76,6 +76,23 @@ func TestSetImageSwapKeepsClaimValidationTimes(t *testing.T) {
 	}
 }
 
+// A claim that the new image does not hold identifies nobody from the swap on, while the
+// claim of another tenant's Endpoint goes on as before (p4-nodes 11.5, T-355). Mutant: the
+// prefix table of the old image is handed to the new Serving.
+func TestADeletedClaimStopsIdentifying(t *testing.T) {
+	w := newWorld(t)
+	wantA(t, "A before", w.plain(epA, "www.example.com", dns.TypeA), "0.0.0.0")
+	wantA(t, "B before", w.plain(epB, "www.example.com", dns.TypeA), "192.0.2.20")
+	next := newWorldTuned(t, func(in *image.Input, _ func(string, []byte, [32]byte)) {
+		delete(in.Claims, [16]byte(bytes.Repeat([]byte{epA + 0x40}, 16)))
+	})
+	w.h.SetImage(next.img)
+	if got := rcodeOf(w.plain(epA, "www.example.com", dns.TypeA)); got != "REFUSED" {
+		t.Fatalf("the source of the deleted claim: %s", got)
+	}
+	wantA(t, "B after", w.plain(epB, "www.example.com", dns.TypeA), "192.0.2.20")
+}
+
 // A corrupt image is refused by the reader (a flipped byte fails its seal), and the
 // handler keeps serving the one it has: the caller opens before it swaps.
 func TestCorruptImageIsRefusedAndTheOldOneKeepsServing(t *testing.T) {

@@ -20,8 +20,10 @@ import (
 //
 // The identified client gets the bounds the free pool has (p4b-proxy 12): eight
 // connections, 512 exchanges in flight and ten dials a second with a burst of eight.
-// Over them the exchange fails and the Router fails over to the next member (P4 7.7).
-// Without the bounds a flood of misses would use up the ports of an exit and stop
+// The 512 are the streams of the client's gate (gate.go), which shares them out by
+// account: a second bound around the gate, one that knew no account, let one account
+// or two fill the row and fail every other lookup and the health check. Without the
+// bounds a flood of misses would use up the ports of an exit and stop
 // every tenant's Redirect through it, which is why only DoH (many queries on one
 // connection) may take this path.
 const (
@@ -32,10 +34,7 @@ const (
 )
 
 // boundedDoH is the upstream the Upstream type holds for such a row.
-type boundedDoH struct {
-	c *dohClient
-	s *limitedSlot
-}
+type boundedDoH struct{ c *dohClient }
 
 func newViaDoH(c *dohClient, bootstrap netip.Addr, cfg Config) *boundedDoH {
 	return newViaDoHRate(c, bootstrap, cfg, time.Second/viaDialRate)
@@ -51,25 +50,26 @@ func newViaDoHRate(c *dohClient, bootstrap netip.Addr, cfg Config, every time.Du
 	target := netip.AddrPortFrom(bootstrap, uint16(port))
 	lim := newDialLimit(every, viaDialBurst)
 	via, loc := cfg.Via, cfg.ViaLocation
+	c.gate = newStreamGate(viaConns, viaInflight/viaConns)
 	// net/http dials again for a request it cannot place while its connections are busy,
 	// whatever MaxConnsPerHost says of HTTP/2, so the bound is held here: no dial while
-	// the pool has its connections, and a new one only at the dial rate. A request that
-	// is refused a dial is tried again briefly (limitedSlot).
+	// the pool has its connections, and a new one only at the dial rate. A pool that has
+	// them all is told as in the direct client, so the gate learns a server with few
+	// streams; a dial over the rate is tried again briefly (Exchange).
 	c.tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
-		if c.poolOpen() >= viaConns || !lim.allow() {
+		if c.poolOpen() >= viaConns {
+			return nil, errDialBound
+		}
+		if !lim.allow() {
 			return nil, errRedial
 		}
-		conn, err := via(ctx, loc, target)
-		if err != nil {
-			return nil, err
-		}
-		return c.track(conn), nil
+		return c.dial(viaConns, func() (net.Conn, error) { return via(ctx, loc, target) })
 	}
-	return &boundedDoH{c: c, s: &limitedSlot{x: c, cap: viaInflight, closer: c, retryDial: true}}
+	return &boundedDoH{c: c}
 }
 
 func (b *boundedDoH) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error) {
-	return b.s.exchange(ctx, req)
+	return retryRedial(ctx, b.c, req)
 }
 
 func (b *boundedDoH) Address() string { return b.c.Address() }

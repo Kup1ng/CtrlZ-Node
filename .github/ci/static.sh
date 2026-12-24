@@ -20,7 +20,7 @@ sh "$here/.github/ci/gofiles.sh" "$here/shared" "$here"
 (cd "$here" && go run ./.github/ci/shardrun module shared)
 
 cd "$here"
-test -z "$(gofmt -l cmd internal)" || { echo "gofmt: run gofmt -w"; gofmt -l cmd internal; exit 1; }
+test -z "$(gofmt -l cmd internal tools)" || { echo "gofmt: run gofmt -w"; gofmt -l cmd internal tools; exit 1; }
 go build ./...
 # The node only ever runs on Ubuntu, and development is on Windows. The runner is Ubuntu,
 # so the plain vet is the linux one.

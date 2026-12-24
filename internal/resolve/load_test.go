@@ -2,105 +2,124 @@
 
 package resolve
 
-// The local part of T-551: DoH and DoT upstreams driven on loopback at rising
-// request rates, with and without a simulated server round trip. Run it with
+// The load test of T-551: the DoH and DoT upstream clients driven on loopback at
+// rising rates, against servers that allow 100 queries in flight on a connection
+// and answer after 0, 20 or 60 ms; and the CPU a Plain query to a real Unbound
+// costs (D52). scripts/upstream-load.sh runs both, on a GitHub runner.
 //
-//	go test -tags loadtest -run TestUpstreamLoad -v -timeout 60m ./internal/resolve/
+//	go test -tags loadtest -run TestUpstreamLoad -v -timeout 20m ./internal/resolve/
 //
-// It is behind a build tag because it takes minutes and its numbers depend on
-// the machine. Server and client share one process and one CPU budget, so the
-// figures are a floor for the client's own cost, not a capacity claim. The run
-// on target hardware belongs to T-412.
+// It is behind a build tag because it takes minutes. Up to judgedRate it fails on
+// its limits; above, it only records. 4,000 a second is the share of a node's
+// 20,000 peak that is assumed to miss the cache and go upstream.
+//
+// The judged rates are driven twice: with no account on the queries, and with one,
+// which is what every identified lookup of a node carries and what the streams are
+// shared by (gate.go).
+//
+// What a runner can and cannot show: the client and the server share its CPU, so
+// the figures bound the client's own cost and prove how it behaves with its pool,
+// its streams and a server's round trip. They are not the capacity of a node on
+// the owner's servers, which T-412 measures there.
 
 import (
 	"context"
 	"errors"
-	"io"
-	"strings"
-	"syscall"
-
 	"fmt"
-	"github.com/miekg/dns"
+	"io"
+	"net"
+	"net/netip"
 	"os"
-	"sort"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/miekg/dns"
+
 	commonv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/common/v1"
+
+	"github.com/Kup1ng/CtrlZ-Node/internal/resolve/account"
 )
 
-// maxInFlight bounds the generator so a stalled upstream cannot grow the
-// process without limit. A query that would exceed it is counted as dropped by
-// the generator, which is itself a finding: the upstream was not keeping up.
-const maxInFlight = 20000
+const (
+	// judgedRate is the highest rate the limits apply to.
+	judgedRate = 4000
+	// judgedWindows windows are driven at each judged rate, and the p99 judged is
+	// their median: one pause of a shared runner is not a verdict. With an account
+	// on the queries the errors are judged the same way, window by window: after a
+	// pause the generator sends what it owes at once, and one account is refused
+	// past half of the streams and its share, where queries with no account wait.
+	judgedWindows = 3
+	// slack is what p99 may be above the server's own delay.
+	slack = 50 * time.Millisecond
+	// serverStreams is the queries in flight both servers allow on a connection.
+	serverStreams = 100
+	// maxInFlight bounds the generator so a stalled upstream cannot grow the
+	// process without limit. A query that would exceed it is counted as dropped,
+	// which is itself a finding: the upstream was not keeping up.
+	maxInFlight = 20000
+)
 
 type loadResult struct {
-	target   int
-	sent     int
-	ok       int
-	errs     int
-	dropped  int
-	elapsed  time.Duration
-	p50, p99 time.Duration
-	errKinds map[string]int
+	sent, ok, errs, dropped int
+	p50, p99                time.Duration
+	errKinds                map[string]int
 }
 
 // drive sends queries at a fixed open-loop rate for d. Open-loop matters: a
 // closed loop slows down when the upstream does, which hides exactly the
-// queueing that the two-connection DoH cap would cause.
-func drive(u exchanger, timeout time.Duration, rate int, d time.Duration) loadResult {
+// queueing a bounded pool can cause.
+func drive(who context.Context, u Exchanger, timeout time.Duration, rate int, d time.Duration) loadResult {
 	var (
 		wg       sync.WaitGroup
 		mu       sync.Mutex
 		lat      = make([]time.Duration, 0, rate*int(d/time.Second)+1)
 		inflight atomic.Int64
-		okN      atomic.Int64
-		errN     atomic.Int64
-		dropped  int
-		sent     int
-		errKinds = map[string]int{}
+		res      = loadResult{errKinds: map[string]int{}}
 	)
-	start := time.Now()
-	deadline := start.Add(d)
-	// A ticker per query is too coarse at 10k+/s on Windows (15 ms timer
-	// granularity), so dispatch in 2 ms batches sized to hit the rate.
+	// A ticker per query is too coarse at these rates, so dispatch in 2 ms batches
+	// sized to hit the rate.
 	const batch = 2 * time.Millisecond
 	perBatch := float64(rate) * batch.Seconds()
 	var carry float64
-	for next := start; time.Now().Before(deadline); next = next.Add(batch) {
+	start := time.Now()
+	for next := start; time.Since(start) < d; next = next.Add(batch) {
 		carry += perBatch
 		n := int(carry)
 		carry -= float64(n)
-		for i := 0; i < n; i++ {
+		for range n {
 			if inflight.Load() >= maxInFlight {
-				dropped++
+				res.dropped++
 				continue
 			}
-			sent++
+			res.sent++
 			inflight.Add(1)
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				defer inflight.Add(-1)
-				ctx, cancel := context.WithTimeout(context.Background(), timeout)
+				ctx, cancel := context.WithTimeout(who, timeout)
 				defer cancel()
 				t0 := time.Now()
 				resp, err := u.Exchange(ctx, query("load.example.com"))
 				l := time.Since(t0)
+				mu.Lock()
+				defer mu.Unlock()
 				if err != nil || len(resp.Answer) != 1 {
-					errN.Add(1)
-					mu.Lock()
-					errKinds[errKind(err, resp)]++
-					mu.Unlock()
+					res.errs++
+					res.errKinds[errKind(err, resp)]++
 					return
 				}
-				okN.Add(1)
-				mu.Lock()
+				res.ok++
 				lat = append(lat, l)
-				mu.Unlock()
 			}()
 		}
 		if s := time.Until(next.Add(batch)); s > 0 {
@@ -108,10 +127,7 @@ func drive(u exchanger, timeout time.Duration, rate int, d time.Duration) loadRe
 		}
 	}
 	wg.Wait()
-	// Throughput is over the generation window: replies that arrive after it
-	// (the tail) still count as ok but the window is what the rate was held for.
-	res := loadResult{errKinds: errKinds, target: rate, sent: sent, ok: int(okN.Load()), errs: int(errN.Load()), dropped: dropped, elapsed: time.Since(start)}
-	sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
+	slices.Sort(lat)
 	if len(lat) > 0 {
 		res.p50 = lat[len(lat)/2]
 		res.p99 = lat[len(lat)*99/100]
@@ -119,59 +135,142 @@ func drive(u exchanger, timeout time.Duration, rate int, d time.Duration) loadRe
 	return res
 }
 
-func TestUpstreamLoad(t *testing.T) {
-	secs := 3
-	if v, err := strconv.Atoi(os.Getenv("CTRLZ_LOAD_SECONDS")); err == nil && v > 0 {
-		secs = v
+func envInt(name string, def int) int {
+	if v, err := strconv.Atoi(os.Getenv(name)); err == nil && v > 0 {
+		return v
 	}
-	window := time.Duration(secs) * time.Second
+	return def
+}
+
+// Mutations caught: a client that dials beyond its pool or dials again after the
+// warm-up (dnsproxy's DoT client makes thousands of handshakes and, under a
+// storm, refused connections; net/http without the dialer's own bound gives a
+// DoH upstream as many connections as queries), one that fails a query instead
+// of waiting for a stream, one that serialises queries on a connection (p99
+// goes past the limit at the first delayed rate), and a share of the streams that
+// binds one busy account while the upstream is idle (at 60 ms and 2,000 a second
+// about half of the marked queries are refused).
+func TestUpstreamLoad(t *testing.T) {
+	window := time.Duration(envInt("CTRLZ_LOAD_SECONDS", 3)) * time.Second
+	// CTRLZ_LOAD_MAX and CTRLZ_LOAD_KIND cut a run short by hand; the job sets
+	// neither.
+	highest := envInt("CTRLZ_LOAD_MAX", 20000)
 	rates := []int{500, 1000, 2000, 4000, 8000, 12000, 16000, 20000}
-	// 0 ms is the loopback floor. 20 and 60 ms stand for a near and a far
-	// upstream: with a round trip, in-flight queries = rate x delay, which is
-	// what meets the two-connection DoH cap.
-	delays := []time.Duration{0, 20 * time.Millisecond, 60 * time.Millisecond}
 	only := os.Getenv("CTRLZ_LOAD_KIND")
+	// One tenant with one Endpoint behind a router that sends no cookie: the mark that
+	// the shares of an account are tightest for.
+	marks := []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"none", context.Background()},
+		{"one", account.WithSource(account.With(context.Background(), account.ID{1}),
+			account.Source{Endpoint: [16]byte{1}, Unverified: true})},
+	}
 
 	cert, pool := testCert(t)
-	for _, delay := range delays {
-		doh, dohSrv := startDoH(t, cert, delay)
-		dot, dotHits := startDoT(t, cert, delay)
-		kinds := []struct {
-			name      string
-			cfg       Config
-			instances int
-			conns     *counter
-		}{
-			{"doh", Config{Kind: commonv1.UpstreamKind_UPSTREAM_KIND_DOH, Address: hostport(doh, testHost)}, 1, &dohSrv.hits},
-			{"doh-x4", Config{Kind: commonv1.UpstreamKind_UPSTREAM_KIND_DOH, Address: hostport(doh, testHost)}, 4, &dohSrv.hits},
-			{"dot", Config{Kind: commonv1.UpstreamKind_UPSTREAM_KIND_DOT, Address: hostport(dot, testHost)}, 1, dotHits},
-		}
-		for _, k := range kinds {
-			if only != "" && only != k.name {
+	// 0 ms is the loopback floor. 20 and 60 ms stand for a near and a far
+	// upstream: queries in flight are rate times delay, which is what meets a
+	// pool's streams.
+	for _, delay := range []time.Duration{0, 20 * time.Millisecond, 60 * time.Millisecond} {
+		for _, kind := range []string{"doh", "dot"} {
+			if only != "" && only != kind {
 				continue
 			}
-			k.cfg.BootstrapIP, k.cfg.RootCAs, k.cfg.Timeout = loopback, pool, 5*time.Second
-			f, err := newFanout(k.cfg, k.instances)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for range f.us { // one query each so no handshake lands in the first window
-				mustAnswer(t, f.us[int(f.next.Add(1))%len(f.us)], "warm.example.com")
-			}
-			for _, r := range rates {
-				conns0 := k.conns.conns.Load()
-				res := drive(f, k.cfg.Timeout, r, window)
-				// Greppable, one line per run.
-				fmt.Printf("LOAD kind=%s delay=%s target=%d sent=%d ok=%d err=%d dropped=%d throughput=%.0f/s p50=%s p99=%s handshakes=%d errs=%v\n",
-					k.name, delay, res.target, res.sent, res.ok, res.errs, res.dropped,
-					float64(res.ok)/window.Seconds(), res.p50.Round(10*time.Microsecond), res.p99.Round(10*time.Microsecond), k.conns.conns.Load()-conns0, res.errKinds)
-				if res.errs > res.sent/2 {
-					break // saturated; higher rates only add noise
+			t.Run(fmt.Sprintf("%s/%s", kind, delay), func(t *testing.T) {
+				var at netip.AddrPort
+				var hits *counter
+				var open *atomic.Int64
+				cfg := Config{BootstrapIP: loopback, RootCAs: pool, Timeout: 5 * time.Second}
+				poolSize := int64(dohMaxConns)
+				if kind == "doh" {
+					a, srv := startDoHStreams(t, cert, delay, serverStreams)
+					at, hits, open, cfg.Kind = a, &srv.hits, &srv.open, commonv1.UpstreamKind_UPSTREAM_KIND_DOH
+				} else {
+					a, srv := startPipeDoT(t, cert, pipeDoTOptions{delay: delay, perConn: serverStreams})
+					at, hits, open, cfg.Kind = a, &srv.hits, &srv.open, commonv1.UpstreamKind_UPSTREAM_KIND_DOT
+					poolSize = dotMaxConns
 				}
-			}
-			f.Close()
+				cfg.Address = hostport(at, testHost)
+				u, err := NewUpstream(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = u.Close() })
+
+				warm := drive(marks[0].ctx, u, cfg.Timeout, min(judgedRate, highest), 2*time.Second)
+				report(kind, delay, "warm", marks[0].name, min(judgedRate, highest), 2*time.Second, warm, hits.conns.Load(), open.Load())
+				warmShakes := hits.conns.Load()
+
+				for _, rate := range rates {
+					if rate > highest {
+						break
+					}
+					for _, mark := range marks {
+						// Above the judged rates one run is enough to record.
+						if mark.name != "none" && rate > judgedRate {
+							continue
+						}
+						windows := 1
+						if rate <= judgedRate {
+							windows = judgedWindows
+						}
+						var p99s []time.Duration
+						var sent, errs, dropped, refused, badWindows int
+						for range windows {
+							before := hits.conns.Load()
+							r := drive(mark.ctx, u, cfg.Timeout, rate, window)
+							report(kind, delay, "run", mark.name, rate, window, r, hits.conns.Load()-before, open.Load())
+							p99s = append(p99s, r.p99)
+							sent, errs, dropped, refused = sent+r.sent, errs+r.errs, dropped+r.dropped, refused+r.errKinds["refused"]
+							if r.errs*1000 >= r.sent {
+								badWindows++
+							}
+						}
+						if rate > judgedRate {
+							continue
+						}
+						slices.Sort(p99s)
+						p99 := p99s[len(p99s)/2]
+						if dropped != 0 {
+							t.Errorf("%d/s, account %s: the generator dropped %d queries", rate, mark.name, dropped)
+						}
+						failed := errs*1000 >= sent
+						if mark.name != "none" {
+							failed = 2*badWindows > windows
+						}
+						if failed {
+							t.Errorf("%d/s, account %s: %d of %d queries failed (%d of %d windows over 0.1%%), limit 0.1%%",
+								rate, mark.name, errs, sent, badWindows, windows)
+						}
+						if refused != 0 {
+							t.Errorf("%d/s, account %s: %d refused connections", rate, mark.name, refused)
+						}
+						if p99 > delay+slack {
+							t.Errorf("%d/s, account %s: p99 %s, limit %s", rate, mark.name, p99, delay+slack)
+						}
+						// From the warm-up on, all the judged rates together may not dial
+						// more than one pool's worth: the pool is kept, not churned.
+						if fresh := hits.conns.Load() - warmShakes; fresh > poolSize {
+							t.Errorf("%d/s, account %s: %d handshakes since the warm-up, the pool holds %d", rate, mark.name, fresh, poolSize)
+						}
+						// A server counts a connection the client gave up a moment later.
+						time.Sleep(100 * time.Millisecond)
+						if n := open.Load(); n > poolSize {
+							t.Errorf("%d/s, account %s: %d connections open, the pool holds %d", rate, mark.name, n, poolSize)
+						}
+					}
+				}
+			})
 		}
 	}
+}
+
+// report prints the figures of one window, one greppable line.
+func report(kind string, delay time.Duration, phase, mark string, rate int, window time.Duration, r loadResult, handshakes, open int64) {
+	fmt.Printf("LOAD kind=%s delay=%s phase=%s account=%s target=%d sent=%d ok=%d err=%d dropped=%d throughput=%.0f/s p50=%s p99=%s handshakes=%d conns=%d errs=%v\n",
+		kind, delay, phase, mark, rate, r.sent, r.ok, r.errs, r.dropped, float64(r.ok)/window.Seconds(),
+		r.p50.Round(10*time.Microsecond), r.p99.Round(10*time.Microsecond), handshakes, open, r.errKinds)
 }
 
 // errKind reduces an error to a short class so a run's error counts can be
@@ -198,36 +297,173 @@ func errKind(err error, resp *dns.Msg) string {
 	return s
 }
 
-type exchanger interface {
-	Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error)
-}
+// ---- the CPU a Plain query costs (D52)
 
-// fanout round-robins over several Upstreams built from one Config. It is the
-// no-patch way past dnsproxy's two connections per DoH upstream: each instance
-// has its own pair. The load test measures whether it helps.
-type fanout struct {
-	us   []*Upstream
-	next atomic.Uint64
-}
-
-func newFanout(cfg Config, n int) (*fanout, error) {
-	f := &fanout{}
-	for i := 0; i < n; i++ {
-		u, err := NewUpstream(cfg)
+// cpuTime is the user and system time of a process from /proc, in the 100 ticks
+// a second Linux reports there.
+func cpuTime(t *testing.T, pid string) time.Duration {
+	t.Helper()
+	b, err := os.ReadFile("/proc/" + pid + "/stat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The command name may hold spaces; the fields are counted after it.
+	f := strings.Fields(string(b[strings.LastIndexByte(string(b), ')')+1:]))
+	if len(f) < 13 {
+		t.Fatalf("/proc/%s/stat has %d fields", pid, len(f))
+	}
+	ticks := 0
+	for _, s := range f[11:13] { // utime, stime
+		n, err := strconv.Atoi(s)
 		if err != nil {
-			return nil, err
+			t.Fatal(err)
 		}
-		f.us = append(f.us, u)
+		ticks += n
 	}
-	return f, nil
+	return time.Duration(ticks) * 10 * time.Millisecond
 }
 
-func (f *fanout) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error) {
-	return f.us[f.next.Add(1)%uint64(len(f.us))].Exchange(ctx, req)
+// startLoadUnbound starts the installed unbound with one local name, so an answer
+// costs it no lookup. The binary is copied because the distribution's AppArmor
+// profile is attached to its path and would deny a configuration in /tmp.
+func startLoadUnbound(t *testing.T) (at netip.AddrPort, pid string) {
+	t.Helper()
+	src, err := exec.LookPath("unbound")
+	if err != nil {
+		src = "/usr/sbin/unbound"
+	}
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatalf("no unbound to measure against (apt-get install unbound): %v", err)
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "unbound")
+	if err := os.WriteFile(bin, data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	port := scanPorts(t, func(p int) error {
+		c, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(loopback, uint16(p))))
+		if err != nil {
+			return err
+		}
+		return c.Close()
+	})
+	conf := filepath.Join(dir, "unbound.conf")
+	text := fmt.Sprintf(`server:
+  interface: 127.0.0.1
+  port: %d
+  do-daemonize: no
+  username: ""
+  chroot: ""
+  directory: "%s"
+  pidfile: ""
+  use-syslog: no
+  num-threads: 2
+  module-config: "iterator"
+  local-zone: "load.test." static
+  local-data: "www.load.test. 60 IN A 192.0.2.1"
+`, port, dir)
+	if err := os.WriteFile(conf, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bin, "-d", "-c", conf)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	at = netip.AddrPortFrom(loopback, uint16(port))
+	c := &plainClient{addr: at.String(), timeout: 200 * time.Millisecond}
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if resp, err := c.Exchange(context.Background(), query("www.load.test")); err == nil && len(resp.Answer) == 1 {
+			return at, strconv.Itoa(cmd.Process.Pid)
+		}
+		if time.Now().After(end) {
+			t.Fatal("unbound does not answer")
+		}
+	}
 }
 
-func (f *fanout) Close() {
-	for _, u := range f.us {
-		_ = u.Close()
+// D52 keeps a new socket for each Plain query unless that is expensive. This
+// prints what it costs: the CPU time of the node's client per query, next to the
+// same query over a socket that is kept, which is what a pool would save at
+// best. The figures are recorded, not judged.
+func TestPlainToUnboundCPU(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("reads CPU time from /proc")
 	}
+	at, unbound := startLoadUnbound(t)
+	const workers, total, rounds = 16, 100_000, 3
+
+	fresh := &plainClient{addr: at.String(), timeout: 2 * time.Second}
+	kept := func() func() error {
+		conn, err := net.Dial("udp", at.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		buf := make([]byte, 4096)
+		return func() error {
+			wire, err := query("www.load.test").Pack()
+			if err != nil {
+				return err
+			}
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			if _, err := conn.Write(wire); err != nil {
+				return err
+			}
+			n, err := conn.Read(buf)
+			if err != nil {
+				return err
+			}
+			_, err = readReply(buf[:n])
+			return err
+		}
+	}
+	perQuery := func(one []func() error) (own, server float64) {
+		var wg sync.WaitGroup
+		var failed atomic.Int64
+		own0, srv0 := cpuTime(t, "self"), cpuTime(t, unbound)
+		for _, f := range one {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range total / workers {
+					if f() != nil {
+						failed.Add(1)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		own1, srv1 := cpuTime(t, "self"), cpuTime(t, unbound)
+		if n := failed.Load(); n*1000 >= total {
+			t.Fatalf("%d of %d queries failed", n, total)
+		}
+		return float64((own1 - own0).Microseconds()) / total, float64((srv1 - srv0).Microseconds()) / total
+	}
+	var newOnes, keptOnes []func() error
+	for range workers {
+		newOnes = append(newOnes, func() error {
+			_, err := fresh.Exchange(context.Background(), query("www.load.test"))
+			return err
+		})
+		keptOnes = append(keptOnes, kept())
+	}
+	var f, fs, k, ks []float64
+	for range rounds {
+		a, b := perQuery(newOnes)
+		c, d := perQuery(keptOnes)
+		f, fs, k, ks = append(f, a), append(fs, b), append(k, c), append(ks, d)
+	}
+	median := func(v []float64) float64 {
+		slices.Sort(v)
+		return v[len(v)/2]
+	}
+	fn, kn := median(f), median(k)
+	fmt.Printf("LOADCPU kind=plain queries=%d new_socket_us=%.1f kept_socket_us=%.1f unbound_us_new=%.1f unbound_us_kept=%.1f cores_saved_at_20000=%.2f cpus=%d\n",
+		total, fn, kn, median(fs), median(ks), (fn-kn)*20000/1e6, runtime.NumCPU())
 }

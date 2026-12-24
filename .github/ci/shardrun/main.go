@@ -155,6 +155,8 @@ func labBuild(dir string) bool {
 //   - TestVMLab of internal/vmlab (P6 O15) judges the logs of a vmlab run on KVM machines with no route out. It
 //     runs only in the vmlab job (CTRLZ_VMLAB=1, with its log directory); in a shard it skips. The pure judge
 //     tests of the package never skip, so this is the only skip accepted there.
+//   - TestAdoptLab of internal/adoptlab judges the logs of scripts/adoptlab/run.sh, which only adopt.yml makes (CTRLZ_ADOPTLAB=1).
+//     The tests of the judge itself never skip.
 //   - TestAcceptedCorpusPassesXrayRunTest of internal/xraycorpus needs a real Xray binary (CTRLZ_XRAY_BIN), which a
 //     shard does not fetch. It runs in the job "xray corpus" with the pinned release, which does not go through this
 //     runner and fails on its skip. Only that test, with the reason it prints when the variable is empty.
@@ -173,6 +175,7 @@ func expectedSkips() []skipRule {
 		{pkgs: []string{"internal/installtest"}, tests: []string{"TestInstallInContainer"}, unless: "CTRLZ_INSTALL_TEST=1"},
 		{pkgs: []string{"internal/clientdistro"}, tests: []string{"TestLinuxScriptOnADistribution", "TestInstallCheckOnADistribution"}, unless: "CTRLZ_DISTRO_TEST=1"},
 		{pkgs: []string{"internal/vmlab"}, tests: []string{"TestVMLab"}, unless: "CTRLZ_VMLAB=1"},
+		{pkgs: []string{"internal/adoptlab"}, tests: []string{"TestAdoptLab"}, unless: "CTRLZ_ADOPTLAB=1"},
 		{pkgs: []string{"internal/xraycorpus"}, reason: "CTRLZ_XRAY_BIN names no Xray binary", cases: []string{"TestAcceptedCorpusPassesXrayRunTest"}},
 		{pkgs: []string{"internal/policy"}, build: "release", reason: "a lab case, and this is not a lab build", cases: pairLabCases("TestGoldenVectors")},
 		{pkgs: []string{"internal/dns"}, build: "release", reason: "a lab case, and this is not a lab build", cases: pairLabCases("TestGoldenVectorsThroughTheGlue")},

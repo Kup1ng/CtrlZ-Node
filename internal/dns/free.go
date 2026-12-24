@@ -239,6 +239,11 @@ func (f *FreeServer) Serve(ctx context.Context, req *listen.Request, q FreeQuery
 	// The lookup says itself whether it was turned away by a full pool: a flag of this
 	// call, not a count of the node (p4n-W9-r1-3).
 	var turnedAway refusalTrack
+	if unvalidated {
+		// The pools of the upstreams share out their streams by the class of the
+		// source, as the miss cap does.
+		ctx = freelimit.WithUnverified(ctx)
+	}
 	fin := f.postDefault(ctx, req, q, &turnedAway)
 	// A miss can wait up to the fetch deadline, and the gate was read before it. Free
 	// DNS must stop within seconds of the admin's switch and while the agent cannot be
@@ -339,8 +344,21 @@ type trackedResolver struct {
 
 func (r trackedResolver) Lookup(ctx context.Context, n names.Name, qtype uint16, p sharedpolicy.ResolveParams) (*sharedpolicy.TrueAnswer, error) {
 	a, err := r.Resolver.Lookup(ctx, n, qtype, p)
-	if err == nil && a != nil && a.Failed && a.RCode == sharedpolicy.RCodeRefused {
+	if err == nil && refusedByPool(a) && !freelimit.Unverified(ctx) {
+		// Every miss of a name shares one fetch, which has the class of the miss that
+		// started it, so a proven source can join a spoofable one's and be handed its
+		// refusal. Asked again it starts a fetch of its own class, and is refused only
+		// for its own.
+		a, err = r.Resolver.Lookup(ctx, n, qtype, p)
+	}
+	if err == nil && refusedByPool(a) {
 		r.t.seen.Store(true)
 	}
 	return a, err
+}
+
+// refusedByPool says whether a lookup was turned away by a full free pool
+// (policy.Resolver.Refusal).
+func refusedByPool(a *sharedpolicy.TrueAnswer) bool {
+	return a != nil && a.Failed && a.RCode == sharedpolicy.RCodeRefused
 }
