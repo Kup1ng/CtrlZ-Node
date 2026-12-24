@@ -29,7 +29,7 @@ func TestAgentSharesTheUnitsWords(t *testing.T) {
 			t.Errorf("%s must be a transient refusal for the agent", w)
 		}
 	}
-	for _, w := range []string{ErrBadRequest, ErrNoInstall, ErrNotAbove, ErrBelowFloor, ErrFailedBefore, ErrVerify, ErrApply, ErrUnitFailed, ErrNotServing, ErrAgent, ErrSOA} {
+	for _, w := range []string{ErrBadRequest, ErrNoInstall, ErrNotAbove, ErrBelowFloor, ErrFailedBefore, ErrVerify, ErrApply, ErrUnitFailed, ErrNotServing, ErrAgent, ErrSOA, ErrPolicy} {
 		if nodeupgrade.Transient(w) {
 			t.Errorf("%s must not be retried by the agent on its own", w)
 		}

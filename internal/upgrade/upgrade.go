@@ -66,6 +66,19 @@ type ExecRunner struct{}
 // a cancelled context sends it, before it is killed.
 const killDelay = 10 * time.Minute
 
+// readOnlyWaitDelay is how long the pipes of a killed read-only command are waited for.
+const readOnlyWaitDelay = 5 * time.Second
+
+type readOnlyKey struct{}
+
+// readOnly marks a command that changes nothing and so has nothing to clean up: it is killed
+// when its context ends. TERM would not do for a child that runs as the agent's user, which
+// the agent can stop: a stopped process keeps the TERM pending, and this run would hold the
+// node's upgrade lock for killDelay.
+func readOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, readOnlyKey{}, true)
+}
+
 // Run implements Runner.
 func (ExecRunner) Run(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) error {
 	c := exec.CommandContext(ctx, name, args...)
@@ -74,6 +87,10 @@ func (ExecRunner) Run(ctx context.Context, stdout, stderr io.Writer, name string
 	// stopped from its exit trap, and a SIGKILL would skip that (p4n-W5c-r6-2).
 	c.Cancel = func() error { return c.Process.Signal(syscall.SIGTERM) }
 	c.WaitDelay = killDelay
+	if ctx.Value(readOnlyKey{}) != nil {
+		c.Cancel = func() error { return c.Process.Kill() }
+		c.WaitDelay = readOnlyWaitDelay
+	}
 	c.Stdout, c.Stderr = stdout, stderr
 	c.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C"}
 	return c.Run()
@@ -100,10 +117,13 @@ type Env struct {
 	// moved forward through the envelopes in it by `ctrlz-verify root` (p6-ops 4.2 step 4). Empty
 	// leaves the step out.
 	ChainDir string
-	Runner   Runner
-	Geteuid  func() int
-	Stdout   io.Writer
-	Stderr   io.Writer
+	// CheckPolicy is the installed node binary. A staged build is asked whether it can read
+	// the node's policy before it is installed (policy.go); empty leaves the question out.
+	CheckPolicy string
+	Runner      Runner
+	Geteuid     func() int
+	Stdout      io.Writer
+	Stderr      io.Writer
 
 	// writeNote replaces the write of the note of a run. Only a test sets it: the failure that matters
 	// (the rename happened and the sync of the directory did not) cannot be made on a real disk.
@@ -114,7 +134,7 @@ type Env struct {
 func Default() Env {
 	return Env{
 		Bundles: DefaultBundles, VersionFile: DefaultVersion, RootJSON: DefaultRoot, Verify: DefaultVerify,
-		StageParent: DefaultStage, ChainDir: DefaultChain, Runner: ExecRunner{}, Geteuid: os.Geteuid, Stdout: os.Stdout, Stderr: os.Stderr,
+		StageParent: DefaultStage, ChainDir: DefaultChain, CheckPolicy: DefaultNodeBin, Runner: ExecRunner{}, Geteuid: os.Geteuid, Stdout: os.Stdout, Stderr: os.Stderr,
 		LockFile: DefaultKeep + "/node.lock", ResultFile: DefaultResult, InflightFile: DefaultInflight,
 	}
 }
@@ -227,6 +247,10 @@ func (e Env) install(ctx context.Context, v, floor uint64) error {
 	}
 	flags = append(flags, "--version", strconv.FormatUint(v, 10))
 	if _, err := e.stageBundle(ctx, src, stage, flags); err != nil {
+		return err
+	}
+	// Before apply.sh: nothing of the host has changed yet, and the old build still serves.
+	if err := e.checkPolicy(ctx, stage); err != nil {
 		return err
 	}
 	apply := filepath.Join(stage, "packaging", "install", "apply.sh")

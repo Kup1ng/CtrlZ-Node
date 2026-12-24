@@ -2,6 +2,7 @@ package grant
 
 import (
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 )
@@ -533,5 +534,170 @@ func TestNodeShareBesideFullExitIsCountedAsNode(t *testing.T) {
 	}
 	if counts["node_open"] != 1 || counts["exit_open"] != 0 {
 		t.Fatalf("counters: %v", counts)
+	}
+}
+
+// A location that is down makes every account that uses it offer once a minute. Those offers
+// (Later) must not take the places or the sending rate of another tenant's Grant for a location
+// that works. It fails when a Later item finds a place in a queue that is half full, and when one
+// is sent while an ordinary forward waits.
+func TestLaterForwardsGiveWayToOtherAccounts(t *testing.T) {
+	lim := DefaultLimits()
+	lim.ForwardQueue = 64
+	q := NewFwdQueue(lim)
+	accepted := 0
+	for i := byte(1); i <= 200; i++ {
+		if q.Offer(&FwdItem{ID: [16]byte{1, i}, Account: ep(i), Ask: true, Later: true}) {
+			accepted++
+		}
+	}
+	if accepted != 32 {
+		t.Fatalf("%d asks of many accounts found a place in a queue of 64", accepted)
+	}
+	renewal := &FwdItem{ID: [16]byte{2, 1}, Account: ep(250)}
+	first := &FwdItem{ID: [16]byte{2, 2}, Account: ep(251), New: true}
+	if !q.Offer(renewal) || !q.Offer(first) {
+		t.Fatal("asks left no place for another account's Grant")
+	}
+	now := time.Now()
+	var order []byte
+	for range 4 {
+		it, ok := q.Next(now)
+		if !ok {
+			t.Fatal("the queue stopped")
+		}
+		order = append(order, it.Account[0])
+	}
+	if want := []byte{250, 251, 1, 2}; !slices.Equal(order, want) {
+		t.Fatalf("order %v, want %v", order, want)
+	}
+	if queued, pending := q.Len(); queued != 30 || pending != 4 {
+		t.Fatalf("%d queued, %d pending", queued, pending)
+	}
+}
+
+// A connection that got our page for a down location (6.5) is a block page to the caps and the
+// proxy, but its holders and its entry are those of a Redirect. It fails when JudgeConns looks for
+// the block page among the live entries (with `more` the connection then ends although an older
+// holder of the Redirect lives), when the holders are judged as a page's, and when the tag forgets
+// which kind of page it is.
+func TestADownPageIsKeptByALiveHolderOfItsRedirect(t *testing.T) {
+	c := newClock()
+	cs, _ := newConns(c, nil)
+	tb := tbl(c)
+	put(tb, 1, outL1, false)
+	put(tb, 9, outL1, true) // another tenant, not recorded with the connection
+	h := hit(nameX, srcA, outL1, holder(2, 2))
+	h.More = true
+	h.Out.Kind, h.Down = KindBlockPage, true // what downVerdict admits
+	cn, _, why := cs.Admit(1, srcA, h, nil, "")
+	if why != "" {
+		t.Fatal(why)
+	}
+	recorded := func(_ []byte, _ netip.Addr, out Outcome, h *Holder) bool {
+		if out.Kind != KindRedirect {
+			t.Errorf("a holder of a Redirect judged as kind %d", out.Kind)
+		}
+		return h.Endpoint == ep(2)
+	}
+	restarted, _ := newConns(c, nil)
+	restarted.Rebuild([]OpenItem{{ID: 1, Source: srcA, Tag: cn.Tag(1024)}})
+	for label, conns := range map[string]*Conns{"admitted": cs, "rebuilt from its tag": restarted} {
+		if got := conns.JudgeConns(recorded, tb.Live); len(got) != 0 {
+			t.Errorf("%s: a live holder of its Redirect keeps the page: %v", label, got)
+		}
+		if k1, k2 := conns.Open(); k1 != 0 || k2 != 1 {
+			t.Errorf("%s: a down page counts as a page: %d %d", label, k1, k2)
+		}
+	}
+	none := func([]byte, netip.Addr) (Outcome, bool) { return Outcome{}, false }
+	if got := cs.JudgeConns(recorded, none); len(got) != 1 {
+		t.Fatalf("no live holder: %v", got)
+	}
+}
+
+// 4.5: the classes and the new-before-old rule must not let a newer forward of a holder leave
+// before an older one, since the receiver takes the later arrival for the newer decision. It
+// fails when both stay queued, when the replaced forward's waiter is forgotten, when a
+// replacement loses the urgency of the one it replaces, and when another tenant's forward for
+// the same name and source is taken for the same holder.
+func TestAForwardTakesThePlaceOfAnOlderOneOfItsHolder(t *testing.T) {
+	now := time.Now()
+	mk := func(id, acct, e byte) *FwdItem {
+		return &FwdItem{ID: ep(id), Account: ep(acct), Endpoint: ep(e), Name: nameX, Src: srcA, Done: make(chan struct{})}
+	}
+	drain := func(q *FwdQueue) (ids []byte, items []*FwdItem) {
+		for {
+			it, ok := q.Next(now)
+			if !ok {
+				return ids, items
+			}
+			ids, items = append(ids, it.ID[0]), append(items, it)
+		}
+	}
+
+	// An ask that gives way, then the holder's new outcome: only the second leaves.
+	q := NewFwdQueue(DefaultLimits())
+	ask := mk(1, 1, 1)
+	ask.Ask, ask.Later = true, true
+	other := mk(2, 2, 2) // another tenant's holder of the same name and source
+	other.Later = true
+	newer := mk(3, 1, 1)
+	newer.New = true
+	for _, it := range []*FwdItem{ask, other, newer} {
+		if !q.Offer(it) {
+			t.Fatal("setup")
+		}
+	}
+	ids, items := drain(q)
+	if !slices.Equal(ids, []byte{3, 2}) {
+		t.Fatalf("sent %v, want the newer forward and the other tenant's", ids)
+	}
+	if got := items[0].Replaced; len(got) != 1 || got[0] != ask.Done {
+		t.Fatalf("the waiter of the replaced forward is lost: %d", len(got))
+	}
+
+	// A plain forward replaced by an ask stays a plain forward in the first class, in a queue
+	// with no room for another item.
+	lim := DefaultLimits()
+	lim.ForwardQueue = 2
+	q = NewFwdQueue(lim)
+	plain := mk(1, 1, 1)
+	later := mk(2, 2, 2)
+	later.Later = true
+	if !q.Offer(later) || !q.Offer(plain) {
+		t.Fatal("setup")
+	}
+	again := mk(3, 1, 1)
+	again.Ask, again.Later = true, true
+	if !q.Offer(again) {
+		t.Fatal("a replacement needs no new place")
+	}
+	if queued, _ := q.Len(); queued != 2 {
+		t.Fatalf("%d queued", queued)
+	}
+	if again.Ask || again.Later {
+		t.Fatalf("the replacement lost the urgency of the forward: ask %v later %v", again.Ask, again.Later)
+	}
+	if ids, _ := drain(q); !slices.Equal(ids, []byte{3, 2}) {
+		t.Fatalf("sent %v", ids)
+	}
+
+	// The same class and lane: the place in line is kept. An account that leaves a ring in
+	// the middle of a round does not make another lose its turn.
+	q = NewFwdQueue(DefaultLimits())
+	for _, it := range []*FwdItem{mk(1, 1, 1), mk(2, 1, 2), mk(3, 2, 3), mk(4, 3, 4)} {
+		it.Later = true
+		q.Offer(it)
+	}
+	if it, ok := q.Next(now); !ok || it.ID != ep(1) {
+		t.Fatal("setup")
+	}
+	up := mk(5, 1, 2) // the last of account 1, moved to the first class
+	up.New = true
+	q.Offer(up)
+	q.Offer(&FwdItem{ID: ep(6), Account: ep(3), Endpoint: ep(4), Name: nameX, Src: srcA, Later: true})
+	if ids, _ := drain(q); !slices.Equal(ids, []byte{5, 3, 6}) {
+		t.Fatalf("sent %v, want 5 3 6", ids)
 	}
 }

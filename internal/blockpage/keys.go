@@ -49,17 +49,24 @@ type keyring struct {
 	epoch     [8]byte
 	haveEpoch bool
 	waiters   map[[16]byte]chan struct{}
-	lastAsk   map[[16]byte]time.Time
-	// ask sends need_key; it reports false when the agent is not connected.
-	ask func(endpoint, account []byte) bool
+	lastAsk   map[[16]byte]asked
+	// ask sends need_key; it reports false when the agent is not connected. soft says only a
+	// down page wants the key (p4b-proxy 6.5 item 9).
+	ask func(endpoint, account []byte, soft bool) bool
 	// onPurge runs when the epoch changes, to drop the leaves.
 	onPurge func()
 	now     func() time.Time
 }
 
-func newKeyring(ask func(endpoint, account []byte) bool, onPurge func(), now func() time.Time) *keyring {
+// asked is the last need_key of an account that is still inside the pause.
+type asked struct {
+	at   time.Time
+	soft bool
+}
+
+func newKeyring(ask func(endpoint, account []byte, soft bool) bool, onPurge func(), now func() time.Time) *keyring {
 	return &keyring{keys: lru.New[[16]byte, *held](MaxKeys), waiters: map[[16]byte]chan struct{}{},
-		lastAsk: map[[16]byte]time.Time{}, ask: ask, onPurge: onPurge, now: now}
+		lastAsk: map[[16]byte]asked{}, ask: ask, onPurge: onPurge, now: now}
 }
 
 // setEpoch takes the agent's epoch. A change drops every key and leaf: all of them
@@ -154,8 +161,15 @@ func parseHeld(i *sock.Intermediate) (*held, error) {
 
 // get returns a usable key for the account, asking the agent when there is none
 // and waiting at most KeyWait. A key with a third of its life left is used and
-// asked for again in the background of this call.
-func (k *keyring) get(ctx context.Context, endpoint, account []byte) (*held, error) {
+// asked for again in the background of this call. soft marks the ask of a down
+// page, which must not count as a missing key (p4b-proxy 6.5 item 9).
+//
+// A soft need does not wait for an ask that has already had KeyWait to be answered.
+// An account with no root is never answered, and every connection to a down site of
+// such an account would hold its place under the node's shared caps for KeyWait only
+// to be closed in the handshake anyway. A counted need still waits: its account has
+// a root.
+func (k *keyring) get(ctx context.Context, endpoint, account []byte, soft bool) (*held, error) {
 	var acct [16]byte
 	copy(acct[:], account)
 	timer := time.NewTimer(KeyWait)
@@ -169,12 +183,18 @@ func (k *keyring) get(ctx context.Context, endpoint, account []byte) (*held, err
 		}
 		h, ok := k.keys.Get(acct)
 		if ok && h.epoch == k.epoch && h.valid(now) {
-			refresh := h.ending(now) && k.askDueLocked(acct, now)
+			refresh := h.ending(now) && k.askDueLocked(acct, now, soft)
 			k.mu.Unlock()
 			if refresh {
-				k.askNow(endpoint, account, acct)
+				k.askNow(endpoint, account, acct, soft)
 			}
 			return h, nil
+		}
+		due := k.askDueLocked(acct, now, soft)
+		// Not due means an ask is inside its pause, so lastAsk holds it.
+		if soft && !due && now.Sub(k.lastAsk[acct].at) >= KeyWait {
+			k.mu.Unlock()
+			return nil, ErrNoKey
 		}
 		ch := k.waiters[acct]
 		if ch == nil {
@@ -184,9 +204,8 @@ func (k *keyring) get(ctx context.Context, endpoint, account []byte) (*held, err
 			ch = make(chan struct{})
 			k.waiters[acct] = ch
 		}
-		due := k.askDueLocked(acct, now)
 		k.mu.Unlock()
-		if due && !k.askNow(endpoint, account, acct) {
+		if due && !k.askNow(endpoint, account, acct, soft) {
 			return nil, ErrNoKey
 		}
 		select {
@@ -203,8 +222,8 @@ func (k *keyring) get(ctx context.Context, endpoint, account []byte) (*held, err
 // askNow sends the need_key that askDueLocked admitted. An ask that was not sent
 // (the agent link is down) must not start the pause: the agent may be back in a
 // moment, and the next handshake should be able to ask then.
-func (k *keyring) askNow(endpoint, account []byte, acct [16]byte) bool {
-	if k.ask(endpoint, account) {
+func (k *keyring) askNow(endpoint, account []byte, acct [16]byte, soft bool) bool {
+	if k.ask(endpoint, account, soft) {
 		return true
 	}
 	k.mu.Lock()
@@ -213,14 +232,17 @@ func (k *keyring) askNow(endpoint, account []byte, acct [16]byte) bool {
 	return false
 }
 
-// askDueLocked says whether a need_key may go out now, and marks it sent.
-func (k *keyring) askDueLocked(acct [16]byte, now time.Time) bool {
-	if t, ok := k.lastAsk[acct]; ok && now.Sub(t) < AskEvery {
+// askDueLocked says whether a need_key may go out now, and marks it sent. A need that
+// counts goes out even inside the pause of a soft one: the agent starts its clock
+// only from a need that is not soft, so a down page must not swallow the ask of a
+// Branded page of the same account.
+func (k *keyring) askDueLocked(acct [16]byte, now time.Time, soft bool) bool {
+	if a, ok := k.lastAsk[acct]; ok && now.Sub(a.at) < AskEvery && (soft || !a.soft) {
 		return false
 	}
 	if len(k.lastAsk) >= MaxKeys {
-		k.lastAsk = map[[16]byte]time.Time{}
+		k.lastAsk = map[[16]byte]asked{}
 	}
-	k.lastAsk[acct] = now
+	k.lastAsk[acct] = asked{at: now, soft: soft}
 	return true
 }

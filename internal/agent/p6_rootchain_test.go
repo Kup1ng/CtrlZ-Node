@@ -248,14 +248,15 @@ func TestHeartbeatCarriesTheHostFields(t *testing.T) {
 }
 
 // The host filter fault (7.5) follows the host's ruleset: raised while a table that is not the
-// agent's drops at a hook, lifted when the rule goes, and left alone while nft cannot be asked.
+// agent's drops at a hook, lifted when the rule goes, left alone while nft cannot be asked for a
+// moment, and raised when it cannot be asked at all.
 func TestHostFilterFaultFollowsTheRuleset(t *testing.T) {
 	l := systemLab(t)
 	l.cfg.FilterEvery = 50 * time.Millisecond
 	var mode atomic.Int32 // 0 no answer, 1 a filter, 2 a clean ruleset
 	inner := l.runner.Reply
 	l.runner.Reply = func(c fake.Call) ([]byte, error) {
-		if c.Name == "nft" && len(c.Args) == 3 && c.Args[0] == "-j" {
+		if c.String() == "nft -j -t list ruleset" {
 			switch mode.Load() {
 			case 1:
 				return []byte(`{"nftables":[{"chain":{"family":"ip","table":"filter","name":"INPUT","type":"filter","hook":"input","prio":0,"policy":"drop"}}]}`), nil
@@ -269,10 +270,10 @@ func TestHostFilterFaultFollowsTheRuleset(t *testing.T) {
 	l.start()
 	s := l.session()
 	_ = s.Send(serverTime())
-	time.Sleep(300 * time.Millisecond)
-	if hasFault(lastHB(s), hubv1.NodeFault_NODE_FAULT_HOST_FILTER) {
-		t.Fatal("host_filter with no answer from nft")
-	}
+	// nft has not answered since the start: after a few rounds that is a check that does not run.
+	eventually(t, "host_filter raised for a ruleset that is never read", func() bool { return hasFault(lastHB(s), hubv1.NodeFault_NODE_FAULT_HOST_FILTER) })
+	mode.Store(2) // only the agent's own table drops
+	eventually(t, "host_filter lifted", func() bool { return !hasFault(lastHB(s), hubv1.NodeFault_NODE_FAULT_HOST_FILTER) })
 	mode.Store(1)
 	eventually(t, "host_filter raised", func() bool { return hasFault(lastHB(s), hubv1.NodeFault_NODE_FAULT_HOST_FILTER) })
 	mode.Store(0)
@@ -280,8 +281,8 @@ func TestHostFilterFaultFollowsTheRuleset(t *testing.T) {
 	if !hasFault(lastHB(s), hubv1.NodeFault_NODE_FAULT_HOST_FILTER) {
 		t.Error("an nft that could not be asked lifted the fault")
 	}
-	mode.Store(2) // only the agent's own table drops
-	eventually(t, "host_filter lifted", func() bool { return !hasFault(lastHB(s), hubv1.NodeFault_NODE_FAULT_HOST_FILTER) })
+	mode.Store(2)
+	eventually(t, "host_filter lifted again", func() bool { return !hasFault(lastHB(s), hubv1.NodeFault_NODE_FAULT_HOST_FILTER) })
 }
 
 // The upgrade commands refuse on a node that serves, by this file (7.3): 1 while a table the

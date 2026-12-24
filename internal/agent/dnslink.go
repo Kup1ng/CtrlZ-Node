@@ -152,6 +152,7 @@ func (a *Agent) loadRevocations() {
 	}
 	var list sock.Revocations
 	if json.Unmarshal(b, &list) != nil {
+		a.al.Alert(alert.Alert{Code: alert.StateDamaged, Detail: "the stored revocations could not be read"})
 		return
 	}
 	// The node clock is not trusted until the first ServerTime (8a.4 Clock), and a
@@ -423,6 +424,9 @@ func (a *Agent) sweepLoop(ctx context.Context) {
 func (a *Agent) sockHandlers() sock.Handlers {
 	return sock.Handlers{
 		ImageAck: func(name string) {
+			// dns serves from this image: the files only older images name may go, a grace
+			// later (p4-nodes 7.2a). It takes no lock that an Apply holds.
+			a.app.ImageAcked(name)
 			a.imageAcked.Store(&name)
 			a.markImageServed()
 			if seq, _, ok := image.ParseDirName(name); ok {
@@ -462,6 +466,8 @@ func (a *Agent) sockHandlers() sock.Handlers {
 			a.dnsStats.Store(&statsAt{s: s, at: a.now()})
 			a.noteFreeBind(s.FreeBindFailed)
 			a.act.NoteDNSDrops(s.ActivityDropped)
+			// An Endpoint dns found cut is told at once and repaired at once.
+			a.onDNSCuts(s)
 		},
 		Outbound: func(b []byte) {
 			if len(b) == 0 || len(b) > 64<<10 {
@@ -497,6 +503,9 @@ func (a *Agent) sockHandlers() sock.Handlers {
 				a.noteFreeBind(false)
 				// A dns that comes back has acknowledged nothing yet.
 				a.catAcked.Store(0)
+				// A dns that is gone serves nothing: its list of cut Endpoints goes with it.
+				a.cuts.setDNS(sock.Stats{})
+				a.tellCuts()
 			}
 			a.pokeTable()
 		},

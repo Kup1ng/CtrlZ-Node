@@ -28,7 +28,7 @@ var scenarios = []string{
 	"happy", "os-release", "wrong-root", "wrong-verify", "wrong-script", "outside-grant", "one-signature",
 	"file-tampered", "file-not-listed", "lab-root-in-production", "old-unbound", "group-drift",
 	"token-arguments", "bad-addresses", "upgrade", "upgrade-tampered", "timesyncd", "planted-links", "agent-running", "account-drift", "oversized", "host-quirks", "upgrade-failure", "newer-package", "unbound-restart", "apt-purge", "apt-partial", "apply-debs", "resolver", "host-downloads",
-	"unit-upgrade", "unit-refusals", "unit-rollback", "unit-verdicts", "unit-manual-rollback", "unit-resume",
+	"unit-upgrade", "unit-refusals", "unit-rollback", "unit-verdicts", "unit-manual-rollback", "unit-resume", "unit-policy",
 }
 
 func repoRoot(t *testing.T) string {
@@ -95,6 +95,8 @@ func TestInstallInContainer(t *testing.T) {
 	goBuild(t, root, filepath.Join(bin, "verify-prod"), "", "./cmd/ctrlz-verify")
 	goBuild(t, root, filepath.Join(bin, "bundle-lab"), "ctrlz_lab", "./cmd/ctrlz-bundle")
 	goBuild(t, root, filepath.Join(bin, "upgradeshim"), "ctrlz_lab", "./internal/installtest/upgradeshim")
+	// The real node binary, for the policy check that leaves root (the bundles hold a fake one).
+	goBuild(t, root, filepath.Join(bin, "ctrlz-node"), "", "./cmd/ctrlz-node")
 	copyDir(t, filepath.Join(root, "packaging"), filepath.Join(work, "packaging"))
 	copyDir(t, filepath.Join(root, "internal", "installtest", "sh"), filepath.Join(work, "sh"))
 	copyDir(t, filepath.Join(root, "internal", "labroot", "testdata"), filepath.Join(work, "lab"))

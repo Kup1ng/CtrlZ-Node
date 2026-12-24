@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"strings"
 	"sync"
+
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sysx"
 )
 
 // Call is one command the fake saw.
@@ -27,8 +29,16 @@ type Runner struct {
 	Reply func(c Call) ([]byte, error)
 }
 
+var _ sysx.LimitRunner = (*Runner)(nil)
+
 // Run implements sysx.Runner.
-func (r *Runner) Run(_ context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+func (r *Runner) Run(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+	return r.RunLimit(ctx, sysx.MaxOutput, stdin, name, args...)
+}
+
+// RunLimit implements sysx.LimitRunner. It holds a reply to the bound as the real runner
+// holds a command's output, so a test with a long reply meets the refusal a host would.
+func (r *Runner) RunLimit(_ context.Context, limit int, stdin []byte, name string, args ...string) ([]byte, error) {
 	c := Call{Name: name, Args: append([]string(nil), args...), Stdin: append([]byte(nil), stdin...)}
 	r.mu.Lock()
 	r.calls = append(r.calls, c)
@@ -37,7 +47,11 @@ func (r *Runner) Run(_ context.Context, stdin []byte, name string, args ...strin
 	if reply == nil {
 		return nil, nil
 	}
-	return reply(c)
+	out, err := reply(c)
+	if err == nil && len(out) > limit {
+		return out[:limit], sysx.ErrOutputTooLong
+	}
+	return out, err
 }
 
 // Calls returns a copy of the commands seen so far.

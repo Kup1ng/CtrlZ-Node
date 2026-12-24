@@ -33,7 +33,7 @@ const (
 	UpstreamLoop        = "upstream_loop"         // an upstream of the NodeConfig is a node's own address (SC 5.2a, Loops)
 	QuarantineTwoNodes  = "quarantine"            // an entry was refused and reported
 	PushRefused         = "push_refused"          // a pushed table was refused
-	StateDamaged        = "state_damaged"         // the applied state had to be repaired at start
+	StateDamaged        = "state_damaged"         // something on disk was lost, damaged or had to be repaired at start
 	ConfigFallback      = "config_fallback"       // the node serves from a previous or no NodeConfig
 	FreeBindFailed      = "free_bind_failed"      // dns could not open the FREE_IP listeners; DNS_IP keeps serving (SC 5.2b)
 	UnboundUnwanted     = "unbound_unwanted"      // the unwanted.replies counter of the identified Unbound rose
@@ -51,6 +51,11 @@ const (
 	SpoolFull           = "spool_full"            // the analytics spool is over its cap: the oldest files were deleted (p5-analytics 4.5)
 	SpoolBadFile        = "spool_bad_file"        // dns wrote a spool file that the agent refused and moved to bad/ (p5-analytics 4.5)
 	SpoolOff            = "spool_off"             // the analytics spool could not be opened: analytics files are not sent until the next start (p5-analytics 4.5)
+	SpoolStuck          = "spool_stuck"           // a directory in the spool that the agent cannot remove: only root can (p5-analytics 4.5)
+	StateDiskShort      = "state_disk_short"      // the state disk is short of room and the listed spool does not account for it: ctrlz-dns is restarted to free files it may hold deleted (p5-analytics 4.7)
+	HostFilterUnread    = "host_filter_unread"    // the host's ruleset could not be read for several rounds: the fault host_filter stands for it (p6-ops 7.5)
+	RunShort            = "run_short"             // /run is short of room: ctrlz-dns, which can write there, is restarted (p5-analytics 4.7)
+	SpoolOverrun        = "spool_overrun"         // ctrlz-dns makes spool files as fast as the agent removes them: it is restarted (p5-analytics 4.7)
 	CatalogDisk         = "catalog_disk"          // less than 2 GiB free: the catalogue is not fetched (p6-catalog 11.3)
 	CatalogFetch        = "catalog_fetch"         // a catalogue table could not be fetched or its reference written
 	CatalogRefused      = "catalog_refused"       // the agent set a catalogue set aside: bytes that hash right and do not open
@@ -59,6 +64,7 @@ const (
 	RootStaleIsolated   = "root_stale_isolated"   // the local root zone runs with its signature dates ignored, since no live root answers (p6-ops 8.3)
 	RootRefused         = "root_refused"          // an envelope of NodeConfig.root_chain was refused (p6-ops 4.2)
 	BundleFailed        = "bundle_failed"         // a signed bundle the hub wants could not be fetched or did not verify (p6-ops 7.2)
+	EndpointCut         = "endpoint_cut"          // the DNS of Endpoints whose policy cannot be read is cut (p4-nodes 7.6a); cleared when none is
 
 	// The three below have codes of their own: Log writes one line a minute for a code, so a
 	// line about one of them must not be what drops the line about a refused arrival.

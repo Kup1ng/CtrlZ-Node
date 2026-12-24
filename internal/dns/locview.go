@@ -76,6 +76,15 @@ func newLocView(l *sock.Locations) *locView {
 	return v
 }
 
+// serves says the address is still one of the list and, if it is a config's, still of loc.
+func (v *locView) serves(socks string, loc uint16) bool {
+	if v == nil || !v.held[socks] {
+		return false
+	}
+	l, config := v.locOf[socks]
+	return !config || l == uint32(loc)
+}
+
 // usable is false while the nftables guard is off: with it every location counts as
 // unavailable (5.5).
 func (v *locView) usable() bool { return v != nil && v.guard }

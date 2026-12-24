@@ -38,6 +38,7 @@ func validLink() map[string]*sock.LinkMsg {
 			Targets: []sock.Target{{Socks: "127.0.0.20:20001", Host: "www.example.com", Port: 443}, {Socks: "127.0.0.20:20002", Host: "93.184.216.34", Port: 80}}}},
 		"verdict2":  {Type: sock.TLinkVerdict, Verdict: &sock.LinkVerdict{ID: 3, Kind: sock.VerdictBlock, Endpoint: b(16, 1), Account: b(16, 2), PageHash: b(32, 3)}},
 		"verdict0":  {Type: sock.TLinkVerdict, Verdict: &sock.LinkVerdict{ID: 3}},
+		"down":      {Type: sock.TLinkVerdict, Verdict: &sock.LinkVerdict{ID: 3, Kind: sock.VerdictBlock, Endpoint: b(16, 1), Account: b(16, 2), Down: true}},
 		"moved":     {Type: sock.TLinkMoved, Moved: &sock.LinkMoved{ID: 3, Socks: "127.0.0.20:20002", Left: &sock.Left{Socks: "127.0.0.20:20001", StartMS: 5000}}},
 		"end_ids":   {Type: sock.TLinkEnd, End: &sock.LinkEnd{IDs: []uint64{1, 2}}},
 		"end_sock":  {Type: sock.TLinkEnd, End: &sock.LinkEnd{Socks: []string{"127.0.0.20:20001"}}},
@@ -83,13 +84,19 @@ func TestLinkRefusesWhatItMust(t *testing.T) {
 		"verdict 1 socks name": `{"t":"verdict","verdict":{"id":1,"kind":1,"targets":[{"socks":"localhost:20001","host":"a.com","port":80}]}}`,
 		"verdict 2 no account": `{"t":"verdict","verdict":{"id":1,"kind":2,"endpoint":"AAAAAAAAAAAAAAAAAAAAAA=="}}`,
 		"verdict 0 with page":  `{"t":"verdict","verdict":{"id":1,"kind":0,"page_hash":"AA=="}}`,
-		"end both":             `{"t":"end","end":{"ids":[1],"socks":["127.0.0.20:20001"]}}`,
-		"end neither":          `{"t":"end","end":{}}`,
-		"closed nothing":       `{"t":"closed","closed":{}}`,
-		"moved start too old":  `{"t":"moved","moved":{"id":1,"socks":"127.0.0.20:20001","left":{"socks":"127.0.0.20:20002","start_ms":90000000}}}`,
-		"state reason":         `{"t":"state","state":{"listening":true,"open":1,"refused":[{"reason":"Has Space","n":1}]}}`,
-		"config zero":          `{"t":"config","config":{"bind_ip":"203.0.113.5"}}`,
-		"config bind name":     `{"t":"config","config":{"bind_ip":"example.com"}}`,
+		// A down page is ours alone and is a kind 2 verdict (p4b-proxy 6.5): with a target, with a
+		// tenant's page or on another kind it would send the connection somewhere else.
+		"down with a target":  `{"t":"verdict","verdict":{"id":1,"kind":2,"down":true,"endpoint":"AAAAAAAAAAAAAAAAAAAAAA==","account":"AAAAAAAAAAAAAAAAAAAAAA==","targets":[{"socks":"127.0.0.20:20001","host":"a.com","port":80}]}}`,
+		"down with a page":    `{"t":"verdict","verdict":{"id":1,"kind":2,"down":true,"endpoint":"AAAAAAAAAAAAAAAAAAAAAA==","account":"AAAAAAAAAAAAAAAAAAAAAA==","page_hash":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="}}`,
+		"down on a proxy one": `{"t":"verdict","verdict":{"id":1,"kind":1,"down":true,"targets":[{"socks":"127.0.0.20:20001","host":"a.com","port":80}]}}`,
+		"down on a none":      `{"t":"verdict","verdict":{"id":1,"kind":0,"down":true}}`,
+		"end both":            `{"t":"end","end":{"ids":[1],"socks":["127.0.0.20:20001"]}}`,
+		"end neither":         `{"t":"end","end":{}}`,
+		"closed nothing":      `{"t":"closed","closed":{}}`,
+		"moved start too old": `{"t":"moved","moved":{"id":1,"socks":"127.0.0.20:20001","left":{"socks":"127.0.0.20:20002","start_ms":90000000}}}`,
+		"state reason":        `{"t":"state","state":{"listening":true,"open":1,"refused":[{"reason":"Has Space","n":1}]}}`,
+		"config zero":         `{"t":"config","config":{"bind_ip":"203.0.113.5"}}`,
+		"config bind name":    `{"t":"config","config":{"bind_ip":"example.com"}}`,
 	}
 	for name, body := range bad {
 		if _, err := sock.LinkCodec.Read(bytes.NewReader(raw(body))); err == nil {
@@ -266,6 +273,7 @@ func TestServeFrameThenRawBytes(t *testing.T) {
 		"name space": `{"name":"a b","port":80,"endpoint":"AAAAAAAAAAAAAAAAAAAAAA==","account":"AAAAAAAAAAAAAAAAAAAAAA==","src":"CgAACQ=="}`,
 		"no source":  `{"name":"a.com","port":80,"endpoint":"AAAAAAAAAAAAAAAAAAAAAA==","account":"AAAAAAAAAAAAAAAAAAAAAA=="}`,
 		"page hash":  `{"name":"a.com","port":80,"endpoint":"AAAAAAAAAAAAAAAAAAAAAA==","account":"AAAAAAAAAAAAAAAAAAAAAA==","src":"CgAACQ==","page_hash":"AA=="}`,
+		"down page":  `{"name":"a.com","port":80,"endpoint":"AAAAAAAAAAAAAAAAAAAAAA==","account":"AAAAAAAAAAAAAAAAAAAAAA==","src":"CgAACQ==","down":true,"page_hash":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="}`,
 	} {
 		if _, err := sock.ServeCodec.Read(bytes.NewReader(raw(body))); err == nil {
 			t.Errorf("serve %s: accepted", name)
@@ -277,6 +285,7 @@ func TestBlockMessagesRoundTripAndRefuse(t *testing.T) {
 	ok := []*sock.BlockMsg{
 		{Type: sock.BlockNeedPage, NeedPage: &sock.NeedPage{Hash: b(32, 1)}},
 		{Type: sock.BlockNeedKey, NeedKey: &sock.NeedKey{Endpoint: b(16, 1), Account: b(16, 2)}},
+		{Type: sock.BlockNeedKey, NeedKey: &sock.NeedKey{Endpoint: b(16, 1), Account: b(16, 2), Soft: true}},
 		{Type: sock.BlockPage, Page: &sock.PageMsg{Hash: b(32, 1), Blob: b(sock.MaxPageBlob, 5)}},
 		{Type: sock.BlockPage, Page: &sock.PageMsg{Hash: b(32, 1)}},
 		{Type: sock.BlockEpoch, Epoch: &sock.EpochMsg{Epoch: b(8, 4)}},

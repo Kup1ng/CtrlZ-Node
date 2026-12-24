@@ -193,6 +193,14 @@ func renderConfig(b baseInput, r runRec) (pieces, error) {
 
 // finalRules is the allow list of a freedom outbound: it judges the address that
 // was dialled, after the name was resolved (7.4).
+//
+// The delay of the block rule is how many seconds Xray keeps a refused connection
+// open, reading and discarding, before it closes it. Left out it is a random 30 to
+// 90 s, which hides a server's rules from strangers who probe it. Our inbounds are
+// loopback only, and the SOCKS reply has already said success by then: the proxy
+// sees only silence, which on port 80 it never gives up on (5.2 step 6), so it would
+// hold the client's connection for all that time. 0 closes at once. A release that
+// does not know the key ignores it, since Xray's loader refuses no unknown key.
 func finalRules(blocked []netip.Prefix) []any {
 	cidrs := make([]string, 0, len(blocked))
 	seen := make(map[string]bool, len(blocked))
@@ -204,7 +212,7 @@ func finalRules(blocked []netip.Prefix) []any {
 		}
 	}
 	return []any{
-		map[string]any{"action": "block", "ip": cidrs},
+		map[string]any{"action": "block", "ip": cidrs, "delay": 0},
 		map[string]any{"action": "allow", "network": []string{"tcp"}},
 	}
 }

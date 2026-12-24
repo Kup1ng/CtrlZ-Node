@@ -21,7 +21,9 @@ import (
 )
 
 // MaxOutput bounds what a command may hand back. unbound-control and systemctl
-// print a few lines; more than this is a fault, not data to keep.
+// print a few lines; more than this is a fault, not data to keep. A call whose
+// answer grows with the host (the whole nftables ruleset) takes a bound of its
+// own through RunLimit, so that this one stays small for every other command.
 const MaxOutput = 1 << 20
 
 // DefaultTimeout is the longest a command may run when the caller's context has
@@ -43,14 +45,37 @@ type Files interface {
 	WriteFile(path string, data []byte, mode fs.FileMode) error
 }
 
-// ErrOutputTooLong is returned when a command printed more than MaxOutput.
+// LimitRunner is a Runner that can give one call an output bound other than
+// MaxOutput.
+type LimitRunner interface {
+	Runner
+	RunLimit(ctx context.Context, limit int, stdin []byte, name string, args ...string) ([]byte, error)
+}
+
+// RunLimit runs one command with limit as the bound of its output. A Runner that
+// cannot take a bound runs it under its own.
+func RunLimit(ctx context.Context, r Runner, limit int, stdin []byte, name string, args ...string) ([]byte, error) {
+	if l, ok := r.(LimitRunner); ok {
+		return l.RunLimit(ctx, limit, stdin, name, args...)
+	}
+	return r.Run(ctx, stdin, name, args...)
+}
+
+// ErrOutputTooLong is returned when a command printed more than its bound.
 var ErrOutputTooLong = errors.New("sysx: command output over the cap")
 
 // ExecRunner runs real commands.
 type ExecRunner struct{}
 
+var _ LimitRunner = ExecRunner{}
+
 // Run implements Runner.
-func (ExecRunner) Run(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+func (e ExecRunner) Run(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+	return e.RunLimit(ctx, MaxOutput, stdin, name, args...)
+}
+
+// RunLimit implements LimitRunner.
+func (ExecRunner) RunLimit(ctx context.Context, limit int, stdin []byte, name string, args ...string) ([]byte, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, DefaultTimeout)
@@ -60,7 +85,7 @@ func (ExecRunner) Run(ctx context.Context, stdin []byte, name string, args ...st
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
-	var out capped
+	out := capped{max: limit}
 	cmd.Stdout = &out
 	// stderr goes nowhere on purpose, see Runner.
 	if err := cmd.Run(); err != nil {
@@ -74,11 +99,12 @@ func (ExecRunner) Run(ctx context.Context, stdin []byte, name string, args ...st
 
 type capped struct {
 	b    []byte
+	max  int
 	over bool
 }
 
 func (c *capped) Write(p []byte) (int, error) {
-	if room := MaxOutput - len(c.b); len(p) > room {
+	if room := c.max - len(c.b); len(p) > room {
 		c.b = append(c.b, p[:room]...)
 		c.over = true
 		return len(p), nil

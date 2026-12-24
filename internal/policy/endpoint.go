@@ -3,9 +3,9 @@ package policy
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"sync"
+	"time"
 	"weak"
 
 	"github.com/Kup1ng/CtrlZ-Shared/blob"
@@ -17,15 +17,15 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/lru"
 )
 
-// ErrBlobMissing means a profile the Endpoint's binding names is not on disk or
-// does not match its hash. The Endpoint is then served degraded (SC 9.7 item 7):
-// the query path answers by PostDefault and never guesses a policy.
+// ErrBlobMissing means a profile the Endpoint's binding names is not on disk, does
+// not match its hash or cannot be opened. The Endpoint's DNS is then cut (SC 9.7
+// item 7): the query path never answers it without its filters and never guesses
+// a policy. The loader returns it as a *BlobError.
 var ErrBlobMissing = errors.New("policy: profile blob missing or damaged")
 
 // ErrBlobUnreadable means reading a profile blob failed for a reason that is not
-// about the blob (descriptor limit, memory, I/O error). The Endpoint is served
-// degraded for this query only; the state is not remembered, so the next query
-// tries the file again.
+// about the blob (descriptor limit, memory, I/O error). The Endpoint is cut only
+// until the hold ends (BlobError.Until), and then the file is tried again.
 var ErrBlobUnreadable = errors.New("policy: profile blob unreadable")
 
 // ProfileLoader returns the opened profile for a hash.
@@ -53,6 +53,12 @@ type Profiles struct {
 	loading map[[32]byte]*profLoad
 	// read is os.ReadFile; a test swaps it to count and stall reads.
 	read func(string) ([]byte, error)
+	// failed holds the last failure of a hash (bloberr.go). It lives as long as the
+	// cache, longer than an image, so a new image does not read a bad file again at once.
+	failed map[[32]byte]heldFailure
+	// now is the clock of those holds, and wait the pause before a second read.
+	now  func() time.Time
+	wait func(time.Duration)
 	// sweepAt is the size of live that triggers the next removal of dead entries.
 	sweepAt int
 }
@@ -63,7 +69,10 @@ func NewProfiles(budget int) *Profiles {
 		l:       lru.New[[32]byte, *blob.Profile](int64(budget)),
 		live:    map[[32]byte]weak.Pointer[blob.Profile]{},
 		loading: map[[32]byte]*profLoad{},
+		failed:  map[[32]byte]heldFailure{},
 		read:    os.ReadFile,
+		now:     time.Now,
+		wait:    time.Sleep,
 		sweepAt: 2*budget + 64,
 	}
 }
@@ -81,7 +90,8 @@ func (p *Profiles) Bind(path func(hash [32]byte) (string, bool)) ProfileLoader {
 
 // Profile implements ProfileLoader. The file is read whole and opened with
 // blob.Open, which checks its structure, and its content hash must be the one
-// asked for: a rotted file is a missing one.
+// asked for: a rotted file is a missing one. A failure is a *BlobError and is
+// remembered for its hash (bloberr.go).
 //
 // One load runs per hash at a time. A blob can be 64 MiB and hashing it takes
 // hundreds of milliseconds, so without this every concurrent first query of an
@@ -99,13 +109,18 @@ func (b boundProfiles) Profile(h [32]byte) (*blob.Profile, error) {
 		}
 		file, ok := b.path(h)
 		if !ok {
-			return nil, ErrBlobMissing
+			// The image does not list it, and the image does not change: nothing to hold.
+			return nil, &BlobError{Hash: h, Why: BlobMissing}
 		}
 		p.mu.Lock()
 		// Another query may have finished loading while the path was looked up.
 		if pr := p.getLocked(h); pr != nil {
 			p.mu.Unlock()
 			return pr, nil
+		}
+		if e := p.heldLocked(h, file); e != nil {
+			p.mu.Unlock()
+			return nil, e
 		}
 		if c, busy := p.loading[h]; busy {
 			p.mu.Unlock()
@@ -138,7 +153,8 @@ type profLoad struct {
 // lead runs the load for c and publishes the result. The deferred block also
 // runs on a panic, so a waiter is never left hanging.
 func (p *Profiles) lead(h [32]byte, c *profLoad) (*blob.Profile, error) {
-	c.err = ErrBlobMissing
+	// What a load that does not return leaves its waiters with. It is not held.
+	c.err = p.newBlobError(h, BlobMissing, "")
 	defer func() {
 		p.mu.Lock()
 		if p.loading[h] == c {
@@ -147,13 +163,18 @@ func (p *Profiles) lead(h [32]byte, c *profLoad) (*blob.Profile, error) {
 		p.mu.Unlock()
 		close(c.done)
 	}()
-	pr, err := readProfile(p.read, c.file, h)
-	if err != nil {
-		c.err = err
-		return nil, err
+	pr, why, code := p.load(c.file, h)
+	if why != 0 {
+		e := p.newBlobError(h, why, code)
+		p.mu.Lock()
+		p.holdLocked(h, c.file, e)
+		p.mu.Unlock()
+		c.err = e
+		return nil, e
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	delete(p.failed, h)
 	// A copy may have been adopted meanwhile (an older leader of another image's
 	// path); use it so the resident copy stays one.
 	if cur := p.liveLocked(h); cur != nil {
@@ -166,25 +187,6 @@ func (p *Profiles) lead(h [32]byte, c *profLoad) (*blob.Profile, error) {
 	}
 	p.l.Add(h, pr, 1)
 	c.pr, c.err = pr, nil
-	return pr, nil
-}
-
-// readProfile reads and checks one blob file. A file that is absent, or whose
-// structure or hash is wrong, is ErrBlobMissing. Any other read failure
-// (descriptor limit, memory, I/O error) is ErrBlobUnreadable: it says nothing
-// about the blob, so the caller must not remember it (p4n-W7-r2-6).
-func readProfile(read func(string) ([]byte, error), file string, h [32]byte) (*blob.Profile, error) {
-	raw, err := read(file)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, ErrBlobMissing
-		}
-		return nil, ErrBlobUnreadable
-	}
-	pr, err := blob.Open(raw)
-	if err != nil || pr.Hash() != h {
-		return nil, ErrBlobMissing
-	}
 	return pr, nil
 }
 
@@ -320,5 +322,6 @@ func (p *Profiles) Purge() {
 	p.mu.Lock()
 	p.l.Clear()
 	p.live = map[[32]byte]weak.Pointer[blob.Profile]{}
+	clear(p.failed)
 	p.mu.Unlock()
 }

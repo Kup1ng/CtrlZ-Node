@@ -19,10 +19,14 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/xraylab"
 )
 
-// refusedWait is how long a refused target is given to deliver a byte. A block rule of Xray holds the
-// connection silent for 30 to 90 s (B0 E07), so a refusal reads as silence; a dial on loopback takes
-// milliseconds.
+// refusedWait bounds a CONNECT through `direct`. The block rule carries delay 0 (p4b-proxy 7.4), so a refusal
+// is a close with no byte within milliseconds, and so is a dial on loopback that delivers. The wait runs out
+// only when nothing closes: a rule without its delay, which Xray holds for 30 to 90 s (B0 E07).
 const refusedWait = 3 * time.Second
+
+// lateAccept is how long a sink is given to see a dial after the client was closed. The close comes at once,
+// so counters read right after it could miss a release that dials first and cuts the client afterwards.
+const lateAccept = 300 * time.Millisecond
 
 // directUp starts the lab with one config (a slot only runs with one, and it is the control) and returns the
 // SOCKS addresses of `direct` and of that config.
@@ -51,18 +55,25 @@ func delivers(t *testing.T, lab *xraylab.Lab, socks, host string, sink *xraylab.
 	lab.Eventually("the bytes of "+host+" at the target", func() bool { return sink.Received() > before })
 }
 
-// refusesAll asserts that `direct` takes the CONNECT and then carries no byte either way: the sink is not even
-// connected to, since a block rule acts before the dial for a literal and for a name that was resolved.
+// refusesAll asserts that `direct` takes the CONNECT and then closes with no byte either way: the sink is not
+// even connected to, since a block rule acts before the dial for a literal and for a name that was resolved.
 func refusesAll(t *testing.T, direct, host string, sink *xraylab.Sink) {
 	t.Helper()
 	accepts, received := sink.Accepts(), sink.Received()
+	start := time.Now()
 	got, err := xraylab.Talk(direct, host, sink.Addr.Port(), refusedWait)
+	took := time.Since(start)
 	if err != nil {
 		t.Fatalf("%s: the direct inbound did not take the CONNECT, so its silence proves nothing: %v", host, err)
 	}
 	if got != "" {
 		t.Fatalf("%s: direct delivered %q from a target it must refuse", host, got)
 	}
+	// Talk reads "" both for a close and for its wait running out; only the time tells them apart.
+	if took >= refusedWait {
+		t.Fatalf("%s: direct left the refused connection open for %v, want a close at once", host, took)
+	}
+	time.Sleep(lateAccept)
 	if sink.Accepts() != accepts || sink.Received() != received {
 		t.Fatalf("%s: direct reached the refused target: %d connections, %d bytes",
 			host, sink.Accepts()-accepts, sink.Received()-received)

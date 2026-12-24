@@ -16,6 +16,7 @@ import (
 	policyv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/policy/v1"
 	"github.com/Kup1ng/CtrlZ-Shared/zone"
 
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/listen"
 	"github.com/Kup1ng/CtrlZ-Node/internal/policy"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/fsx"
@@ -109,10 +110,10 @@ func TestCorruptImageIsRefusedAndTheOldOneKeepsServing(t *testing.T) {
 	wantA(t, "still serving", w.dot(epB, "www.example.com", dns.TypeA), "192.0.2.20")
 }
 
-// A profile blob that rots on disk after the image was built does not change what an
-// Endpoint is told: the Endpoint degrades to the default answer rather than
-// running a policy nobody checked, and others are untouched.
-func TestRottedProfileBlobDegradesItsEndpointOnly(t *testing.T) {
+// A profile blob that rots on disk after the image was built is not answered around: the
+// Endpoint's DNS is cut rather than running a policy nobody checked or none, and others
+// are untouched.
+func TestRottedProfileBlobCutsItsEndpointOnly(t *testing.T) {
 	w := newWorld(t)
 	hA := w.profile["A"]
 	path, ok := w.img.ProfilePath(hA)
@@ -124,7 +125,7 @@ func TestRottedProfileBlobDegradesItsEndpointOnly(t *testing.T) {
 	}
 	w.h.SetImage(w.img) // a fresh Serving, so the Endpoints compile again
 	w.h.cfg.Profiles.Purge()
-	wantA(t, "A degraded", w.dot(epA, "www.example.com", dns.TypeA), "192.0.2.20")
+	wantCut(t, "A cut", w.dot(epA, "www.example.com", dns.TypeA))
 	wantA(t, "B unchanged", w.dot(epB, "ads.example.com", dns.TypeA), "0.0.0.0")
 }
 
@@ -244,35 +245,41 @@ func TestColdEndpointCompilesOnce(t *testing.T) {
 	}
 }
 
-// A read that fails for a reason that is not about the blob serves that query
-// degraded but is not remembered: the next query compiles again and filters
-// (p4n-W7-r2-6). A blob that is really gone stays degraded and is remembered.
-func TestTransientBlobErrorIsNotCached(t *testing.T) {
+// A cut state is kept until the loader says another try can differ, and no longer: the
+// queries in between do not compile again, and the first one after it does (p4n-W7-r2-6,
+// p4-nodes 7.6a). A state with no such time is kept for the life of the image.
+// Mutants: the cut state is never compiled again; it is compiled for every query.
+func TestACutStateIsCompiledAgainAfterItsHold(t *testing.T) {
 	w := newWorld(t)
+	now := time.Unix(5000, 0)
+	w.h.cfg.Profiles.SetClock(func() time.Time { return now })
 	sv := NewServing(w.img, w.h.cfg.Profiles, nil)
 	l := &scriptLoader{inner: sv.loader}
 	sv.loader = l
 	ep, _ := w.img.ByResolverID(rid(epA))
-	e := error(policy.ErrBlobUnreadable)
+	e := error(&policy.BlobError{Why: policy.BlobUnreadable, Until: now.Add(time.Second)})
 	l.fail.Store(&e)
-	if st := sv.endpoint(ep); !st.degraded || !st.transient {
-		t.Fatalf("transient failure: %+v", st)
+	first := sv.endpoint(ep)
+	if !first.degraded || first.why != sock.CutUnreadable {
+		t.Fatalf("%+v", first)
 	}
 	l.fail.Store(nil)
+	if sv.endpoint(ep) != first || l.calls.Load() != 1 {
+		t.Fatalf("compiled again within the hold: %d loads", l.calls.Load())
+	}
+	now = now.Add(time.Second)
 	if st := sv.endpoint(ep); st.degraded {
-		t.Fatal("the transient failure was remembered: the Endpoint stayed degraded")
+		t.Fatal("still cut after the hold")
 	}
-	// A missing blob is remembered.
+	// A hash the image does not list has no such time.
 	ep2, _ := w.img.ByResolverID(rid(epB))
-	m := error(policy.ErrBlobMissing)
+	m := error(&policy.BlobError{Why: policy.BlobMissing})
 	l.fail.Store(&m)
-	first := sv.endpoint(ep2)
-	if !first.degraded || first.transient {
-		t.Fatalf("missing blob: %+v", first)
-	}
+	gone := sv.endpoint(ep2)
 	l.fail.Store(nil)
-	if sv.endpoint(ep2) != first {
-		t.Fatal("a missing blob was recompiled")
+	now = now.Add(24 * time.Hour)
+	if sv.endpoint(ep2) != gone {
+		t.Fatal("a state with no end was compiled again")
 	}
 }
 

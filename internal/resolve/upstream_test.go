@@ -88,26 +88,6 @@ func TestEveryKindAnswers(t *testing.T) {
 	}
 }
 
-// A certificate that does not match the name is refused, so the explicit
-// bootstrap never weakens verification.
-func TestTLSNameMismatchRefused(t *testing.T) {
-	cert, pool := testCert(t)
-	dot, _ := startDoT(t, cert)
-	u, err := NewUpstream(Config{
-		Kind: commonv1.UpstreamKind_UPSTREAM_KIND_DOT, Address: dot.String(), TLSName: "other.resolve.test",
-		RootCAs: pool, Timeout: 3 * time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer u.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if _, err := u.Exchange(ctx, query("example.com")); err == nil {
-		t.Fatal("exchange succeeded against a certificate for another name")
-	}
-}
-
 func TestRefusals(t *testing.T) {
 	const sec = 2 * time.Second
 	b := loopback

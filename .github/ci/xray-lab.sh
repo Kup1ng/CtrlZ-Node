@@ -4,8 +4,9 @@
 # and against the release's own .dgst file, the same pin as xray-check.sh and the Panel's xray-corpus.sh (a bump of the
 # release changes the three files in one commit). Then the tests behind the build tag ctrlz_xraylab run with
 # CTRLZ_XRAY_BIN set; with the variable set a skip is a failure, so a test that never ran cannot read as green.
-# The tests need no nftables, no systemd and no container: they use loopback addresses (127.0.0.0/8 is all the host's own) and a
-# temporary directory. The job alone uses sudo, to put two public IPv4 addresses and one IPv6 address on lo and to let a test
+# The Go tests need no nftables, no systemd and no container: they use loopback addresses (127.0.0.0/8 is all the host's own) and a
+# temporary directory. scripts/xray-systemd-lab.sh, where the tree has it, is the one part that uses the runner's systemd (T-072).
+# The job uses sudo for that script, to put two public IPv4 addresses and one IPv6 address on lo and to let a test
 # bind port 80: the cases where the direct outbound must dial need an address its rules allow, and a runner has none (T-057, T-528).
 set -eu
 here=$(cd "$(dirname "$0")/../.." && pwd)
@@ -55,9 +56,18 @@ tests_dns=""
 if [ -f internal/dns/p4b_xraylab_test.go ]; then
   tests_dns="TestXrayLabProxyReachesTheServerThroughXray TestXrayLabProxyDialsAnIranianAddressDirect"
 fi
+if [ -f internal/dns/locdown_xraylab_test.go ]; then
+  tests_dns="${tests_dns:+$tests_dns }TestXrayLabADownLocationShowsThePageUntilItIsBack"
+fi
 tests_proxy=""
 if [ -f internal/proxy/loop_xraylab_test.go ]; then
   tests_proxy="TestLabALoopThroughARealExitIsStopped"
+fi
+if [ -f internal/proxy/slow_xraylab_test.go ]; then
+  tests_proxy="${tests_proxy:+$tests_proxy }TestLabASlowPlainPageIsAnsweredThroughARealExit"
+fi
+if [ -f internal/xray/exits_xraylab_test.go ]; then
+  tests_xray="$tests_xray TestLabRemovedExitLeavesTheRunningProcess TestLabRemovalPastItsLimitStartsTheSlotAgain TestLabRejectedEditKeepsTheRunningExitAndIsTriedAgain TestLabRejectedStatefulEditIsTriedAgain TestLabRemovalTheAPIDidNotAnswerIsNotForgotten TestLabDeadAPIBesideALiveProxyIsReplaced"
 fi
 if [ -f internal/xray/direct_xraylab_test.go ]; then
   tests_xray="$tests_xray TestXrayLabDirectRefusesPrivateTargets TestXrayLabDirectRefusesPublicIPv6 TestXrayLabDirectDialsPublicAddressesOnly"
@@ -91,6 +101,10 @@ run ./internal/xray "$tests_xray"
 run ./internal/resolve "$tests_resolve"
 [ -z "$tests_dns" ] || run ./internal/dns "$tests_dns"
 [ -z "$tests_proxy" ] || run ./internal/proxy "$tests_proxy"
+# T-072 under the runner's own systemd: the packaged unit, killed for real. The script judges its own tests, a skip included.
+if [ -f scripts/xray-systemd-lab.sh ]; then
+  CTRLZ_XRAY_BIN="$bin" sh scripts/xray-systemd-lab.sh || status=1
+fi
 if [ "$status" -ne 0 ]; then
   echo "xray-lab: failed" >&2
   exit 1

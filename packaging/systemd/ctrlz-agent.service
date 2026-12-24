@@ -20,6 +20,15 @@ ExecStart=/usr/local/bin/ctrlz-node agent
 Restart=always
 RestartSec=2s
 LimitCORE=0
+# A crash must put no client address and no queried name into the journal (SC 5.2a). The
+# runtime writes panic values, tracebacks and its own fatal errors to standard error, so that
+# goes nowhere and the node writes its own lines to standard output; systemd still records how
+# the process ended. GOTRACEBACK is the second wall.
+StandardOutput=journal
+StandardError=null
+Environment=GOTRACEBACK=none
+# The node's keys and what it holds of clients are never written to swap.
+MemorySwapMax=0
 LimitNOFILE=65536
 OOMScoreAdjust=-500
 

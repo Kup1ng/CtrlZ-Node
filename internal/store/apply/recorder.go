@@ -41,12 +41,14 @@ type recorder struct {
 	ctx    context.Context
 	staged map[[32]byte]struct{}
 	// stopped is set when a fetch was refused or cut because the call had to end,
-	// and lastDone is the last hash whose fetch ran to its end (found or not).
-	// Retry uses them to put the wanted cursor back to where the work really
-	// stopped.
-	stopped  bool
-	lastDone [32]byte
-	done     bool
+	// and asked is the last hash of the wanted walk whose fetch was started,
+	// whether it was found, failed or was cut short (walked says there is one).
+	// settleCursor uses them. own are the hashes an entry names itself: they are
+	// fetched before the walk, so they are no place in it.
+	stopped bool
+	asked   [32]byte
+	walked  bool
+	own     map[[32]byte]bool
 	// budget, when not zero, is how long the fetches of this call may spend failing
 	// (a stall that ran to its timeout, a blob the hub does not have) before the
 	// rest are refused. It is for the calls of the entry stream: quarantine.Apply
@@ -63,12 +65,26 @@ type recorder struct {
 	// its name and has the size asked for, and goes to the hub only when it does
 	// not (a rotted or missing file).
 	held map[[32]byte]struct{}
+	// fetched is what each blob that arrived intact was asked for as, with its real size.
+	// A verdict on it records that, so a later build can look at it again (p4-nodes 7.2a).
+	fetched map[[32]byte]*policyv1.BlobRef
+	// stageErr is the first failure to stage a blob. A call of the entry stream goes on
+	// (the blob is not available now); the second look at refused blobs must not.
+	stageErr error
+	// disk makes every fetch look in blobs/ first, as a held one does. Retry and the second
+	// look set it: a blob they want may be there, lost to a read that failed once
+	// (p4-nodes 7.2a, 7.6a).
+	disk bool
+}
+
+func (r *recorder) note(h [32]byte, kind policyv1.BlobKind, size int) {
+	r.fetched[h] = &policyv1.BlobRef{Hash: h[:], Kind: kind, Size: uint64(size)}
 }
 
 // fromHeld returns the bytes of a held blob. Nothing is staged: the file is in
 // blobs/ already, and persist leaves it there.
 func (r *recorder) fromHeld(h [32]byte, size uint64) ([]byte, bool) {
-	if _, ok := r.held[h]; !ok {
+	if _, ok := r.held[h]; !ok && !r.disk {
 		return nil, false
 	}
 	data, err := r.root.ReadBlob(h) // checks the hash
@@ -84,19 +100,31 @@ type contextFetcher interface {
 }
 
 func newRecorder(ctx context.Context, root *store.Root, inner quarantine.Fetcher, budget time.Duration) *recorder {
-	return &recorder{root: root, inner: inner, ctx: ctx, budget: budget, staged: map[[32]byte]struct{}{}}
+	return &recorder{root: root, inner: inner, ctx: ctx, budget: budget, staged: map[[32]byte]struct{}{}, fetched: map[[32]byte]*policyv1.BlobRef{}}
 }
 
 // Fetch implements quarantine.Fetcher.
 func (r *recorder) Fetch(h [32]byte, kind policyv1.BlobKind, size uint64) ([]byte, bool) {
-	if r.exhausted() {
-		r.stopped = true
-		r.refused++
-		return nil, false
+	if r.ctx.Err() != nil {
+		return r.refuse()
 	}
+	// A file the node has is read before the budget is asked: the budget bounds what waiting
+	// for the hub may cost, and one tenant's blob that stalls there must not keep another's
+	// good file from being loaded.
 	if data, ok := r.fromHeld(h, size); ok {
-		r.lastDone, r.done = h, true
+		// The cursor says how far the walk asked. A local read behind a refused hash must
+		// not move it past that one.
+		if !r.own[h] && !r.stopped {
+			r.asked, r.walked = h, true
+		}
+		r.note(h, kind, len(data))
 		return data, true
+	}
+	if r.exhausted() {
+		return r.refuse()
+	}
+	if !r.own[h] {
+		r.asked, r.walked = h, true
 	}
 	start := time.Now()
 	var (
@@ -107,9 +135,6 @@ func (r *recorder) Fetch(h [32]byte, kind policyv1.BlobKind, size uint64) ([]byt
 		data, ok = cf.FetchContext(r.ctx, h, kind, size)
 	} else {
 		data, ok = r.inner.Fetch(h, kind, size)
-	}
-	if r.ctx.Err() == nil {
-		r.lastDone, r.done = h, true
 	}
 	if !ok {
 		r.failedFor += time.Since(start)
@@ -128,10 +153,39 @@ func (r *recorder) Fetch(h [32]byte, kind policyv1.BlobKind, size uint64) ([]byt
 	if err := r.root.StageBlob(h, data); err != nil {
 		// A node that cannot write is not served a blob it could not keep: the
 		// blob counts as not available now and is tried again.
+		if r.stageErr == nil {
+			r.stageErr = err
+		}
 		return nil, false
 	}
 	r.staged[h] = struct{}{}
+	r.note(h, kind, len(data))
 	return data, true
+}
+
+// refuse turns a fetch away because the call has to end.
+func (r *recorder) refuse() ([]byte, bool) {
+	r.stopped = true
+	r.refused++
+	return nil, false
+}
+
+// settleCursor puts the wanted cursor of a call that stopped fetching where the
+// fetching really got to. The walk goes on after the context is done or the
+// budget is spent and moves the cursor over hashes it was refused, which would
+// then wait a whole lap. A fetch that was cut short counts as asked: with the
+// cursor left before it, one blob that stalls would be first in every call,
+// take the whole budget or be interrupted again, and no blob behind it, of any
+// tenant, would ever be asked for. before is the cursor from before the call, for
+// a walk that asked for nothing.
+func (r *recorder) settleCursor(q *quarantine.State, before [32]byte) {
+	switch {
+	case !r.stopped:
+	case r.walked:
+		q.WantedCursor = r.asked
+	default:
+		q.WantedCursor = before
+	}
 }
 
 // persist settles every staged blob against the state Apply produced. A blob that
@@ -176,9 +230,9 @@ func (r *recorder) cleanup() {
 	}
 }
 
-// exhausted reports that the call can fetch no more: its context is done or the
-// failing fetches have used the budget. Loops that only exist to fetch check it,
-// so they end instead of walking a list of refusals (r4-2).
+// exhausted reports that the call can ask the hub for no more: its context is done
+// or the failing fetches have used the budget. Loops that only exist to fetch check
+// it, so they end instead of walking a list of refusals (r4-2).
 func (r *recorder) exhausted() bool {
 	return r.ctx.Err() != nil || (r.budget > 0 && r.failedFor >= r.budget)
 }

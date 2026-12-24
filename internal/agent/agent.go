@@ -104,8 +104,11 @@ type Config struct {
 
 	Runner sysx.Runner
 	Files  sysx.Files
-	Alert  alert.Alerter
-	Now    func() time.Time
+	// RunRoom asks for the room of /run, where dns has its socket directory
+	// (freeHeldSpace). Nil does not watch it: a test has no /run of its own to judge.
+	RunRoom func() (spooler.Room, error)
+	Alert   alert.Alerter
+	Now     func() time.Time
 	// Elapsed is the time that has passed since the agent was made, on a clock that no
 	// step moves. The ages that gate what the node serves and says are read from it: no
 	// Control stream or ServerTime, the table in use, the wait for the first catalogue
@@ -151,7 +154,13 @@ type Config struct {
 	ActivityEvery     time.Duration
 	TransferIdle      time.Duration
 	RetryEvery        time.Duration
+	// BlobGrace is apply.Config.BlobGrace; zero takes its default. A test shortens it.
+	BlobGrace time.Duration
+	// RejudgeDelay is apply.Config.RejudgeAfter: zero takes apply.DefaultRejudgeDelay, a
+	// negative value makes the second look at refused blobs before New returns (a test).
+	RejudgeDelay      time.Duration
 	LogPoll           time.Duration
+	CutReportAfter    time.Duration // how long an Endpoint is cut before the hub is told, default cutReportAfter
 	HostEvery         time.Duration // the host checks and the nftables retry, default 1 minute
 	FilterEvery       time.Duration // the host filter check of p6-ops 7.5, default 10 minutes
 	UnboundEvery      time.Duration // supervision pass over the two Unbound units, default 10 s
@@ -209,6 +218,19 @@ type Agent struct {
 
 	ctlPool, xferPool, uplPool *hubconn.Pool
 	self                       zone.NodeID
+
+	// cuts is the Endpoints whose DNS is cut: cutWake wakes the log worker to repair them and
+	// cutTell the worker that tells of them (cut.go).
+	cuts             cutTracker
+	cutWake, cutTell chan struct{}
+	// retrySaid is when each failure of a Retry was last reported; the log worker's alone.
+	retrySaid map[string]time.Time
+	// judgeFailed says that the last second look at refused blobs failed and was alerted;
+	// the log worker's alone.
+	judgeFailed bool
+	// headNews says a HeadNotice raised highHead since the log worker's pass in hand began:
+	// no Retry is started over an entry that waits.
+	headNews atomic.Bool
 
 	// Facts of the run, all atomics so a Heartbeat reads them under no lock.
 	hubLost     bool         // hub_unreachable is raised for the loss of Control; touched only by checkHub
@@ -297,6 +319,18 @@ type Agent struct {
 	// drainSince is the Unix second the drain started, 0 when not draining.
 	drainSince int64
 	sysWakeCh  chan struct{}
+	// The next four are freeHeldSpace's, which only systemLoop calls.
+	diskWatch     roomWatch // the filesystem of the spool
+	runWatch      roomWatch // /run
+	spoolOverrun  bool
+	heldRestartAt time.Time
+	// runRestarted is the room /run had before a restart whose effect on it is still to be
+	// judged; nil when there is none.
+	runRestarted *spooler.Room
+
+	// filterUnread counts the reads of the host ruleset that failed in a row (hostFilter);
+	// the system loop alone touches it.
+	filterUnread int
 
 	// certMu serialises a CertBundle with the pass that follows each NodeConfig
 	// (prune the retired zones' keys, offer the held bundles again). The two arrive
@@ -382,7 +416,7 @@ func New(cfg Config) (*Agent, error) {
 	if cfg.PeerCheck == nil {
 		return nil, errors.New("agent: a peer check for the agent socket is required")
 	}
-	a := &Agent{cfg: cfg, now: cfg.Now, al: cfg.Alert, logWake: make(chan struct{}, 1), tablePoke: make(chan struct{}, 1), revPoke: make(chan struct{}, 1), revSave: make(chan struct{}, 1), imageMark: make(chan struct{}, 1), sysWakeCh: make(chan struct{}, 1), bindRun: bindRun{wake: make(chan struct{}, 1)},
+	a := &Agent{cfg: cfg, now: cfg.Now, al: cfg.Alert, logWake: make(chan struct{}, 1), cutWake: make(chan struct{}, 1), cutTell: make(chan struct{}, 1), tablePoke: make(chan struct{}, 1), revPoke: make(chan struct{}, 1), revSave: make(chan struct{}, 1), imageMark: make(chan struct{}, 1), sysWakeCh: make(chan struct{}, 1), bindRun: bindRun{wake: make(chan struct{}, 1)},
 		revs: map[revKey]*policyv1.Revocation{}, revUnsynced: map[revKey]struct{}{}, acmes: map[string]*hubv1.AcmeChallenge{}, acmeSeq: map[string]uint64{}, lastPub: map[string]string{}}
 	a.started = cfg.Now()
 	a.nftTable.g = cfg.NftGuard
@@ -431,17 +465,48 @@ func New(cfg Config) (*Agent, error) {
 	a.push = push.New(push.Config{Dir: root.Path(store.DirPush), W: w, Root: push.RootFunc(cfg.TrustRoot)})
 	app, rep, err := apply.Open(apply.Config{
 		Root: root, Fetcher: blobfetch.New(a.xfer), Tables: a.push, Snapshots: verifiedSnapshots{a: a},
-		Head: a.headForApply,
-		Now:  a.steadyUnix, // for push.Writer.Load, whose now TableInUse is compared with
+		Head:    a.headForApply,
+		Now:     a.steadyUnix, // for push.Writer.Load, whose now TableInUse is compared with
+		Decoder: cfg.Version, BlobGrace: cfg.BlobGrace, RejudgeAfter: rejudgeDelay(cfg.RejudgeDelay),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("agent: open the applied state: %w", err)
 	}
 	a.app = app
 	a.cat = a.newCatalogManager()
-	if len(rep.Load.Lost) > 0 {
-		a.al.Alert(alert.Alert{Code: alert.StateDamaged, Detail: "the applied state was repaired at start"})
+	// The details are fixed lines: the errors of the report may carry paths.
+	if rep.Load.Corrupt != nil {
+		// The node serves its old image until it has caught up, and policy changes are not
+		// visible meanwhile: someone has to know why.
+		a.al.Alert(alert.Alert{Code: alert.StateDamaged, Detail: "the applied state could not be read and was set aside"})
 	}
+	// A state.bin that is gone, or an older copy, loads as a new or a good state and has the
+	// same effect: only the floor shows it. It is 0 on a new node.
+	if app.Floor() > 0 && rep.Load.Corrupt == nil {
+		a.al.Alert(alert.Alert{Code: alert.StateDamaged, Detail: "the applied state is missing or older than the served image; dns keeps that image until the node has caught up"})
+	}
+	// ServedTaken is the same older copy at the image's own seq, which sets no floor.
+	if len(rep.Load.Lost) > 0 || rep.ServedTaken > 0 {
+		detail := "the applied state was repaired at start"
+		if rep.SaveErr != nil {
+			detail = "the applied state was repaired at start and could not be saved"
+		}
+		a.al.Alert(alert.Alert{Code: alert.StateDamaged, Detail: detail})
+	}
+	if rep.Load.VerdictsCorrupt != nil {
+		a.al.Alert(alert.Alert{Code: alert.StateDamaged, Detail: "the record of refused blobs could not be read"})
+	}
+	if rep.Push.Dropped != nil {
+		a.al.Alert(alert.Alert{Code: alert.StateDamaged, Detail: "the stored push failed its check and was dropped"})
+	}
+	if rep.RejudgeErr != nil {
+		a.al.Alert(alert.Alert{Code: alert.StateDamaged, Detail: "refused blobs could not be judged again at start"})
+		a.judgeFailed = true
+	}
+	if rep.ImageErr != nil {
+		a.al.Alert(alert.Alert{Code: alert.ImagePublishFailed, Detail: "the image of the applied state could not be built at start; dns keeps the current one"})
+	}
+	a.loadCutReports()
 	a.refreshAppliedViews()
 
 	key, _ := cfg.Identity.Key().PrivateKey.(*ecdsa.PrivateKey)
@@ -478,6 +543,16 @@ func New(cfg Config) (*Agent, error) {
 	// hub through the Control client.
 	a.startCatalog()
 	return a, nil
+}
+
+func rejudgeDelay(d time.Duration) time.Duration {
+	switch {
+	case d < 0:
+		return 0
+	case d == 0:
+		return apply.DefaultRejudgeDelay
+	}
+	return d
 }
 
 // newUnbound is the supervisor of the two Unbound processes. The agent builds it, and
@@ -554,6 +629,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	start(func() { a.upl.Run(ctx) })
 	start(func() { a.probe.Run(ctx) })
 	start(func() { a.logLoop(ctx) })
+	start(func() { a.cutTellLoop(ctx) })
 	start(func() { a.catalogLoop(ctx) })
 	start(func() { a.tableLoop(ctx) })
 	start(func() { a.sweepLoop(ctx) })

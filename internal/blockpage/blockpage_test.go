@@ -379,7 +379,7 @@ func TestEpochChangeDropsKeysAndLeaves(t *testing.T) {
 	h.epoch = []byte("EPOCH002")
 	h.mu.Unlock()
 	h.s.keys.mu.Lock()
-	h.s.keys.lastAsk = map[[16]byte]time.Time{}
+	h.s.keys.lastAsk = map[[16]byte]asked{}
 	h.s.keys.mu.Unlock()
 	if _, err := h.tlsConnect(f, "bank.example", a.pool()); err != nil {
 		t.Fatalf("after the new epoch: %v", err)

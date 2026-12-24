@@ -1,11 +1,15 @@
 package hostcheck
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sysx"
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sysx/fake"
 )
 
 // nftJSON builds the output of `nft -j list ruleset` from chains and rules written as JSON
@@ -203,8 +207,34 @@ func TestHostFilterReadsTheRulesetOnce(t *testing.T) {
 	if !bad || !known {
 		t.Errorf("bad=%v known=%v", bad, known)
 	}
-	if strings.Join(r.args, " ") != "nft -j list ruleset" {
+	if strings.Join(r.args, " ") != "nft -j -t list ruleset" {
 		t.Errorf("ran %q", r.args)
+	}
+}
+
+// A host with a large ruleset is still judged: the read has a bound of its own, far above the
+// 1 MiB of other commands. The fake holds a reply to the bound it is asked with, as the real
+// runner does. Mutations caught: the call going back to Run (unknown here), and a bound that
+// is not raised above sysx.MaxOutput; past maxRuleset the answer is unknown and not "clean".
+func TestHostFilterReadsARulesetOverTheCommandCap(t *testing.T) {
+	n := (&nftJSON{}).chain("ip", "filter", "INPUT", "input", "accept")
+	for range 12_000 {
+		n.rule("ip", "filter", "INPUT", saddr, counter, accept)
+	}
+	n.rule("ip", "filter", "INPUT", udp53, drop)
+	out := []byte(n.String())
+	if len(out) <= sysx.MaxOutput {
+		t.Fatalf("the ruleset of the test is %d bytes, not over the command cap", len(out))
+	}
+	r := &fake.Runner{Reply: func(fake.Call) ([]byte, error) { return out, nil }}
+	if bad, known := HostFilter(context.Background(), r, "inet", "ctrlz_agent"); !bad || !known {
+		t.Errorf("bad=%v known=%v for a %d byte ruleset", bad, known, len(out))
+	}
+	// Spaces are no part of the JSON: the same ruleset, padded past the bound of this call.
+	long := append(append([]byte(nil), out...), bytes.Repeat([]byte{' '}, maxRuleset)...)
+	r = &fake.Runner{Reply: func(fake.Call) ([]byte, error) { return long, nil }}
+	if bad, known := HostFilter(context.Background(), r, "inet", "ctrlz_agent"); bad || known {
+		t.Errorf("bad=%v known=%v for a ruleset over the bound", bad, known)
 	}
 }
 

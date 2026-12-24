@@ -24,6 +24,15 @@ MemoryMax=2G
 # Under memory pressure the proxy and the slots go before DNS (5.4).
 OOMScoreAdjust=500
 Environment=GODEBUG=multipathtcp=0
+# A crash must put no client address and no queried name into the journal (SC 5.2a). The
+# runtime writes panic values, tracebacks and its own fatal errors to standard error, so that
+# goes nowhere and the node writes its own lines to standard output; systemd still records how
+# the process ended. GOTRACEBACK is the second wall.
+StandardOutput=journal
+StandardError=null
+Environment=GOTRACEBACK=none
+# What it holds of clients or signs with is never written to swap.
+MemorySwapMax=0
 
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
@@ -32,7 +41,11 @@ ProtectSystem=strict
 # Nothing of ours is readable (5.1): the node's configuration and store are hidden,
 # so a parser bug here shows an attacker no address and no topology.
 TemporaryFileSystem=/etc/ctrlz:ro
-InaccessiblePaths=/var/lib/ctrlz -/run/ctrlz
+# It uses no temporary file, and the private /tmp and /var/tmp are on the state disk, which it
+# could otherwise fill. Files in /dev/shm, message queues and shared memory segments hold memory
+# that outlives this process and is then counted against no ceiling.
+InaccessiblePaths=/var/lib/ctrlz -/run/ctrlz /tmp /var/tmp /dev/shm -/dev/mqueue
+PrivateIPC=yes
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

@@ -205,6 +205,13 @@ type proxyRig struct {
 
 func newProxyRig(t *testing.T, w *world, g *Grants, exit *fakeExit) *proxyRig {
 	t.Helper()
+	return newProxyRigWith(t, w, g, exit, func(*proxy.Options) {})
+}
+
+// newProxyRigWith is newProxyRig with the proxy's options changed by mod: a way to
+// ctrlz-block, or real dials in place of the fake exit.
+func newProxyRigWith(t *testing.T, w *world, g *Grants, exit *fakeExit, mod func(*proxy.Options)) *proxyRig {
+	t.Helper()
 	r := &proxyRig{t: t, w: w, exit: exit, up: true, bound: map[string]net.Listener{}, cut: func() {}}
 	r.serve(g)
 	t.Cleanup(func() {
@@ -214,7 +221,7 @@ func newProxyRig(t *testing.T, w *world, g *Grants, exit *fakeExit) *proxyRig {
 		_ = ln.Close()
 	})
 
-	p := proxy.New(proxy.Options{
+	o := proxy.Options{
 		DialLink: func(ctx context.Context) (net.Conn, error) {
 			r.mu.Lock()
 			defer r.mu.Unlock()
@@ -230,6 +237,7 @@ func newProxyRig(t *testing.T, w *world, g *Grants, exit *fakeExit) *proxyRig {
 			}
 			return proxyEnd.Conn, nil
 		},
+		// Nothing of most of these tests reaches ctrlz-block.
 		DialServe:  func(context.Context) (net.Conn, error) { return nil, net.ErrClosed },
 		DialTarget: exit.dial,
 		Listen: func(addr string) (net.Listener, error) {
@@ -244,7 +252,9 @@ func newProxyRig(t *testing.T, w *world, g *Grants, exit *fakeExit) *proxyRig {
 		},
 		Sys:   proxy.NewSys(),
 		Retry: 20 * time.Millisecond,
-	})
+	}
+	mod(&o)
+	p := proxy.New(o)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { _ = p.Run(ctx); close(done) }()

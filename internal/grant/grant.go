@@ -61,7 +61,15 @@ type Holder struct {
 	// Open says Require Authorized IPs was off when the holder was written.
 	Open      bool
 	Widenable bool
-	Pick      Pick
+	// Arrived orders the forwards of one holder by their arrival here, 0 for a holder decided
+	// here. A forward that waited for the image is judged again after newer ones may have
+	// written, and it then neither rewrites nor removes what they wrote (4.5).
+	Arrived uint64
+	Pick    Pick
+	// Set is the locations the rule of an Auto or Random holder draws from on its pair, health
+	// left out: the bound within which another holder's Put may move this one off a location that
+	// is down (p4b-proxy 4.2). Nil, which every fixed holder has, allows no move. Read only.
+	Set []uint16
 	// Alone says the peer holds no copy (4.5). It never changes what a holder may
 	// do, only the answer: the peer's address is left out while it is set.
 	Alone bool
@@ -76,6 +84,12 @@ type Holder struct {
 	// the last accepted forward.
 	OfferAt int64
 	SentAt  int64
+	// An accepted forward says what the peer held then, and a restart of its dns empties its table
+	// with nobody told. While the location is down here the answer may rest on that copy alone
+	// (6.5 item 4), so it is asked for again: AskAt is the earliest next time, and Unsure says the
+	// last such ask did not confirm it. Neither is read for a location that is up.
+	AskAt  int64
+	Unsure bool
 }
 
 // id is the identity of a holder inside an entry.
@@ -107,6 +121,10 @@ type Limits struct {
 	ForwardQueue       int // 4096 under the share rule
 	ForwardUnanswered  int // 256
 	EndpointForwardDiv int // forwarded room of an Endpoint is cap/Div: 2
+	// The marks of 5.7: past any of these a page is withheld (marks.go).
+	MarksPerClient   int // 64
+	MarksPerEndpoint int // 32,768: above the most clients an Endpoint may have (shared/wire)
+	MarksNode        int // 500,000 under the share rule
 }
 
 // DefaultLimits are the values of 12 (all D31).
@@ -129,6 +147,9 @@ func DefaultLimits() Limits {
 		ForwardQueue:       4096,
 		ForwardUnanswered:  256,
 		EndpointForwardDiv: 2,
+		MarksPerClient:     64,
+		MarksPerEndpoint:   32_768,
+		MarksNode:          500_000,
 	}
 }
 
@@ -149,4 +170,8 @@ const (
 	// to the peer again.
 	RefusedRetry = 10 * time.Minute
 	UnsentRetry  = 60 * time.Second
+	// PeerFresh is how old an acceptance may get, while the location is down here, before the
+	// holder is offered again; after twice that a down answer no longer names the peer on it
+	// (6.5 item 4). It bounds how long a peer that lost its table is still believed.
+	PeerFresh = time.Minute
 )

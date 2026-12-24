@@ -178,5 +178,6 @@ type Counters struct {
 	HardDisabled uint64
 	RequireAuth  uint64
 	Revoked      uint64
-	Degraded     uint64
+	// Degraded counts the queries cut for want of a usable policy (cut.go).
+	Degraded uint64
 }

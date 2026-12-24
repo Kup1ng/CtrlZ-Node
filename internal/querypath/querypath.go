@@ -243,6 +243,7 @@ func New(env *dnsrole.Env, sink *dnsrole.Sink, opt Options) (*Join, error) {
 	}
 	j.syncAll()
 	sink.SetStats(j.stats)
+	sink.SetUrgent(h.CutsChanged)
 	go j.tick(env.Context())
 	return j, nil
 }

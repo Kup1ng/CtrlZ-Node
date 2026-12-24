@@ -439,7 +439,9 @@ func TestCounterKeyCaps(t *testing.T) {
 // A spoofed UDP flood spends the UDP budget of the Endpoint and no other transport's, and
 // never another Endpoint's. The counts stay exact either way.
 func TestBudgetKeepsUDPApartAndLosesNoCount(t *testing.T) {
-	w := newWorld(t, nil) // Run is not started: the queue holds what was admitted
+	// Run is not started: the queue holds what was admitted. It is sized so that the share of
+	// one account has room for the whole burst, and only the budget refuses.
+	w := newWorld(t, func(c *Config) { c.QueueCap = accountQueueDivisor * budgetBurst })
 	const flood = budgetBurst/2 + 5000
 	for range flood {
 		w.rec.Record(w.event(lvlFull, 3, pUDP, aBlock))
@@ -469,6 +471,15 @@ func TestBudgetKeepsUDPApartAndLosesNoCount(t *testing.T) {
 	if total != flood+2 {
 		t.Fatalf("counted %d", total)
 	}
+}
+
+// take is admitLocked's way with a bucket, in one step: can, then charge.
+func (b *bucket) take(t time.Time, n int64) bool {
+	if !b.can(t, n) {
+		return false
+	}
+	b.charge(n)
+	return true
 }
 
 func TestBucketRefillAndDay(t *testing.T) {
@@ -544,11 +555,13 @@ func TestBucketLateTimeRefillsNothing(t *testing.T) {
 	}
 }
 
-// A full queue drops the row and counts it, while the counter keeps the query (R37).
+// A full queue drops the row and counts it, while the counter keeps the query (R37). Ten
+// Endpoints with no account named are ten accounts, so it is the queue that is full and not
+// the share of one.
 func TestFullQueueDropsRowsNotCounts(t *testing.T) {
 	w := newWorld(t, func(c *Config) { c.QueueCap = 3 })
-	for range 10 {
-		w.rec.Record(w.event(lvlFull, 3, pDoT, aBlock))
+	for i := range 10 {
+		w.rec.Record(w.event(lvlFull, byte(3+i), pDoT, aBlock))
 	}
 	if s := w.rec.Stats(); s.QueueDropped != 7 {
 		t.Fatalf("%+v", s)

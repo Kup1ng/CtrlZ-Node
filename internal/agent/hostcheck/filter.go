@@ -15,9 +15,16 @@ import (
 // like a slow resolver). The agent never removes a rule; it reports the fault `host_filter` and
 // the Nodes page shows the runbook step.
 //
-// Only rules the agent can read from `nft -j list ruleset` are judged, which on Ubuntu 24.04 is
+// Only rules the agent can read from `nft -j -t list ruleset` are judged, which on Ubuntu 24.04 is
 // every iptables rule too (iptables-nft). Nothing of a rule, a name or an address leaves the
 // host: the answer is one bool.
+//
+// -t (terse) leaves out the elements of named sets. The judgement does not read them: it looks
+// at chains and rules only, and a match on a named set is "cannot tell", the strict side. The
+// set literal written inside a rule (`tcp dport { 22, 80 }`) is part of the rule and stays,
+// which the lab test holds against a real nft. It is a help for the usual large ruleset, the
+// block list in a set, and not the guarantee: that is the bound of this call (maxRuleset),
+// and, past it, the fault for a ruleset that is never read.
 
 // ProductPorts are the TCP ports a node process listens on. A host rule that drops only other
 // ports (the owner's rule against an old SSH port, say) does not touch the product. 20000 to 20255
@@ -30,11 +37,16 @@ type PortRange struct{ Lo, Hi uint32 }
 // FilterEvery is how often the agent reads the ruleset (7.5: every 10 minutes).
 const FilterEvery = 10 * time.Minute
 
-// nftTimeout bounds one `nft -j list ruleset`; a busy nft is not a fault of the host.
+// UnknownRounds is how many reads in a row may fail before the host counts as unchecked. One
+// failure is a busy nft; this many, FilterEvery apart, is a check that does not run.
+const UnknownRounds = 3
+
+// nftTimeout bounds one `nft list ruleset`; a busy nft is not a fault of the host.
 const nftTimeout = 20 * time.Second
 
 // maxRuleset bounds the output read: a host with a very large ruleset is not made to cost the
-// agent memory without limit.
+// agent memory without limit. It is this call's own bound, far above that of other commands,
+// because thousands of rules (an iptables block list) pass sysx.MaxOutput even in terse form.
 const maxRuleset = 32 << 20
 
 // HostFilter reads the ruleset and says whether a table that is not the agent's (ownFamily and
@@ -44,14 +56,14 @@ const maxRuleset = 32 << 20
 func HostFilter(ctx context.Context, run sysx.Runner, ownFamily, ownTable string) (bad, known bool) {
 	rctx, cancel := context.WithTimeout(ctx, nftTimeout)
 	defer cancel()
-	out, err := run.Run(rctx, nil, "nft", "-j", "list", "ruleset")
-	if err != nil || len(out) > maxRuleset {
+	out, err := sysx.RunLimit(rctx, run, maxRuleset, nil, "nft", "-j", "-t", "list", "ruleset")
+	if err != nil {
 		return false, false
 	}
 	return JudgeRuleset(out, ownFamily, ownTable, ProductPorts)
 }
 
-// JudgeRuleset is HostFilter on the bytes of `nft -j list ruleset`. It is pure, so a test feeds it
+// JudgeRuleset is HostFilter on the bytes of `nft -j -t list ruleset`. It is pure, so a test feeds it
 // the JSON of a real host.
 func JudgeRuleset(js []byte, ownFamily, ownTable string, product []PortRange) (bad, known bool) {
 	var top struct {

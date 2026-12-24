@@ -71,8 +71,8 @@ func New(now func() time.Time) (*Server, error) {
 	s.pages = newPageCache(func(hash []byte) bool {
 		return s.link.send(&sock.BlockMsg{Type: sock.BlockNeedPage, NeedPage: &sock.NeedPage{Hash: hash}})
 	}, now)
-	s.keys = newKeyring(func(endpoint, account []byte) bool {
-		return s.link.send(&sock.BlockMsg{Type: sock.BlockNeedKey, NeedKey: &sock.NeedKey{Endpoint: endpoint, Account: account}})
+	s.keys = newKeyring(func(endpoint, account []byte, soft bool) bool {
+		return s.link.send(&sock.BlockMsg{Type: sock.BlockNeedKey, NeedKey: &sock.NeedKey{Endpoint: endpoint, Account: account, Soft: soft}})
 	}, lm.cache.purge, now)
 	return s, nil
 }

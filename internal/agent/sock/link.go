@@ -161,9 +161,10 @@ type Target struct {
 	Port  uint16 `json:"port"`
 }
 
-// LinkVerdict is the answer to a lookup. Tag is opaque to the proxy and comes back
-// in `open` after a restart. Kind 1 carries Targets; kind 2 the three fields that
-// the proxy hands the block process.
+// LinkVerdict is the answer to a lookup. Tag comes back in `open` after a restart;
+// of it the proxy reads only the charged account, for the loop rule (p4b-proxy 5.6).
+// Kind 1 carries Targets; kind 2 the three fields that the proxy hands the block
+// process.
 type LinkVerdict struct {
 	ID       uint64   `json:"id"`
 	Kind     uint8    `json:"kind"`
@@ -172,6 +173,10 @@ type LinkVerdict struct {
 	Endpoint []byte   `json:"endpoint,omitempty"`
 	Account  []byte   `json:"account,omitempty"`
 	PageHash []byte   `json:"page_hash,omitempty"`
+	// Down makes a kind 2 verdict the page of a location with no usable exit (p4b-proxy 6.5). The
+	// proxy only copies it into the serve frame. Absent when false, so a peer of the version
+	// before it is affected only while a location is down.
+	Down bool `json:"down,omitempty"`
 }
 
 // Left is the dial a move leaves behind after 5 s with no byte (5.5): the target it
@@ -348,14 +353,14 @@ func (v *LinkVerdict) check() error {
 	}
 	switch v.Kind {
 	case VerdictNone:
-		if len(v.Targets) != 0 || len(v.Endpoint) != 0 || len(v.Account) != 0 || len(v.PageHash) != 0 {
+		if len(v.Targets) != 0 || len(v.Endpoint) != 0 || len(v.Account) != 0 || len(v.PageHash) != 0 || v.Down {
 			return errors.New("sock: a none verdict carries more")
 		}
 	case VerdictProxy:
 		if n := len(v.Targets); n < 1 || n > MaxTargets {
 			return errors.New("sock: a proxy verdict has 1 to 3 targets")
 		}
-		if len(v.Endpoint) != 0 || len(v.Account) != 0 || len(v.PageHash) != 0 {
+		if len(v.Endpoint) != 0 || len(v.Account) != 0 || len(v.PageHash) != 0 || v.Down {
 			return errors.New("sock: a proxy verdict carries block fields")
 		}
 		for i := range v.Targets {
@@ -382,6 +387,11 @@ func (v *LinkVerdict) check() error {
 		}
 		if err := lenIs("page_hash", v.PageHash, 0, 32); err != nil {
 			return err
+		}
+		// A down page is ours alone (p4b-proxy 6.5): a tenant's page named beside it would be
+		// drawn where the visitor is to be told that the location is down.
+		if v.Down && len(v.PageHash) != 0 {
+			return errors.New("sock: a down verdict names a page")
 		}
 	default:
 		return errors.New("sock: unknown verdict kind")

@@ -19,13 +19,54 @@ ExecStart=/usr/local/bin/ctrlz-node dns
 Restart=always
 RestartSec=2s
 LimitCORE=0
+# A crash must put no client address and no queried name into the journal (SC 5.2a). The
+# runtime writes panic values, tracebacks and its own fatal errors to standard error, and a
+# fatal error inside the runtime (a fault on a mapped catalogue table, a stack overflow) prints
+# every goroutine whatever GOTRACEBACK says. So standard error goes nowhere and the node writes
+# its own lines, which hold no query and no client, to standard output. systemd still records
+# how the process ended. GOTRACEBACK is the second wall.
+StandardOutput=journal
+StandardError=null
+Environment=GOTRACEBACK=none
 LimitNOFILE=262144
 # Last to go under memory pressure (5.4): the proxy and the slots go first.
 OOMScoreAdjust=-500
+# A stop for a fault, not a reservation: a heap that grows without end kills this unit, and
+# Restart= brings it back, before it takes the rest of the host with it. A share of the host's
+# memory and not a number, because what a healthy node holds grows with its clients: the answer
+# cache alone counts to 576 MiB, and each open connection adds to that. The collector's soft
+# limit below it (GOMEMLIMIT) takes no percentage, so install/apply.sh writes it to a drop-in
+# (10-limits.conf) from the host's memory.
+MemoryMax=75%
+# MemoryMax counts memory only, so without this a growing heap is swapped out first: the host
+# thrashes, the stop comes late, and client addresses, queried names and the cookie secret are
+# written to the disk.
+MemorySwapMax=0
 # proxy.sock is served here (p4b-proxy 2.1, 5.1); the directory is made by tmpfiles.d. The
 # analytics spool (p5-analytics 4.4) is the other: dns adds sealed files to these two
 # directories and nowhere else; the agent owns them and the rest of the tree.
 ReadWritePaths=/run/ctrlz-link /var/lib/ctrlz/spool/log /var/lib/ctrlz/spool/cnt
+# The state disk is shared with the agent, which stores policy, revocations and certificates on
+# it, so a dns that was taken over must not be able to fill it where the spool caps do not look.
+# The private /tmp and /var/tmp are on that disk and dns uses neither. It makes no directory
+# (one of its own, with files in it, is something the agent cannot remove) and reserves no
+# blocks: fallocate has a second door, ioctl (FS_IOC_RESVSP and its relatives), which reserves
+# blocks that no length and no listing shows, and a filter cannot refuse only some ioctl
+# requests, so ioctl is refused whole. io_uring goes too, because it makes directories past a
+# syscall filter. No file it writes comes near 8 MiB (the agent takes at most 4). What stays
+# possible is many deleted files held open, which only the end of this process frees, and empty
+# files by the million, which use up the inodes and no byte. The agent restarts this unit when
+# the disk runs short of either and the spool does not account for it, or when the spool fills
+# as fast as it is emptied.
+# Files in /dev/shm, message queues and shared memory segments hold memory that outlives this
+# process and is then counted against no ceiling. The link directory, which must stay writable,
+# is emptied by the next start. It is on the host's /run, which is smaller than the ceiling
+# below, so the agent also restarts this unit when /run runs short.
+InaccessiblePaths=/tmp /var/tmp /dev/shm -/dev/mqueue
+PrivateIPC=yes
+SystemCallFilter=~mkdir mkdirat fallocate ioctl io_uring_setup
+SystemCallErrorNumber=EPERM
+LimitFSIZE=8M
 
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE

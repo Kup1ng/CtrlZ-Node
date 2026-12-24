@@ -31,7 +31,7 @@ func (c *failConn) Write(b []byte) (int, error) {
 func keyHeld(s *Server, acct []byte) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	_, err := s.keys.get(ctx, ids(9), acct)
+	_, err := s.keys.get(ctx, ids(9), acct, false)
 	return err == nil
 }
 
@@ -130,17 +130,11 @@ func TestUnblockQuotaNotSpentWhenAgentIsAway(t *testing.T) {
 	h.s.ServeAgent(block.Conn)
 	t.Cleanup(func() { agent.Close() })
 	got := make(chan *sock.UnblockMsg, 1)
-	go func() {
-		for {
-			m, err := agent.Recv()
-			if err != nil {
-				return
-			}
-			if m.Type == sock.BlockUnblock {
-				got <- m.Unblock
-			}
+	go readAgent(agent, func(m *sock.BlockMsg) {
+		if m.Type == sock.BlockUnblock {
+			got <- m.Unblock
 		}
-	}()
+	})
 	if r := h.post(f, tok, "hi", ""); r.StatusCode != 200 {
 		t.Fatalf("after the agent returned: status %d", r.StatusCode)
 	}

@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"time"
 
 	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
@@ -18,6 +20,12 @@ import (
 // maxReportsPerApply bounds the QuarantineReports one Apply sends (the hub keeps
 // 60 an hour per node anyway, 5.3).
 const maxReportsPerApply = 64
+
+// retryReportsPerHour bounds the failed fetches the Retries report in an hour. A blob the hub
+// keeps serving wrong is asked for every 15 to 30 s while it cuts an Endpoint, and the hub
+// counts every report against its 60 an hour before it drops a repeat, so without a bound
+// they would push out the reports of the cut Endpoints (cutReportsPerHour).
+const retryReportsPerHour = 20
 
 var errNoEntries = errors.New("agent: the hub has no entry past applied_seq")
 
@@ -38,16 +46,21 @@ func (a *Agent) logLoop(ctx context.Context) {
 	}
 	lastRetry := a.now()
 	for ctx.Err() == nil {
+		// Here and not with the Retry below, which a hub that is gone never lets come
+		// round: the second look at refused blobs needs no hub (p4-nodes 7.2a).
+		a.judgeAgain()
+		a.headNews.Store(false) // this pass looks at all the notices have named so far
 		progressed, err := a.syncOnce(ctx)
 		switch {
 		case err != nil && !errors.Is(err, context.Canceled):
 			fails++
-			if !sleep(ctx, transfer.Backoff(fails)) {
+			if !a.pause(ctx, transfer.Backoff(fails), nil) {
 				return
 			}
 			continue
 		case progressed:
 			fails = 0
+			a.repairCuts(ctx, false) // a long catch-up must not keep a damaged file waiting
 			continue
 		}
 		fails = 0
@@ -55,26 +68,9 @@ func (a *Agent) logLoop(ctx context.Context) {
 			lastRetry = a.now()
 			a.retryWanted(ctx)
 		}
-		t := time.NewTimer(poll)
-		select {
-		case <-ctx.Done():
-			t.Stop()
+		if !a.pause(ctx, poll, a.logWake) {
 			return
-		case <-a.logWake:
-		case <-t.C:
 		}
-		t.Stop()
-	}
-}
-
-func sleep(ctx context.Context, d time.Duration) bool {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-t.C:
-		return true
 	}
 }
 
@@ -175,13 +171,63 @@ func (a *Agent) raiseHead(seq uint64) {
 }
 
 // retryWanted gives the wanted blobs another chance, which is a separate pass
-// from an entry (9.7 item 2). A Retry the next entry cancels keeps what it
-// fetched.
+// from an entry (9.7 item 2). It runs on the log worker, so news of an entry or of
+// a file to write again ends it (cutTracker.interrupt); what it fetched is kept.
+//
+// A failed Retry goes to afterApply too: it may have built the image an earlier
+// call could not, before the write that failed, and dns must be told of that one.
 func (a *Agent) retryWanted(ctx context.Context) {
-	res := a.app.Retry(ctx)
-	if res.Err != nil {
+	ctx, end := a.cuts.begin(ctx, a.now())
+	defer end()
+	// A head that rose since this pass began is work that goes first. Checked after begin,
+	// so that a notice cannot fall between the check and the registration.
+	if a.headNews.Load() || ctx.Err() != nil {
 		return
 	}
+	res := a.app.Retry(ctx)
+	a.unsaid(&res.Report)
+	a.afterApply([]apply.Result{res}, 0)
+}
+
+// unsaid takes out of the report of a Retry what a Retry has reported in the last hour, and the
+// failed fetches over retryReportsPerHour. A verdict comes once and is never held back by the
+// bound. Only the log worker calls it.
+func (a *Agent) unsaid(rep *quarantine.Report) {
+	now := a.now()
+	for k, at := range a.retrySaid {
+		if now.Sub(at) >= time.Hour {
+			delete(a.retrySaid, k)
+		}
+	}
+	if a.retrySaid == nil {
+		a.retrySaid = map[string]time.Time{}
+	}
+	fresh := func(list []quarantine.Failure, most int) (out []quarantine.Failure) {
+		for _, f := range list {
+			k := fmt.Sprintf("%d %x %s %s", f.Scope, f.Item, f.Reason, f.Section)
+			if _, said := a.retrySaid[k]; said || len(a.retrySaid) >= most {
+				continue
+			}
+			a.retrySaid[k] = now
+			out = append(out, f)
+		}
+		return out
+	}
+	rep.Quarantined = fresh(rep.Quarantined, math.MaxInt)
+	rep.Failed = fresh(rep.Failed, retryReportsPerHour)
+}
+
+// judgeAgain makes the second look at refused blobs once it is due.
+func (a *Agent) judgeAgain() {
+	res, ran := a.app.JudgeAgain()
+	if !ran {
+		return
+	}
+	// Once for a fault, not once for each try: a failed look is made again until it works.
+	if res.Err != nil && !a.judgeFailed {
+		a.al.Alert(alert.Alert{Code: alert.StateDamaged, Detail: "refused blobs could not be judged again"})
+	}
+	a.judgeFailed = res.Err != nil
 	a.afterApply([]apply.Result{res}, 0)
 }
 
@@ -240,6 +286,7 @@ func (a *Agent) afterApply(results []apply.Result, took time.Duration) {
 	// (ImageAck, which wakes the sweep): the commit moves AppliedSeq entry by entry and
 	// before the image swap, the swap can fail, and dns can fail to open the image, and in
 	// each case dns still serves the old image that the revocation covers (5.5).
+	a.tellCuts()
 	a.syncProbeTargets()
 	a.afterMembership()
 	a.pokeTable()

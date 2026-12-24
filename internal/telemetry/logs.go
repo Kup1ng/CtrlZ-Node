@@ -29,6 +29,7 @@ type logEvent struct {
 	qname []byte
 	chain [][]byte
 	cbuf  []byte
+	rest  bool // its place in the queue is counted in the shared count of its account shard
 }
 
 // keptChain is how many names of a chain a row holds: the first 33, cut at the last whole name
@@ -135,6 +136,8 @@ func (r *Recorder) logLoop(done <-chan struct{}) {
 	defer t.Stop()
 	add := func(l *logEvent) {
 		defer r.evPool.Put(l)
+		// The row has left the queue, whatever becomes of it.
+		r.leftQueue(l)
 		row := r.row(l)
 		// The contract's own check, so the hub never has to refuse this row.
 		if wire.ValidateLogRow(row, l.e.At.Unix()+1) != nil {
@@ -147,7 +150,7 @@ func (r *Recorder) logLoop(done <-chan struct{}) {
 			return
 		}
 		// The rest of the cost beyond the 1 that Record took (the budget counts bytes too).
-		r.chargeRest(l.e.Endpoint, l.e.Protocol == commonv1.Protocol_PROTOCOL_UDP, int64(wire.LogRowCost(row))-1)
+		r.chargeRest(&l.e, int64(wire.LogRowCost(row))-1)
 		if len(rows) > 0 && row.Ts/86400 != firstAt.Unix()/86400 {
 			cut()
 		}

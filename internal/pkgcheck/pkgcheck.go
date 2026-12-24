@@ -225,6 +225,13 @@ func lines(text string) [][]string {
 	return out
 }
 
+// DNSMemoryMax is the memory ceiling of ctrlz-dns, a share of the host's memory.
+const DNSMemoryMax = "75%"
+
+// The soft limit of its collector must leave this many points of the host's memory below the
+// ceiling: the collector does not count socket buffers or mapped tables, and the ceiling does.
+const dnsMemoryMargin = 10
+
 // What 7.1 fixes, in one place. A change here is a change of the design.
 var (
 	unitNames = []string{"ctrlz-dns", "ctrlz-agent", "ctrlz-proxy", "ctrlz-unbound", "ctrlz-unbound-free", "ctrlz-block", "ctrlz-xrayctl", "ctrlz-xray@"}
@@ -236,6 +243,24 @@ var (
 	// DNSWritable are the dns unit's ReadWritePaths: its socket directory and the two
 	// directories it adds spool files to.
 	DNSWritable = []string{"/run/ctrlz-link", "/var/lib/ctrlz/spool/log", "/var/lib/ctrlz/spool/cnt"}
+	// dnsDiskLimits keep a dns that was taken over from filling the state disk outside the
+	// spool caps (no other writable place on it, no directory, no reserved blocks through
+	// either system call, no large file) and from leaving memory behind it that no ceiling
+	// counts. Each is one value, so that no second line can take it back.
+	dnsDiskLimits = [][2]string{
+		{"InaccessiblePaths", "/tmp /var/tmp /dev/shm -/dev/mqueue"},
+		{"PrivateIPC", "yes"},
+		{"SystemCallFilter", "~mkdir mkdirat fallocate ioctl io_uring_setup"},
+		{"SystemCallErrorNumber", "EPERM"},
+		{"LimitFSIZE", "8M"},
+	}
+	// noSwapUnits hold client addresses, queried names or keys in memory, and none of it may
+	// be written to the disk.
+	noSwapUnits = []string{"ctrlz-agent", "ctrlz-block", "ctrlz-dns", "ctrlz-proxy"}
+	// xrayUnits are the units left out of the traceback rule. Their standard error goes to
+	// null, which the rule requires of them in its place, and their settings belong to the
+	// Xray work (p4b-proxy 7.5, 7.6).
+	xrayUnits = map[string]bool{"ctrlz-xray@": true, "ctrlz-xrayctl": true}
 	// AgentWritable are the agent unit's ReadWritePaths.
 	AgentWritable = []string{"/etc/ctrlz/chrony", "/etc/ctrlz/unbound", "/etc/ctrlz/xray", "/var/lib/ctrlz"}
 	// runDirs are the run directories of P4b (p4b-proxy 3.3): owner, group, mode.
@@ -475,6 +500,18 @@ func checkUnits(units map[string]Unit, acc Accounts, dirs []Dir, bad func(string
 		if len(u.Words("Service.SupplementaryGroups")) > 0 {
 			bad("%s: groups come from accounts.conf, not SupplementaryGroups", name)
 		}
+		if strings.HasPrefix(one("Service.ExecStart"), nodeBinary+" ") {
+			checkQuietCrash(name, u, bad)
+			if !xrayUnits[name] {
+				checkQuietStderr(name, u, bad)
+			}
+		}
+	}
+
+	for _, n := range noSwapUnits {
+		if v, _ := units[n].One("Service.MemorySwapMax"); v != "0" {
+			bad("%s: MemorySwapMax is %q, want 0", n, v)
+		}
 	}
 
 	dns := units["ctrlz-dns"]
@@ -489,6 +526,16 @@ func checkUnits(units map[string]Unit, acc Accounts, dirs []Dir, bad func(string
 	}
 	// The spool directories are the agent's, shared by group: dns adds files and cannot replace
 	// a directory (p5-analytics 4.4).
+	for _, l := range dnsDiskLimits {
+		if v, _ := dns.One("Service." + l[0]); v != l[1] {
+			bad("ctrlz-dns: %s is %q, want %q", l[0], v, l[1])
+		}
+	}
+	// A ceiling as a share of the host, not a number: it stops a runaway heap on a node of any
+	// size, and grows with the clients a larger node is given (p4-nodes 7.1).
+	if v, _ := dns.One("Service.MemoryMax"); v != DNSMemoryMax {
+		bad("ctrlz-dns: MemoryMax is %q, want %s", v, DNSMemoryMax)
+	}
 	for _, p := range []string{"/var/lib/ctrlz/spool/log", "/var/lib/ctrlz/spool/cnt"} {
 		if d := dirOf(dirs, p); d.Owner != "ctrlz-agent" || d.Group != "ctrlz" || d.Mode != "2770" {
 			bad("directory %s must be ctrlz-agent ctrlz 2770, have %+v", p, d)
@@ -610,6 +657,55 @@ func checkUnits(units map[string]Unit, acc Accounts, dirs []Dir, bad func(string
 	}
 }
 
+// nodeBinary is the Go program every service of ours runs.
+const nodeBinary = "/usr/local/bin/ctrlz-node"
+
+// quietCrash is the assignment every Go service carries. With it an unrecovered panic prints
+// its value and no goroutine; without it the output gets the argument words of each frame,
+// which hold client addresses and the first bytes of queried names (SC 5.2a, No trace). It is
+// the second wall (checkQuietStderr is the first), and it does not quiet a fatal error of the
+// runtime itself.
+const quietCrash = "GOTRACEBACK=none"
+
+// checkQuietCrash holds one Go unit to quietCrash: given, to nothing else, and with no other
+// line that could take it away. EnvironmentFile overrides Environment, and
+// UnsetEnvironment removes from it.
+func checkQuietCrash(name string, u Unit, bad func(string, ...any)) {
+	if xrayUnits[name] {
+		if v, _ := u.One("Service.StandardError"); v != "null" {
+			bad("%s: StandardError must be null while the unit is left out of %s", name, quietCrash)
+		}
+		return
+	}
+	var given []string
+	for _, w := range u.Words("Service.Environment") {
+		if w = strings.Trim(w, `"'`); strings.HasPrefix(w, "GOTRACEBACK=") {
+			given = append(given, w)
+		}
+	}
+	if len(given) != 1 || given[0] != quietCrash {
+		bad("%s: Environment must give %s, once and to nothing else; it gives %q", name, quietCrash, given)
+	}
+	for _, k := range []string{"Service.EnvironmentFile", "Service.UnsetEnvironment"} {
+		if len(u[k]) > 0 {
+			bad("%s: %s could take %s away", name, k, quietCrash)
+		}
+	}
+}
+
+// checkQuietStderr holds a service that sees clients to the first wall: the runtime writes panic
+// values, tracebacks and fatal errors to standard error, and prints every goroutine for a fatal
+// error of its own whatever quietCrash says, so none of it may reach the journal. The node's own
+// lines go to standard output, which must therefore stay.
+func checkQuietStderr(name string, u Unit, bad func(string, ...any)) {
+	if v, _ := u.One("Service.StandardError"); v != "null" {
+		bad("%s: StandardError is %q, want null", name, v)
+	}
+	if v, _ := u.One("Service.StandardOutput"); v != "journal" {
+		bad("%s: StandardOutput is %q, want journal", name, v)
+	}
+}
+
 func checkPolkit(p Polkit, bad func(string, ...any)) {
 	if p.User != "ctrlz-agent" {
 		bad("polkit: the rule is for user %q, want ctrlz-agent", p.User)
@@ -708,8 +804,34 @@ func checkHost(coredump, sysctl, chrony string, bad func(string, ...any)) {
 
 // checkScripts holds the greppable half of the install rules; the container test
 // holds the rest by running the script.
+var reDNSGoLimit = regexp.MustCompile(`(?m)^DNS_GOMEMLIMIT_PERCENT=([0-9]+)$`)
+
+// checkDNSGoLimit holds apply.sh to writing GOMEMLIMIT for ctrlz-dns, below the unit's
+// ceiling, in the drop-in that systemd reads with the unit.
+func checkDNSGoLimit(apply string, bad func(string, ...any)) {
+	var limit, ceiling int
+	if m := reDNSGoLimit.FindStringSubmatch(apply); m != nil {
+		fmt.Sscan(m[1], &limit)
+	}
+	fmt.Sscan(strings.TrimSuffix(DNSMemoryMax, "%"), &ceiling)
+	if limit <= 0 || limit > ceiling-dnsMemoryMargin {
+		bad("apply.sh: DNS_GOMEMLIMIT_PERCENT must be at least %d below MemoryMax=%s", dnsMemoryMargin, DNSMemoryMax)
+	}
+	for _, s := range []string{
+		"\tput_dns_memory_limit\n",
+		`Environment=GOMEMLIMIT=%sMiB`,
+		"$((kb * DNS_GOMEMLIMIT_PERCENT / 100 / 1024))",
+		">/etc/systemd/system/ctrlz-dns.service.d/10-limits.conf",
+	} {
+		if !strings.Contains(apply, s) {
+			bad("apply.sh: the GOMEMLIMIT drop-in of ctrlz-dns is not written (%q is missing)", strings.TrimSpace(s))
+		}
+	}
+}
+
 func checkScripts(node, apply string, bad func(string, ...any)) {
 	node, apply = code(node), code(apply)
+	checkDNSGoLimit(apply, bad)
 	if strings.Contains(node, "--token ") || strings.Contains(node, "--token=") {
 		bad("node.sh takes the token on stdin only")
 	}
@@ -947,6 +1069,15 @@ func checkP4bUnits(units map[string]Unit, bad func(string, ...any)) {
 		inacc := " " + strings.Join(units[n].Words("Service.InaccessiblePaths"), " ") + " "
 		if !strings.Contains(inacc, " /var/lib/ctrlz ") || !strings.Contains(inacc, " -/run/ctrlz ") {
 			bad("%s: /var/lib/ctrlz and /run/ctrlz must be inaccessible", n)
+		}
+		// Neither uses a temporary file, and the private ones are on the state disk.
+		if !strings.Contains(inacc, " /tmp ") || !strings.Contains(inacc, " /var/tmp ") {
+			bad("%s: /tmp and /var/tmp must be inaccessible", n)
+		}
+		// What is written to either stays in memory after the process and is counted
+		// against no ceiling.
+		if !strings.Contains(inacc, " /dev/shm ") || val(n, "Service.PrivateIPC") != "yes" {
+			bad("%s: /dev/shm must be inaccessible and PrivateIPC yes", n)
 		}
 		if got := units[n].Words("Service.TemporaryFileSystem"); len(got) != 1 || got[0] != "/etc/ctrlz:ro" {
 			bad("%s: /etc/ctrlz must be an empty tmpfs", n)

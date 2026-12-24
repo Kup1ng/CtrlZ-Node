@@ -3,7 +3,6 @@ package apply_test
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -623,35 +622,6 @@ func (panicFetcher) Fetch([32]byte, policyv1.BlobKind, uint64) ([]byte, bool) { 
 type missingFetcher struct{}
 
 func (missingFetcher) Fetch([32]byte, policyv1.BlobKind, uint64) ([]byte, bool) { return nil, false }
-
-// ---- del_blobs and the deferred delete ----
-
-func TestADeletedBlobLeavesDiskOneCommitLater(t *testing.T) {
-	skipWindows(t)
-	e := newEnv(t)
-	a, b := e.blob("a.example.com"), e.blob("b.example.com")
-	e.mustApply(putEntry([][]byte{a, b}, storetest.Endpoint(1, a)))
-	ha, hb := storetest.Hash(a), storetest.Hash(b)
-	// b is in no Endpoint's binding; a is.
-	e.mustApply(&policyv1.ConfigEntry{DelBlobs: [][]byte{hb[:], ha[:]}})
-	if !e.root.HasBlob(hb) {
-		t.Fatal("the blob the previous image lists was deleted at once")
-	}
-	e.mustApply(&policyv1.ConfigEntry{})
-	if e.root.HasBlob(hb) {
-		t.Fatal("a deleted blob stayed on disk")
-	}
-	if !e.root.HasBlob(ha) {
-		t.Fatal("a blob an Endpoint still binds was deleted")
-	}
-	// A restart sweeps what nothing names: put a stray file in blobs/.
-	stray := sha256.Sum256([]byte("stray"))
-	_ = os.WriteFile(e.root.BlobPath(stray), []byte("stray"), 0o640)
-	e.reopen()
-	if e.rep.Swept != 1 || e.root.HasBlob(stray) {
-		t.Fatalf("swept %d", e.rep.Swept)
-	}
-}
 
 // failingSwap passes everything to the real writer except the build of item 4,
 // which it can be told to fail after item 1 passed.

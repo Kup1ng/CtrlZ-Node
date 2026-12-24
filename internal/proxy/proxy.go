@@ -58,6 +58,8 @@ type Options struct {
 	Retry time.Duration
 	// Sweep is the pass of the memory check, 1 s by default.
 	Sweep time.Duration
+	// BindRetry is the wait before a failed bind is tried again, 5 s by default.
+	BindRetry time.Duration
 }
 
 // The reasons of a refusal, as counted and reported in `state` (5.2 step 7).
@@ -77,10 +79,11 @@ const (
 	rIdle
 	rAge
 	rListen
+	rLoop
 	nReasons
 )
 
-var reasonNames = [nReasons]string{"rate", "evicted", "source", "sniff", "name", "lookup_cap", "link", "none", "iran", "dial", "serve", "mem", "idle", "age", "listen"}
+var reasonNames = [nReasons]string{"rate", "evicted", "source", "sniff", "name", "lookup_cap", "link", "none", "iran", "dial", "serve", "mem", "idle", "age", "listen", "loop"}
 
 // Proxy is the process's state. Make one with New and run it with Run.
 type Proxy struct {
@@ -95,6 +98,7 @@ type Proxy struct {
 	main, other *pool
 	rate        *rate
 	looks       *counter
+	loops       *loops
 
 	mu    sync.Mutex
 	conns map[uint64]*conn
@@ -129,6 +133,9 @@ func New(o Options) *Proxy {
 	if o.Sweep == 0 {
 		o.Sweep = time.Second
 	}
+	if o.BindRetry == 0 {
+		o.BindRetry = 5 * time.Second
+	}
 	if o.Logf == nil {
 		o.Logf = func(string, ...any) {}
 	}
@@ -141,6 +148,7 @@ func New(o Options) *Proxy {
 		other:     newPool(1, 1),
 		rate:      newRate(1, 1),
 		looks:     newCounter(1, 1),
+		loops:     newLoops(),
 		conns:     map[uint64]*conn{},
 		stateWake: make(chan struct{}, 1),
 		flushWake: make(chan struct{}, 1),
@@ -438,14 +446,17 @@ func (p *Proxy) accept(ln net.Listener, logical uint16) {
 func (p *Proxy) stateLoop(l *link) {
 	tick := time.NewTicker(10 * time.Second)
 	defer tick.Stop()
-	retry := time.NewTicker(5 * time.Second)
+	retry := time.NewTicker(p.o.BindRetry)
 	defer retry.Stop()
 	for {
 		select {
 		case <-l.done:
 			return
 		case <-retry.C:
+			// No frame of its own: ensureListening wakes this loop when `listening`
+			// changes, and between changes `state` goes out every 10 s only.
 			p.ensureListening()
+			continue
 		case <-tick.C:
 		case <-p.stateWake:
 		}

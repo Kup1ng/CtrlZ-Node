@@ -9,7 +9,7 @@ here=$(cd "$(dirname "$0")/../.." && pwd)
 "$here/scripts/go-pin-check.sh"
 export DEBIAN_FRONTEND=noninteractive
 sudo apt-get update -qq
-sudo apt-get install -y -qq --no-install-recommends unbound
+sudo apt-get install -y -qq --no-install-recommends unbound nftables
 dpkg-query -W -f='unbound package: ${Package} ${Version}\n' unbound
 unbound -V | head -n 1
 sh "$here/scripts/unbound-lab.sh"

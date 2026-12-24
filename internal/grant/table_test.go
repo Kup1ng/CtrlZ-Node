@@ -603,3 +603,145 @@ func TestWidenedLookupPicksTheLowestSource(t *testing.T) {
 		}
 	}
 }
+
+// An entry leaves a location that is down only where the rule of every other holder has the new
+// one (4.2), so that one tenant's query never sends another's connections outside its own rule.
+// Each row is a second tenant's Put against the holder of the first. It fails when a fixed
+// holder is moved, when the other holder's set or the dial host is not looked at, when an entry
+// leaves a location that is up, and when a Put with no Dead, as every forwarded one is, moves it.
+func TestAnEntryLeavesADeadLocationOnlyWithinEveryRule(t *testing.T) {
+	dead := func(l uint16) bool { return l == 1 }
+	both := []uint16{1, 2}
+	auto := Holder{Pick: PickAuto, Set: both}
+	safe := Outcome{Kind: KindRedirect, Location: 2, Dial: "\x04safe\x00"}
+	for _, c := range []struct {
+		label string
+		held  Holder // the first tenant's, on location 1
+		out   Outcome
+		dead  func(uint16) bool
+		moved bool
+	}{
+		{"an Auto holder whose set has it", auto, outL2, dead, true},
+		{"a Random holder whose set has it", Holder{Pick: PickRandom, Set: both}, outL2, dead, true},
+		{"a fixed holder", Holder{}, outL2, dead, false},
+		{"a set without the new location", Holder{Pick: PickAuto, Set: []uint16{1, 3}}, outL2, dead, false},
+		{"another dial host", auto, safe, dead, false},
+		{"a location that is up", auto, outL2, func(uint16) bool { return false }, false},
+		{"a Put with no Dead", auto, outL2, nil, false},
+	} {
+		t.Run(c.label, func(t *testing.T) {
+			tb := tbl(newClock())
+			h := c.held
+			h.Endpoint, h.Account, h.Ident = ep(1), ep(1), ep(1)
+			if r := tb.Put(&PutReq{Name: nameX, Source: srcA, Out: outL1, Holder: h, Validated: true}); r.Verdict != Ok {
+				t.Fatalf("setup: %+v", r)
+			}
+			r := tb.Put(&PutReq{Name: nameX, Source: srcA, Out: c.out, Validated: true, Joins: yes, Dead: c.dead,
+				Holder: Holder{Endpoint: ep(2), Account: ep(2), Ident: ep(2), Pick: PickAuto, Set: both}})
+			want := outL1
+			if c.moved {
+				want = c.out
+			}
+			if r.Verdict != Ok || r.Out != want {
+				t.Fatalf("got %+v, want the entry on %+v", r, want)
+			}
+			if hit, ok := tb.Lookup(srcA, 0, nameX, WidthExact); !ok || hit.Out != want || len(hit.Holders) != 2 {
+				t.Fatalf("no holder leaves by a move or a join: %+v %v", hit, ok)
+			}
+		})
+	}
+}
+
+// An accepted forward is asked for again only while the location is down, and a failed ask takes
+// the trust from that one holder's copy (6.5 item 4). Two accounts share the entry. It fails when
+// SentAt is trusted for ever, when a location that is up is asked about, when every query asks,
+// when a failed ask makes the holder alone or touches the other account's holder, when a later
+// acceptance does not restore the trust, and when a block page is asked about.
+func TestAPeersAcceptanceIsAskedAgainWhileTheLocationIsDown(t *testing.T) {
+	c := newClock()
+	tb := tbl(c)
+	down := false
+	req := func(e byte) *PutReq {
+		return &PutReq{Name: nameX, Source: srcA, Out: outL1, Validated: true, Joins: yes, Privileged: true,
+			Holder: Holder{Endpoint: ep(e), Account: ep(e), Ident: ep(e)}, Confirm: func(uint16) bool { return down }}
+	}
+	accept := func(e byte) { tb.Sent(nameX, srcA, ep(e), [16]byte{}, "accepted") }
+	for _, e := range []byte{1, 2} {
+		if r := tb.Put(req(e)); !r.Offer || r.Ask || tb.PeerHolds(&r.Holder) {
+			t.Fatalf("a new holder of %d: %+v", e, r)
+		}
+		accept(e)
+	}
+	c.advance(PeerFresh)
+	if r := tb.Put(req(1)); r.Offer {
+		t.Fatalf("asked with the location up: %+v", r)
+	}
+	down = true
+	if r := tb.Put(req(1)); !r.Offer || !r.Ask || !tb.PeerHolds(&r.Holder) {
+		t.Fatalf("an acceptance of a minute ago is asked for again and still believed: %+v", r)
+	}
+	if r := tb.Put(req(1)); r.Offer {
+		t.Fatalf("asked twice in a row: %+v", r)
+	}
+	c.advance(PeerFresh + time.Second)
+	for _, e := range []byte{1, 2} {
+		r := tb.Put(req(e))
+		if tb.PeerHolds(&r.Holder) {
+			t.Fatalf("holder %d: an acceptance of two minutes ago is still believed", e)
+		}
+		accept(e)
+		if tb.Reload(nameX, srcA, &r.Holder); !tb.PeerHolds(&r.Holder) {
+			t.Fatalf("holder %d: not believed after the peer accepted again: %+v", e, r.Holder)
+		}
+	}
+	c.advance(PeerFresh)
+	one, two := tb.Put(req(1)).Holder, tb.Put(req(2)).Holder
+	tb.Doubt(nameX, srcA, ep(1), [16]byte{})
+	tb.Reload(nameX, srcA, &one)
+	tb.Reload(nameX, srcA, &two)
+	if tb.PeerHolds(&one) || one.Alone {
+		t.Fatalf("after a failed ask the copy is not believed and the holder is not alone: %+v", one)
+	}
+	if !tb.PeerHolds(&two) {
+		t.Fatalf("the other account's copy lost its trust: %+v", two)
+	}
+	c.advance(PeerFresh)
+	if r := tb.Put(req(1)); !r.Ask {
+		t.Fatalf("after a failed ask the next one comes a minute later: %+v", r)
+	}
+	accept(1)
+	if r := tb.Put(req(1)); !tb.PeerHolds(&r.Holder) {
+		t.Fatalf("an accepted ask does not restore the trust: %+v", r)
+	}
+
+	// A source that is not validated cannot ask. It is sent to TCP when the answer it would get
+	// names our own node only because the acceptance is old.
+	unvalidated := func() Verdict {
+		r := req(1)
+		r.Validated = false
+		return tb.Put(r).Verdict
+	}
+	c.advance(2 * PeerFresh)
+	if v := unvalidated(); v != Ok {
+		t.Fatalf("still believed: verdict %d", v)
+	}
+	c.advance(time.Second)
+	if v := unvalidated(); v != Validate {
+		t.Fatalf("old: verdict %d", v)
+	}
+	down = false
+	if v := unvalidated(); v != Ok {
+		t.Fatalf("old, location up: verdict %d", v)
+	}
+
+	// A block page rests on no location: it is never asked about.
+	bp := req(3)
+	bp.Name, bp.Out = []byte("\x01y\x04test\x00"), Outcome{Kind: KindBlockPage}
+	bp.Confirm = func(uint16) bool { return true }
+	tb.Put(bp)
+	tb.Sent(bp.Name, srcA, ep(3), [16]byte{}, "accepted")
+	c.advance(3 * PeerFresh)
+	if r := tb.Put(bp); r.Offer {
+		t.Fatalf("a block page was asked about: %+v", r)
+	}
+}

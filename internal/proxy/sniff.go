@@ -49,10 +49,11 @@ func (r *recorder) Read(p []byte) (int, error) {
 // Write pretends: nothing may reach the client from the TLS layer.
 func (r *recorder) Write(p []byte) (int, error) { return len(p), nil }
 
-// sniffTLS reads a ClientHello from c and returns its server name and every byte it
-// read. The standard library parses it, so record splits and large hellos (post
-// quantum key shares) are its business and not ours.
-func sniffTLS(c net.Conn, deadline time.Time) (name string, recorded []byte, err error) {
+// sniffTLS reads a ClientHello from c and returns its server name, every byte it
+// read, and the ClientHello message inside those bytes. The standard library parses
+// it, so record splits and large hellos (post quantum key shares) are its business
+// and not ours.
+func sniffTLS(c net.Conn, deadline time.Time) (name string, recorded, hello []byte, err error) {
 	_ = c.SetReadDeadline(deadline)
 	defer c.SetReadDeadline(time.Time{})
 	rec := &recorder{Conn: c}
@@ -65,9 +66,36 @@ func sniffTLS(c net.Conn, deadline time.Time) (name string, recorded []byte, err
 	herr := tls.Server(rec, cfg).Handshake()
 	if herr == nil || !errors.Is(herr, errSniffStop) {
 		// A hello that did not parse, a read that failed or the limit.
-		return "", rec.buf, errBadRequest
+		return "", rec.buf, nil, errBadRequest
 	}
-	return name, rec.buf, nil
+	hello, ok := helloMessage(rec.buf)
+	if !ok {
+		// crypto/tls skips a warning alert between records, which no client sends
+		// first. Such a hello could not be compared (5.6), so it is refused.
+		return "", rec.buf, nil, errBadRequest
+	}
+	return name, rec.buf, hello, nil
+}
+
+// helloMessage is the ClientHello handshake message of the recorded bytes: the
+// payloads of the handshake records from the first one on, cut at the length that
+// the message itself gives. The loop rule compares this and not the bytes (5.6).
+func helloMessage(rec []byte) ([]byte, bool) {
+	var msg []byte
+	for len(rec) >= 5 && rec[0] == 22 {
+		n := int(rec[3])<<8 | int(rec[4])
+		if len(rec) < 5+n {
+			break
+		}
+		msg = append(msg, rec[5:5+n]...)
+		rec = rec[5+n:]
+		if len(msg) >= 4 {
+			if end := 4 + (int(msg[1])<<16 | int(msg[2])<<8 | int(msg[3])); len(msg) >= end {
+				return msg[:end], true
+			}
+		}
+	}
+	return nil, false
 }
 
 // httpFirst is what the first request of a port 80 connection says.
@@ -75,6 +103,7 @@ type httpFirst struct {
 	Host     string // the host to look up, from Host or the absolute-form target
 	Movable  bool   // GET or HEAD with no body: the request may be sent to a later target
 	Recorded []byte
+	Head     int // the length of the request line and headers in Recorded
 }
 
 // sniffHTTP reads the first request. A CONNECT, and an absolute-form target whose
@@ -86,7 +115,8 @@ func sniffHTTP(c net.Conn, deadline time.Time) (*httpFirst, error) {
 	_ = c.SetReadDeadline(deadline)
 	defer c.SetReadDeadline(time.Time{})
 	rec := &recorder{Conn: c}
-	req, err := http.ReadRequest(bufio.NewReaderSize(rec, MaxSniff))
+	br := bufio.NewReaderSize(rec, MaxSniff)
+	req, err := http.ReadRequest(br)
 	if err != nil {
 		return nil, errBadRequest
 	}
@@ -108,7 +138,8 @@ func sniffHTTP(c net.Conn, deadline time.Time) (*httpFirst, error) {
 	}
 	movable := (req.Method == http.MethodGet || req.Method == http.MethodHead) &&
 		req.ContentLength <= 0 && len(req.TransferEncoding) == 0
-	return &httpFirst{Host: hostOnly(host), Movable: movable, Recorded: rec.buf}, nil
+	// ReadRequest takes the head from the reader and leaves the body in it.
+	return &httpFirst{Host: hostOnly(host), Movable: movable, Recorded: rec.buf, Head: len(rec.buf) - br.Buffered()}, nil
 }
 
 // rawHost is the Host header as the client wrote it. net/http folds an absolute-form

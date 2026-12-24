@@ -38,8 +38,8 @@ func TestCorruptStateKeepsTheBlobsTheImageServes(t *testing.T) {
 	if e.rep.Load.Corrupt == nil || e.a.AppliedSeq() != 0 {
 		t.Fatalf("%+v", e.rep)
 	}
-	if e.rep.Swept != 0 {
-		t.Fatalf("%d blobs swept from under the image that is served", e.rep.Swept)
+	if e.rep.Orphans != 0 {
+		t.Fatalf("%d blobs of the image that is served were taken for orphans", e.rep.Orphans)
 	}
 	im := e.current()
 	for _, d := range [][]byte{a, b} {
@@ -55,15 +55,23 @@ func TestCorruptStateKeepsTheBlobsTheImageServes(t *testing.T) {
 	if e.push.Table() == nil {
 		t.Fatal("no zone table in use after the state was lost")
 	}
-	// A later start, once a snapshot has built a new state, sweeps normally: what
-	// neither the state nor the image names is deleted.
+	// What neither the state nor the image names is noted by the next start and goes once
+	// dns has acknowledged an image; the files of the served image stay.
 	stray := storetest.Hash(storetest.Blob(t, "stray.example.com"))
 	if err := e.root.PutBlob(stray, storetest.Blob(t, "stray.example.com")); err != nil {
 		t.Fatal(err)
 	}
 	e.reopen()
+	if e.rep.Orphans != 1 || !e.root.HasBlob(stray) {
+		t.Fatalf("orphans %d: a start deletes nothing", e.rep.Orphans)
+	}
+	e.serve()
+	e.a.Retry(context.Background())
 	if e.root.HasBlob(stray) {
 		t.Fatal("a stray blob was kept")
+	}
+	if !e.root.HasBlob(storetest.Hash(a)) || !e.root.HasBlob(storetest.Hash(b)) {
+		t.Fatal("a blob of the served image was deleted")
 	}
 }
 

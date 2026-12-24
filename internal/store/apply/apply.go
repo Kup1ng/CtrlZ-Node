@@ -23,21 +23,28 @@
 //  6. image/current is renamed to the new image. The image is what dns serves
 //     from, so it changes last, only for a state that is already durable.
 //
+// A blob that left the state keeps its file until dns says it serves an image
+// without it (blobgc.go). Every call deletes what has been released before it writes
+// anything, so a full disk cannot keep the files that fill it.
+//
 // A failure of steps 4 or 5 undoes step 3 and leaves the old state in memory and
 // on disk; the agent retries the entry. A failure of step 6 (the state is
 // committed) keeps the new state and marks the image stale, and the next call
 // rebuilds it, so the node never reports an entry as applied that a restart
-// would not find.
+// would not find. A start whose image does not match its state and cannot build one
+// does the same, as long as image/current opens (Open).
 //
 // Retry (the wanted list, no entry) and ApplySnapshot (a node that is new or
-// behind the log) go through the same commit.
+// behind the log) go through the same commit. A hash that did not open is judged
+// again under another build, at the start or a while after it, until one such look
+// has worked (refused.go).
 //
 // Everything here is serialised by one mutex: Apply is serial by contract (a
 // hard_disable or a claim delete waits behind it), and so is Retry. What an entry
 // waits for is bounded: every call takes a context that ends its fetches, an entry
 // or snapshot stops fetching once its failing fetches have used
-// Config.FailedFetchBudget, and a Retry is cancelled by the next entry that
-// arrives (beginEntry).
+// Config.FailedFetchBudget, a Retry does too, and it is cancelled by the next entry
+// that arrives (beginEntry).
 package apply
 
 import (
@@ -47,7 +54,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -73,6 +82,10 @@ import (
 // (7.2) is at most about 1000 long; twice that leaves room for a snapshot that is
 // late. Provisional.
 const DefaultLogKeep = 2000
+
+// DefaultRejudgeDelay is the Config.RejudgeAfter of a node: well past the upgrade watch of
+// 60 s (upgrade.WatchSeconds), after which a failed build is no longer put back by itself.
+const DefaultRejudgeDelay = 5 * time.Minute
 
 // DefaultFailedFetchBudget bounds what failing fetches may cost one call of the
 // entry stream. With the 60 s limit of one fetch (D31) an Apply is held for at most
@@ -120,6 +133,21 @@ type Config struct {
 	// SnapshotSource.
 	Head    func(ctx context.Context) (seq uint64, entryHash [32]byte, err error)
 	LogKeep uint64 // 0 means DefaultLogKeep
+	// Decoder names the build that judges blobs (the node's version). What a state refused
+	// under another name is judged again (p4-nodes 7.2a).
+	Decoder string
+	// RejudgeAfter is how long after Open that second look waits for JudgeAgain; 0 makes
+	// it in Open. A node waits, because the look may switch an Endpoint to a blob that only
+	// this build opens: while the upgrade watch can still put the build before back, that
+	// build would find the Endpoint with no binding it can use, and lose the one it has now.
+	// An Endpoint that is cut has none to lose, so what keeps it cut is judged in Open.
+	RejudgeAfter time.Duration
+	// BlobGrace is how long after dns acknowledged an image the files only older ones
+	// name are kept (0 means DefaultBlobGrace).
+	BlobGrace time.Duration
+	// Mono times BlobGrace and the restore of a profile file; nil means time.Now, whose
+	// monotonic reading a step of the node's clock does not move.
+	Mono func() time.Time
 	// FailedFetchBudget is how long one ApplyEntry or ApplySnapshot may spend on
 	// fetches that fail before it stops fetching (0 means DefaultFailedFetchBudget).
 	FailedFetchBudget time.Duration
@@ -141,8 +169,26 @@ type Applier struct {
 	floorBlobs [][32]byte
 	// floorSet is floorBlobs as a set. The blobs are on disk, verified by their hash
 	// when read, and a call that needs one takes it from there before asking the hub.
-	floorSet   map[[32]byte]struct{}
-	deferredGC map[[32]byte]struct{}
+	floorSet map[[32]byte]struct{}
+	// floorImage is that image, nil when there is no floor: what dns serves then, so the
+	// earlier binding of an Endpoint and the Endpoints that are cut are read from it
+	// (keepServed, ServedCuts).
+	floorImage *image.Image
+	// judgeOwed says that the state holds verdicts of another build that JudgeAgain is to
+	// look at, not before judgeAt. cutAt, when set, is when it looks again at only those
+	// that keep an Endpoint cut, after a look that failed. Both are times of cfg.Mono.
+	judgeOwed      bool
+	judgeAt, cutAt time.Time
+	// doomed are the blob files that wait for dns to move on, each with the first image
+	// that does not list it (blobgc.go).
+	doomed map[[32]byte]imageID
+	// unsure are the blobs that a state whose write reported an error names and cur does
+	// not. That state may be the one on disk, so they are not noted until another write
+	// succeeds (holdBack).
+	unsure map[[32]byte]struct{}
+	acks   acks
+	// restored is when each profile file was last looked at for dns (RestoreProfile).
+	restored map[[32]byte]time.Time
 
 	// pm guards the two fields below. It is never held across work, so an entry can
 	// always reach it while a Retry holds mu.
@@ -160,8 +206,20 @@ type OpenReport struct {
 	Load  store.LoadReport
 	Push  push.LoadResult
 	Image ImageAtStart
-	// Swept is how many blob files that nothing names were deleted.
-	Swept int
+	// Orphans is how many blob files that nothing names were found. They are deleted once
+	// dns acknowledges an image, never at start.
+	Orphans int
+	// RejudgeErr is why the blobs another build refused could not be judged again in Open. The
+	// node starts with the state as loaded, and JudgeAgain or the next start tries again.
+	RejudgeErr error
+	// ServedTaken is how many cut Endpoints got their binding back from an image of the
+	// state's own seq, which says the state file was older than that image.
+	ServedTaken int
+	// SaveErr is why the state repaired after a lost blob, or from the served image, could not
+	// be saved. The node runs on it, and a later load makes the same repair from the same files.
+	SaveErr error
+	// ImageErr is why Image is ImageStale.
+	ImageErr error
 }
 
 // ImageAtStart is what Open found about image/current.
@@ -171,10 +229,17 @@ const (
 	ImageOK ImageAtStart = iota + 1
 	ImageRebuilt
 	ImageNone // nothing applied yet, so no image to build
+	// ImageStale is an image that does not match the state and could not be built again.
+	// dns keeps it and the next call builds the new one.
+	ImageStale
 )
 
 // Open loads the state, repairs what a crash or rot left, loads the table
 // writer from the state's membership and makes image/current match the state.
+//
+// A write that fails does not stop the node while there is an image for dns. dns serves
+// image/current whether or not the agent runs, and only a running agent can tell it of a
+// revocation, take the next entry and delete the files that fill the disk.
 func Open(cfg Config) (*Applier, OpenReport, error) {
 	if cfg.Root == nil || cfg.Fetcher == nil || cfg.Tables == nil {
 		return nil, OpenReport{}, errors.New("apply: Root, Fetcher and Tables are required")
@@ -188,21 +253,44 @@ func Open(cfg Config) (*Applier, OpenReport, error) {
 	if cfg.Now == nil {
 		cfg.Now = func() int64 { return time.Now().Unix() }
 	}
-	a := &Applier{cfg: cfg, deferredGC: map[[32]byte]struct{}{}}
+	if cfg.BlobGrace == 0 {
+		cfg.BlobGrace = DefaultBlobGrace
+	}
+	if cfg.Mono == nil {
+		cfg.Mono = time.Now
+	}
+	a := &Applier{cfg: cfg, doomed: map[[32]byte]imageID{}, unsure: map[[32]byte]struct{}{}}
 	var rep OpenReport
 	cur, lrep, err := cfg.Root.LoadApplied()
 	if err != nil {
 		return nil, rep, err
 	}
-	rep.Load, a.cur = lrep, cur
-	a.adoptServedImage()
+	rep.Load = lrep
+	switch {
+	case cur.Decoder == cfg.Decoder:
+	case len(cur.Q.Quarantined) == 0 && len(cur.Blocked) == 0:
+		cur.Decoder = cfg.Decoder // nothing is refused; the next commit records the name
+	default:
+		// Before adoptServedImage, which puts the served image's membership into the
+		// state in memory.
+		if next, err := a.rejudge(cur); err != nil {
+			rep.RejudgeErr = err
+		} else {
+			cur = next
+		}
+		now := cfg.Mono()
+		a.judgeOwed, a.judgeAt = cfg.RejudgeAfter > 0 && cur.Decoder != cfg.Decoder, now.Add(cfg.RejudgeAfter)
+		if a.judgeOwed && rep.RejudgeErr != nil {
+			a.cutAt = now.Add(cutLookAgain)
+		}
+	}
+	a.cur = cur
+	rep.ServedTaken = a.adoptServedImage()
 	a.appliedSeq.Store(cur.Q.AppliedSeq)
-	if len(lrep.Lost) > 0 {
+	if len(lrep.Lost) > 0 || rep.ServedTaken > 0 {
 		// The state in memory is the repaired one; persist it so the wanted list
 		// and the degraded Endpoints survive another restart.
-		if err := cfg.Root.SaveApplied(cur); err != nil {
-			return nil, rep, fmt.Errorf("apply: save repaired state: %w", err)
-		}
+		rep.SaveErr = cfg.Root.SaveApplied(cur)
 	}
 	rep.Push = cfg.Tables.Load(cur.Member, cfg.Now())
 	rep.Image = ImageNone
@@ -216,19 +304,43 @@ func Open(cfg Config) (*Applier, OpenReport, error) {
 		}
 		rep.Image = ImageOK
 		if !ok {
-			if _, err := a.publishImage(a.cur); err != nil {
+			switch _, err := a.publishImage(a.cur); {
+			case err == nil:
+				rep.Image = ImageRebuilt
+			case a.imageOpens():
+				// Why it differs does not matter (another build's state encoding, a second
+				// look, a swap that the last run did not get through, a lost blob), and
+				// neither does an older seq: it is what dns serves already. fixImage builds the
+				// new one.
+				a.imageStale = true
+				rep.Image, rep.ImageErr = ImageStale, err
+			default:
 				return nil, rep, fmt.Errorf("apply: build the image at start: %w", err)
 			}
-			rep.Image = ImageRebuilt
 		}
 	}
 	// An image that a cut left behind (built, never made current) is of no use.
 	if cn, err := image.CurrentName(cfg.Root.Path(store.DirImage)); err == nil {
 		_ = image.Prune(cfg.Root.Path(store.DirImage), cn)
 	}
-	rep.Swept = a.sweepBlobs()
+	// After a failed second look the save may have reached the disk although it reported
+	// an error (a failed sync of the directory), and the state there then names what that
+	// look promoted. Only a blob that was refused can be one of those, so they are left
+	// to the next start, which looks again. Everything else is noted all the same: on a
+	// full disk it may be what has to go before anything can be written.
+	var promotable map[[32]byte]reason.Code
+	if rep.RejudgeErr != nil {
+		promotable = cur.Q.Quarantined
+	}
+	rep.Orphans = a.noteOrphans(promotable)
 	a.trimQuarantine()
 	return a, rep, nil
+}
+
+// imageOpens reports whether there is an image/current that dns can serve.
+func (a *Applier) imageOpens() bool {
+	_, err := image.OpenCurrent(a.cfg.Root.Path(store.DirImage))
+	return err == nil
 }
 
 // adoptServedImage handles an image/current that is ahead of the state: the state
@@ -241,12 +353,23 @@ func Open(cfg Config) (*Applier, OpenReport, error) {
 // with no table until the hub answers). The image itself is the durable record of
 // the floor, so a restart finds the same situation. The state stays where it is,
 // so the agent asks for a snapshot at or above the floor (ApplyEntries).
-func (a *Applier) adoptServedImage() {
+//
+// A state copied back from before a Retry or a second look bound an Endpoint has
+// the seq of the image that call built, so it sets no floor, and the image built
+// from it would cut what dns serves. There an Endpoint the state cuts takes the
+// image's binding: it has none of its own that could be newer. One that is not cut
+// may have a newer one than the image, after a cut between the state write and the
+// image swap, and keeps it. It returns how many Endpoints it gave a binding so.
+func (a *Applier) adoptServedImage() (taken int) {
 	im, err := image.OpenCurrent(a.cfg.Root.Path(store.DirImage))
-	if err != nil || im.Seq() <= a.cur.Q.AppliedSeq {
-		return
+	if err != nil || im.Seq() < a.cur.Q.AppliedSeq {
+		return 0
+	}
+	if im.Seq() == a.cur.Q.AppliedSeq {
+		return a.takeServed(a.cur, im, slices.Collect(maps.Keys(a.cur.Q.Degraded)))
 	}
 	a.floor.Store(im.Seq())
+	a.floorImage = im
 	a.floorBlobs = im.Blobs()
 	a.floorSet = make(map[[32]byte]struct{}, len(a.floorBlobs))
 	for _, h := range a.floorBlobs {
@@ -257,6 +380,7 @@ func (a *Applier) adoptServedImage() {
 	if enabled, qps, version, ok := im.FreeDNS(); ok {
 		a.cur.FreeDNS = &policyv1.FreeDns{Enabled: enabled, Qps: qps, Version: version}
 	}
+	return 0
 }
 
 // newRec makes the recorder of one call. While there is a floor, the blobs of the
@@ -319,9 +443,13 @@ func (a *Applier) ApplyEntry(ctx context.Context, stored []byte) (res Result) {
 	defer a.mu.Unlock()
 	defer func() {
 		if r := recover(); r != nil {
-			res = Result{Err: errors.New("apply: panic while applying an entry")}
+			// The image rebuilt before the panic is current: dns must still hear of it.
+			res = Result{Err: errors.New("apply: panic while applying an entry"), Image: res.Image, ImageErr: res.ImageErr}
 		}
 	}()
+	// Before the first write of the call: on a full disk the released files are the
+	// room it needs, and a call that fails must not be what keeps them.
+	a.deleteReleased()
 	a.fixImage(&res)
 
 	entry, derr := wire.DecodeEntry(stored)
@@ -342,12 +470,18 @@ func (a *Applier) ApplyEntry(ctx context.Context, stored []byte) (res Result) {
 	work := a.cur.Clone()
 	rec := a.newRec(ctx, a.cfg.FailedFetchBudget)
 	defer rec.cleanup()
+	if derr == nil {
+		rec.own = namedBy(entry)
+	}
 	rep := quarantine.Apply(work.Q, stored, rec)
 	if !rep.Advanced {
 		res.Report = rep
 		return res
 	}
+	rec.settleCursor(work.Q, a.cur.Q.WantedCursor)
 	reconcileDegraded(work.Q)
+	a.noteRefusals(work, a.cur.Q.Pending, entry.DelEndpoints, entry.PutEndpoints, rec.fetched)
+	endDeletedVerdicts(work, entry.DelBlobs)
 	if entry.PairTable != nil {
 		work.Member = entry.PairTable
 	}
@@ -360,7 +494,28 @@ func (a *Applier) ApplyEntry(ctx context.Context, stored []byte) (res Result) {
 		// nothing that is served (p6-catalog 11.3).
 		work.Catalog = entry.Catalog
 	}
+	// The entry that brings the state to the floor is the first whose image is built from the
+	// state again: what the replay could not bind is taken from the image it replaces.
+	if fl := a.floor.Load(); fl != 0 && work.Q.AppliedSeq >= fl {
+		a.keepServed(work)
+		rep.Degraded = slices.DeleteFunc(rep.Degraded, func(id [16]byte) bool { return !work.Q.Degraded[id] })
+	}
 	return a.commit(commitArgs{work: work, rep: rep, rec: rec, stored: stored, seq: entry.Seq, pt: entry.PairTable, res: res})
+}
+
+// namedBy is the hashes an entry names itself: its blobs and what its Endpoints
+// bind. quarantine.Apply fetches them before it walks the wanted list.
+func namedBy(entry *policyv1.ConfigEntry) map[[32]byte]bool {
+	named := map[[32]byte]bool{}
+	for _, ref := range entry.PutBlobs {
+		named[[32]byte(ref.Hash)] = true
+	}
+	for _, ep := range entry.PutEndpoints {
+		for _, hb := range bindingHashes(ep) {
+			named[[32]byte(hb)] = true
+		}
+	}
+	return named
 }
 
 type commitArgs struct {
@@ -442,10 +597,11 @@ func (a *Applier) commit(c commitArgs) Result {
 			return fail(fmt.Errorf("apply: build image: %w", err), undo)
 		}
 	}
-	if err := a.cfg.Root.WriteApplied(stateBytes); err != nil {
+	if err := a.cfg.Root.WriteApplied(work, stateBytes); err != nil {
 		if imgName != "" {
 			_ = os.RemoveAll(a.cfg.Root.Path(store.DirImage, imgName))
 		}
+		a.holdBack(work.Q)
 		return fail(fmt.Errorf("apply: write state: %w", err), undo)
 	}
 	// Committed.
@@ -454,7 +610,9 @@ func (a *Applier) commit(c commitArgs) Result {
 	res.Report = c.rep
 	if below {
 		res.Image, _ = image.CurrentName(a.cfg.Root.Path(store.DirImage))
-		a.after(old, work, c.resetLogTo, a.floorBlobs)
+		current, _ := imageIDOf(res.Image)
+		a.after(old, work, c.resetLogTo, current, a.floorBlobs, nil)
+		a.deleteReleased()
 		return res
 	}
 	var floorBlobs [][32]byte
@@ -462,76 +620,88 @@ func (a *Applier) commit(c commitArgs) Result {
 		// The state has reached the image that was being served: from here the image
 		// is built from the state again, and the old image's blobs are released.
 		a.floor.Store(0)
-		floorBlobs, a.floorBlobs, a.floorSet = a.floorBlobs, nil, nil
+		floorBlobs, a.floorBlobs, a.floorSet, a.floorImage = a.floorBlobs, nil, nil, nil
 	}
 	if err := a.swapImage(imgName); err != nil {
 		a.imageStale = true
 		res.ImageErr = err
 	} else {
 		a.imageStale = false
-		res.Image = imgName
+		// What fixImage could not publish earlier in this call is overtaken: dns gets
+		// this image, and is not behind.
+		res.Image, res.ImageErr = imgName, nil
 	}
-	a.after(old, work, c.resetLogTo, nil)
-	if res.ImageErr == nil {
-		for _, h := range floorBlobs {
-			a.deferredGC[h] = struct{}{}
-		}
-	}
+	built, _ := imageIDOf(imgName)
+	a.after(old, work, c.resetLogTo, built, nil, floorBlobs)
+	a.deleteReleased()
 	return res
 }
 
 // after is the cleanup that follows a commit. None of it can change what the
-// node serves, so a failure is ignored: the next Open sweeps again. keep lists
-// blobs that a served image still holds although the state does not name them.
-func (a *Applier) after(old, work *store.Applied, resetLogTo uint64, keep [][32]byte) {
+// node serves, so a failure is ignored: the next Open looks again.
+//
+// since is the first image that does not list what left the state: the one this
+// commit built, or the current one below the floor. served are blobs that the
+// current image still lists although the state does not name them, and released
+// those of an image the state has just caught up with.
+func (a *Applier) after(old, work *store.Applied, resetLogTo uint64, since imageID, served, released [][32]byte) {
 	if resetLogTo != 0 {
 		_, _ = a.cfg.Root.PruneLog(resetLogTo)
 	} else if k := a.cfg.LogKeep; work.Q.AppliedSeq > k {
 		_, _ = a.cfg.Root.PruneLog(work.Q.AppliedSeq - k)
 	}
-	// A blob that left the state is deleted one commit later: the image before this
-	// one is still on disk and dns may still read it, so its files stay until that
-	// image is pruned too.
-	now := map[[32]byte]struct{}{}
-	collect := func(q *quarantine.State, into map[[32]byte]struct{}) {
-		for h := range q.Profiles {
-			into[h] = struct{}{}
-		}
-		for h, ok := range q.BlockPages {
-			if ok {
-				into[h] = struct{}{}
-			}
-		}
-	}
 	// Set-aside bytes are evidence for a verdict that lives in the state. They go when
 	// the verdict does (a snapshot that no longer names the hash) and, past a size
 	// cap, oldest first, so a hub that keeps sending bad blobs cannot fill the disk
-	// the state is written to (r4-4). Nothing reads them but an admin, so there is
-	// no need to wait a commit as with blobs.
+	// the state is written to (r4-4). Nothing reads them but an admin, so unlike blobs
+	// they wait for nothing.
 	if quarantineChanged(old.Q, work.Q) {
 		a.trimQuarantine()
 	}
-	collect(work.Q, now)
-	for _, h := range keep {
-		now[h] = struct{}{}
+	now := blobsOf(work.Q)
+	// A blob that came back is wanted again, and gets a new note if it leaves again.
+	for h := range now {
+		delete(a.doomed, h)
 	}
-	oldSet := map[[32]byte]struct{}{}
-	collect(old.Q, oldSet)
-	for h := range a.deferredGC {
-		if _, inNew := now[h]; inNew {
-			continue
-		}
-		if _, inOld := oldSet[h]; inOld {
-			continue
-		}
-		_ = a.cfg.Root.DeleteBlob(h)
+	a.settleUnsure(now, since)
+	left := blobsOf(old.Q)
+	for _, h := range served {
+		delete(left, h)
 	}
-	a.deferredGC = map[[32]byte]struct{}{}
-	for h := range oldSet {
+	for _, h := range released {
+		left[h] = struct{}{}
+	}
+	for h := range left {
 		if _, ok := now[h]; !ok {
-			a.deferredGC[h] = struct{}{}
+			a.doomed[h] = since
 		}
 	}
+}
+
+// settleUnsure follows a state write that succeeded: no earlier failed one is on disk any
+// more, so what only that one held open is noted like any file that left the state. open are
+// the blobs the written state holds open and since is the first image without the others.
+func (a *Applier) settleUnsure(open map[[32]byte]struct{}, since imageID) {
+	for h := range a.unsure {
+		if _, ok := open[h]; !ok {
+			a.doomed[h] = since
+		}
+	}
+	clear(a.unsure)
+}
+
+// blobsOf is every blob file a state holds open.
+func blobsOf(q *quarantine.State) map[[32]byte]struct{} {
+	out := make(map[[32]byte]struct{}, len(q.Profiles)+len(q.BlockPages))
+	for h := range q.Profiles {
+		out[h] = struct{}{}
+	}
+	for h, ok := range q.BlockPages {
+		if ok {
+			out[h] = struct{}{}
+		}
+	}
+	return out
 }
 
 func tagOf(stateBytes []byte) string {
@@ -613,42 +783,6 @@ func (a *Applier) fixImage(res *Result) {
 	res.Image = name
 }
 
-// sweepBlobs deletes blob files that the state does not name and the current image
-// does not list: what a crash left between promoting a blob and committing the
-// state that names it, and what the deferred deletion above did not get to. The
-// image counts because a state that was lost or damaged is fresh and names nothing
-// while image/current still serves; sweeping by the state alone would delete every
-// file under the image dns is reading.
-func (a *Applier) sweepBlobs() int {
-	files, err := a.cfg.Root.ListBlobs()
-	if err != nil {
-		return 0
-	}
-	keep := map[[32]byte]bool{}
-	for h := range a.cur.Q.Profiles {
-		keep[h] = true
-	}
-	for h, ok := range a.cur.Q.BlockPages {
-		if ok {
-			keep[h] = true
-		}
-	}
-	if im, err := image.OpenCurrent(a.cfg.Root.Path(store.DirImage)); err == nil {
-		for _, h := range im.Blobs() {
-			keep[h] = true
-		}
-	}
-	n := 0
-	for _, h := range files {
-		if !keep[h] {
-			if a.cfg.Root.DeleteBlob(h) == nil {
-				n++
-			}
-		}
-	}
-	return n
-}
-
 // beginEntry marks that an entry (or a snapshot, which is part of the entry stream)
 // is coming and cancels the Retry that holds the mutex, if any. The returned func
 // ends the mark. Retry is off the entry stream and may be long (up to
@@ -696,9 +830,12 @@ func (a *Applier) Retry(ctx context.Context) (res Result) {
 	defer a.mu.Unlock()
 	defer func() {
 		if r := recover(); r != nil {
-			res = Result{Err: errors.New("apply: panic during retry")}
+			res = Result{Err: errors.New("apply: panic during retry"), Image: res.Image, ImageErr: res.ImageErr}
 		}
 	}()
+	// An idle node has no commit that would delete what dns has moved past. First, so
+	// that the image and the state below have the room.
+	a.deleteReleased()
 	a.fixImage(&res)
 	if len(a.cur.Q.Wanted) == 0 && len(a.cur.Q.Pending) == 0 {
 		return res
@@ -706,25 +843,32 @@ func (a *Applier) Retry(ctx context.Context) (res Result) {
 	ctx, done := a.retryContext(ctx)
 	defer done()
 	work := a.cur.Clone()
-	rec := a.newRec(ctx, 0)
+	// The failing fetches are bounded as an entry's are: the caller is the log worker, which
+	// applies the entries too, and the walk can hold 256 blobs.
+	rec := a.newRec(ctx, a.cfg.FailedFetchBudget)
+	rec.disk = true
 	defer rec.cleanup()
 	var rep quarantine.Report
 	if !recovered(func() { rep = quarantine.Retry(work.Q, rec) }) {
-		return Result{Err: errors.New("apply: panic inside retry"), Image: res.Image}
+		res.Err = errors.New("apply: panic inside retry")
+		return res
 	}
-	if rec.stopped {
-		// The walk went on past the point where fetching stopped and moved the
-		// cursor over hashes that were never asked for, or whose fetch was cut. Put it
-		// back to the last one that finished, or those hashes wait a whole lap of the
-		// list.
-		if rec.done {
-			work.Q.WantedCursor = rec.lastDone
-		} else {
-			work.Q.WantedCursor = a.cur.Q.WantedCursor
-		}
-	}
+	rec.settleCursor(work.Q, a.cur.Q.WantedCursor)
 	reconcileDegraded(work.Q)
+	a.noteRefusals(work, a.cur.Q.Pending, nil, nil, rec.fetched)
 	if !changed(a.cur.Q, work.Q, rep) {
+		// The cursor alone: it is saved, or a restart would begin the walk again, and
+		// no image is built. A Retry comes every few seconds while an Endpoint is cut,
+		// and a new image makes dns compile every Endpoint of the node again.
+		if work.Q.WantedCursor != a.cur.Q.WantedCursor {
+			if err := a.cfg.Root.SaveApplied(work); err != nil {
+				res.Err = fmt.Errorf("apply: save the wanted cursor: %w", err)
+				return res
+			}
+			a.cur = work
+			current, _ := a.currentID()
+			a.settleUnsure(blobsOf(work.Q), current)
+		}
 		res.Report = rep
 		return res
 	}
@@ -770,14 +914,13 @@ func recovered(fn func()) (ok bool) {
 	return true
 }
 
-// changed reports whether a Retry changed anything that must be saved: the cursor
-// moves on every pass over a non-empty list, so it counts too, or a restart would
-// start the walk again from the beginning.
+// changed reports whether a Retry changed anything an image must show, the wanted
+// cursor aside: that one moves on every pass over a list and is saved alone.
 func changed(old, work *quarantine.State, rep quarantine.Report) bool {
 	return len(rep.Promoted) > 0 || len(rep.Quarantined) > 0 ||
 		len(work.Profiles) != len(old.Profiles) || len(work.BlockPages) != len(old.BlockPages) ||
 		len(work.Quarantined) != len(old.Quarantined) || len(work.Wanted) != len(old.Wanted) ||
-		len(work.Pending) != len(old.Pending) || len(work.Degraded) != len(old.Degraded) || work.WantedCursor != old.WantedCursor
+		len(work.Pending) != len(old.Pending) || len(work.Degraded) != len(old.Degraded)
 }
 
 // Stored is one entry as the hub's FetchEntries gives it.
@@ -911,6 +1054,7 @@ func (a *Applier) ApplySnapshot(ctx context.Context, snap *signv1.Snapshot) (res
 			res = Result{Err: errors.New("apply: panic while applying a snapshot")}
 		}
 	}()
+	a.deleteReleased()
 	if err := validateSnapshot(snap); err != nil {
 		res.Report = quarantine.Report{Seq: snap.GetSeq(), Entry: &quarantine.Failure{Scope: quarantine.ScopeEntry, Seq: snap.GetSeq(), Reason: reason.BadSection, Section: "snapshot"}}
 		res.Err = err
@@ -941,12 +1085,16 @@ func (a *Applier) ApplySnapshot(ctx context.Context, snap *signv1.Snapshot) (res
 	defer rec.cleanup()
 
 	rep := quarantine.Report{Seq: snap.Seq}
+	pending, before := work.Q.Pending, work.Q.WantedCursor
 	if !settleWanted(ctx, work.Q, rec, &rep) {
 		res.Err = errors.New("apply: panic inside retry")
 		return res
 	}
+	rec.settleCursor(work.Q, before)
 	rep.Advanced = true
 	reconcileDegraded(work.Q)
+	a.noteRefusals(work, pending, nil, nil, rec.fetched)
+	a.keepServed(work)
 	for k, ok := range work.Q.Degraded {
 		if ok {
 			rep.Degraded = append(rep.Degraded, k)
@@ -1010,12 +1158,16 @@ func validateSnapshot(s *signv1.Snapshot) error {
 // that waits for a blob keeps its previous binding when that is still usable, as
 // quarantine.Apply does for a put (KeptPrevious, 9.7 item 4), and is degraded only
 // when it has none (items 2 and 7). Only what the snapshot names is carried:
-// anything else leaves the state, and its file is deleted one commit later.
+// anything else leaves the state, and its file goes when dns has moved on (blobgc.go).
 func fromSnapshot(s *signv1.Snapshot, cur *store.Applied) *store.Applied {
 	w := store.NewApplied()
 	q := w.Q
 	q.AppliedSeq = s.Seq
 	copy(q.Head[:], s.EntryHash)
+	w.Decoder = cur.Decoder
+	w.Refused = map[[32]byte]*policyv1.BlobRef{}
+	w.Blocked = map[[16]byte]*policyv1.EndpointRecord{}
+	refs := map[[32]byte]*policyv1.BlobRef{}
 
 	carry := func(h [32]byte, kind policyv1.BlobKind) {
 		if kind == policyv1.BlobKind_BLOB_KIND_BLOCK_PAGE {
@@ -1028,6 +1180,12 @@ func fromSnapshot(s *signv1.Snapshot, cur *store.Applied) *store.Applied {
 		// The same bytes always give the same verdict, so a quarantined hash stays so.
 		if why, bad := cur.Q.Quarantined[h]; bad {
 			q.Quarantined[h] = why
+			// A verdict older than the recording of kinds takes the kind the snapshot names.
+			if ref := cur.Refused[h]; ref != nil {
+				w.Refused[h] = ref
+			} else if ref := refs[h]; ref != nil {
+				w.Refused[h] = ref
+			}
 		}
 	}
 	settled := func(h [32]byte) bool {
@@ -1035,7 +1193,6 @@ func fromSnapshot(s *signv1.Snapshot, cur *store.Applied) *store.Applied {
 		_, bad := q.Quarantined[h]
 		return p || q.BlockPages[h] || bad
 	}
-	refs := map[[32]byte]*policyv1.BlobRef{}
 	for _, b := range s.Blobs {
 		h := [32]byte(b.Hash)
 		refs[h] = b
@@ -1082,8 +1239,11 @@ func fromSnapshot(s *signv1.Snapshot, cur *store.Applied) *store.Applied {
 			q.Endpoints[id] = e
 			q.Degraded[id] = true
 		}
-		// A quarantined hash can never arrive, so there is nothing to wait for.
-		if len(wants) > 0 && !bad {
+		// A quarantined hash can never arrive under this build, so there is nothing to wait
+		// for: the record is kept for the build that may open it.
+		if bad {
+			w.Blocked[id] = e
+		} else if len(wants) > 0 {
 			q.Pending[id] = &quarantine.Pending{Record: e, Wants: wants}
 		}
 	}

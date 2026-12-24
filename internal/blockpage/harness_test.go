@@ -116,12 +116,44 @@ func newHarness(t *testing.T) *harness {
 	return h
 }
 
-func (h *harness) agentLoop() {
+// readAgent hands fn every frame block sends the fake agent, until the connection
+// ends. It reads with no time limit: on Recv a reader ended without a word after its
+// 5 s limit of silence, so on a loaded machine the next need_page, need_key or
+// unblock was never answered and the test failed as if the product were at fault.
+// Sends keep their limit.
+func readAgent(agent *sockfake.Endpoint[sock.BlockMsg], fn func(*sock.BlockMsg)) {
+	// The deadline of an earlier Recv would stay on the connection until cleared.
+	_ = agent.Conn.SetReadDeadline(time.Time{})
 	for {
-		m, err := h.agent.Recv()
+		m, err := agent.Codec.Read(agent.Conn)
 		if err != nil {
 			return
 		}
+		fn(m)
+	}
+}
+
+// A frame that follows a silence longer than the fake agent's limit for one Recv is
+// still read.
+// Mutation: readAgent reading with Recv.
+func TestTheFakeAgentReadsOnThroughASilence(t *testing.T) {
+	block, agent := sockfake.BlockPair()
+	t.Cleanup(func() { agent.Close(); _ = block.Conn.Close() })
+	agent.Timeout = 50 * time.Millisecond // the limit a reader on Recv would have
+	got := make(chan struct{}, 1)
+	go readAgent(agent, func(*sock.BlockMsg) { got <- struct{}{} })
+	time.Sleep(300 * time.Millisecond)
+	// An error here means the reader is gone, which the wait below reports.
+	_ = block.Send(&sock.BlockMsg{Type: sock.BlockNeedPage, NeedPage: &sock.NeedPage{Hash: make([]byte, 32)}})
+	select {
+	case <-got:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the frame after the silence was not read")
+	}
+}
+
+func (h *harness) agentLoop() {
+	readAgent(h.agent, func(m *sock.BlockMsg) {
 		switch m.Type {
 		case sock.BlockNeedPage:
 			h.pageAsks.Add(1)
@@ -143,7 +175,7 @@ func (h *harness) agentLoop() {
 		case sock.BlockUnblock:
 			h.unblocks <- m.Unblock
 		}
-	}
+	})
 }
 
 func (h *harness) setAccount(acct []byte, a *authority) {

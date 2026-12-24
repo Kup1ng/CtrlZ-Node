@@ -130,6 +130,7 @@ func (a *Agent) systemLoop(ctx context.Context) {
 			a.hostFilter(ctx)
 		case <-hostTick.C:
 			a.hostChecks(ctx)
+			a.freeHeldSpace(ctx)
 			// A chrony restart that failed is tried again here (chrony.Update keeps
 			// on disk what it still owes).
 			a.updateChrony(ctx)
@@ -250,14 +251,32 @@ func runHostChecks(ctx context.Context, cfg Config, al alert.Alerter, nodeAddrs 
 
 // hostFilter is the check of p6-ops 7.5: the fault host_filter stands while a table of the host,
 // not the agent's, filters what reaches the node. An nft that cannot be asked leaves the fault as
-// it was, because a busy nft is no evidence of a change. The agent removes nothing.
+// it was, because a busy nft is no evidence of a change. When it cannot be asked for
+// UnknownRounds reads in a row the check is not running, and the same fault is raised: a node
+// that nobody looked at must not read as a healthy one. The journal says which of the two it
+// is, since the Heartbeat has no fault of its own for "not read". The agent removes nothing.
+//
+// Only systemLoop calls it, so the count needs no lock.
 func (a *Agent) hostFilter(ctx context.Context) {
 	if a.cfg.SkipHostChecks {
 		return
 	}
 	bad, known := hostcheck.HostFilter(ctx, a.cfg.Runner, "inet", nft.Table)
+	if ctx.Err() != nil {
+		return // the agent is stopping: the read was cut, not refused
+	}
 	if known {
+		if a.filterUnread >= hostcheck.UnknownRounds {
+			alert.Clear(a.al, alert.HostFilterUnread)
+		}
+		a.filterUnread = 0
 		a.cfg.Faults.Set(hubv1.NodeFault_NODE_FAULT_HOST_FILTER, bad)
+		return
+	}
+	a.filterUnread++
+	if a.filterUnread >= hostcheck.UnknownRounds {
+		a.al.Alert(alert.Alert{Code: alert.HostFilterUnread, Detail: "the host ruleset cannot be read, so its packet filter is not checked"})
+		a.cfg.Faults.Set(hubv1.NodeFault_NODE_FAULT_HOST_FILTER, true)
 	}
 }
 

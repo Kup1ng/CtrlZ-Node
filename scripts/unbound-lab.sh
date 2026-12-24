@@ -14,6 +14,14 @@
 # address added to lo, and it answers on port 53, which an unprivileged user may not bind until
 # net.ipv4.ip_unprivileged_port_start is lowered. Both are undone on exit when this script made them.
 #
+# TestUnitsOnRealSystemdLab (internal/pkgcheck) judges the node's own units on the
+# same systemd: a unit that crashes leaves no goroutine in the journal, and the memory ceiling
+# of ctrlz-dns is the cgroup limit the kernel holds. It installs throwaway units under /run.
+#
+# TestHostFilterRealNftLab (internal/agent/hostcheck) holds the host filter check against a real
+# nft on a ruleset over 1 MiB, inside a network namespace it makes and removes, so no rule of
+# this host is read or changed. It needs the nftables and iproute2 packages.
+#
 # The restart test (TestRestartSeenLab) needs a running systemd and the same root or sudo: it
 # installs a throwaway ctrlz-unbound.service under /run, restarts it from outside the supervisor
 # and expects the supervisor to see the new main process. It refuses a host that has that unit.
@@ -31,6 +39,11 @@ as_root() {
 
 if ! command -v unbound >/dev/null 2>&1 && [ ! -x /usr/sbin/unbound ]; then
   echo "unbound-lab: no unbound binary (apt-get install unbound)" >&2
+  exit 1
+fi
+
+if ! command -v nft >/dev/null 2>&1 && [ ! -x /usr/sbin/nft ]; then
+  echo "unbound-lab: no nft binary (apt-get install nftables)" >&2
   exit 1
 fi
 
@@ -73,7 +86,7 @@ as_root systemctl daemon-reload
 as_root systemctl start "$unit"
 
 status=0
-go test -tags=unboundlab -run '^(TestInjectionLab|TestRestartSeenLab|TestHealthProbeLab)$' -count=1 -v -timeout 10m ./internal/agent/unbound >"$out" 2>&1 || status=$?
+go test -tags=unboundlab -run '^(TestInjectionLab|TestRestartSeenLab|TestHealthProbeLab|TestUnitsOnRealSystemdLab|TestHostFilterRealNftLab)$' -count=1 -v -timeout 10m ./internal/agent/unbound ./internal/pkgcheck ./internal/agent/hostcheck >"$out" 2>&1 || status=$?
 cat "$out"
 [ "$status" = 0 ] || { echo "unbound-lab: a test failed" >&2; exit 1; }
 if grep -q -e '--- SKIP' -e 'no tests to run' "$out"; then
@@ -81,7 +94,7 @@ if grep -q -e '--- SKIP' -e 'no tests to run' "$out"; then
   exit 1
 fi
 for t in TestInjectionLab TestInjectionLab/identified TestInjectionLab/free TestInjectionLab/control_without_private-address \
-  TestRestartSeenLab \
+  TestRestartSeenLab TestUnitsOnRealSystemdLab TestHostFilterRealNftLab \
   TestHealthProbeLab TestHealthProbeLab/no_root_zone TestHealthProbeLab/isolated_root_zone TestHealthProbeLab/wrong_trust_anchor \
   TestHealthProbeLab/fresh_root_zone TestHealthProbeLab/fresh_root_zone_with_a_wrong_digest \
   TestHealthProbeLab/control_without_the_built-in_zone; do

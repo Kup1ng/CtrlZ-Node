@@ -136,48 +136,24 @@ var iranIn = [2]byte{'I', 'R'}
 
 // ---- T-064: a location that is not usable
 
-// 4.4 on the node: when a location has no healthy config, or leaves the list, a
-// Redirect to it is the built Bypass with location_unavailable and no Grant is
-// written, whatever the nftables guard says. Another tenant that redirects to a
-// location that is still usable keeps its Grant, and when the location returns the
-// first tenant is granted again. A Grant made before the loss gives no verdict.
+// 4.4 and 6.5 item 1 on the node: a location the pair no longer has (its bit is not in the
+// bitmap: the admin switched it off or deleted it) is out of the set. A Redirect to it is the
+// built Bypass with location_unavailable and no Grant is written, whether its configs still
+// answer or not. Another tenant that redirects to a location of the pair keeps its Grant. A
+// location that is in the set and only down is the other case (locdown_test.go). It fails when
+// the second pass of 6.5 ignores the bitmap.
 func TestALocationThatIsNotUsableBypassesAndWritesNoGrant(t *testing.T) {
-	w, g, _ := newProxyWorld(t)
-	l := &evlog{}
-	w.h.cfg.Recorder = l
-
-	// P1 and P2 each hold a Grant while both locations are healthy.
-	w.dot(epP1, "pub.example.com", dns.TypeA)
-	if g.Table().Holders() != 1 {
-		t.Fatalf("setup: %d holders", g.Table().Holders())
-	}
-	l.take()
-
-	withLocs := func(keep func(c *sock.LocationConfig) bool) *sock.Locations {
-		in := locs(true, "127.0.0.20:20001")
-		out := &sock.Locations{Guard: in.Guard, Direct: in.Direct}
-		for _, c := range in.Configs {
-			c := c
-			if keep(&c) {
-				out.Configs = append(out.Configs, c)
-			}
-		}
-		return out
-	}
-	for label, v := range map[string]*sock.Locations{
-		"no healthy config": withLocs(func(c *sock.LocationConfig) bool {
-			if c.Location == 5 {
-				c.Healthy = false
-			}
-			return true
-		}),
-		"the location left the list": withLocs(func(c *sock.LocationConfig) bool { return c.Location != 5 }),
+	w, g, _, l := downWorld(t, onlyLocation6)
+	for label, list := range map[string]*sock.Locations{
+		"its configs still answer": allUpList(),
+		"no healthy config":        downAt(5),
+		"it left the list":         without(5),
+		"the guard is off":         {},
 	} {
-		g.OnLocations(v)
-		before := g.Table().Holders()
+		g.OnLocations(list)
 		wantA(t, label+": true answer", w.dot(epP1, "pub2.example.com", dns.TypeA), "93.184.216.35")
-		if g.Table().Holders() != before {
-			t.Fatalf("%s: a Grant was written for an unavailable location", label)
+		if n := g.Table().Holders(); n != 0 {
+			t.Fatalf("%s: a Grant was written for a location out of the set", label)
 		}
 		if _, ok := g.Table().Lookup(srcLocal, 64500, wn("pub2.example.com"), grant.WidthExact); ok {
 			t.Fatalf("%s: the table holds a Grant for the name", label)
@@ -186,29 +162,15 @@ func TestALocationThatIsNotUsableBypassesAndWritesNoGrant(t *testing.T) {
 		if e.Action != sharedpolicy.ActionBypass || e.Flags&sharedpolicy.FlagLocationUnavailable == 0 {
 			t.Fatalf("%s: want Bypass with location_unavailable, got action %v flags %v", label, e.Action, e.Flags)
 		}
-		// The tenant whose location is still usable is granted as before.
+		g.OnLocations(allUpList())
+		// The tenant whose location is in the set is granted as before.
 		if got := aAddrs(w.dot(epP2, "pub3.example.com", dns.TypeA).Msg); len(got) != 2 || got[0] != selfDNSIP {
 			t.Fatalf("%s: tenant 2's location is usable, its answer is %v", label, got)
 		}
 		if e := one(t, l, label+" tenant 2"); e.Flags&sharedpolicy.FlagLocationUnavailable != 0 {
 			t.Fatalf("%s: tenant 2 was flagged", label)
 		}
-		g.Table().Drop(wn("pub3.example.com"), srcLocal, epID(epP2), [16]byte{}, [16]byte{})
-		// The Grant written before the loss gives no verdict: no target is left for 5.
-		if v := g.look(77, "pub.example.com"); v.Kind != sock.VerdictNone {
-			t.Fatalf("%s: a Grant for a lost location gave a verdict: %+v", label, v)
-		}
-	}
-	if g.count("no_location") == 0 {
-		t.Fatal("the lookup of the old Grant was not stopped for want of a location")
-	}
-	// The location returns: the same tenant is granted again.
-	g.OnLocations(locs(true, "127.0.0.20:20001"))
-	if got := aAddrs(w.dot(epP1, "pub2.example.com", dns.TypeA).Msg); len(got) != 2 || got[0] != selfDNSIP {
-		t.Fatalf("after the return: %v", got)
-	}
-	if e := one(t, l, "after the return"); e.Flags&sharedpolicy.FlagLocationUnavailable != 0 {
-		t.Fatal("the flag stayed after the location returned")
+		g.Table().Drop(wn("pub3.example.com"), srcLocal, epID(epP2), [16]byte{}, [16]byte{}, 0)
 	}
 }
 

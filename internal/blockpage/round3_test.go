@@ -16,7 +16,7 @@ func TestUnsentKeyAskDoesNotStartThePause(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
 	sent := 0
 	linkUp := false
-	k := newKeyring(func(_, _ []byte) bool {
+	k := newKeyring(func(_, _ []byte, _ bool) bool {
 		if !linkUp {
 			return false
 		}
@@ -27,20 +27,20 @@ func TestUnsentKeyAskDoesNotStartThePause(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if _, err := k.get(ctx, ids(1), ids(2)); err != ErrNoKey {
+	if _, err := k.get(ctx, ids(1), ids(2), false); err != ErrNoKey {
 		t.Fatalf("with the link down: %v", err)
 	}
 	linkUp = true
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel2()
-	_, _ = k.get(ctx2, ids(1), ids(2))
+	_, _ = k.get(ctx2, ids(1), ids(2), false)
 	if sent != 1 {
 		t.Fatalf("%d need_key sent after the link came back, want 1", sent)
 	}
 	// A sent ask still paces the next one.
 	ctx3, cancel3 := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel3()
-	_, _ = k.get(ctx3, ids(1), ids(2))
+	_, _ = k.get(ctx3, ids(1), ids(2), false)
 	if sent != 1 {
 		t.Fatalf("a second ask went out inside the pause (%d)", sent)
 	}

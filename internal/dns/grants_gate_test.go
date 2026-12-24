@@ -44,6 +44,12 @@ type pnode struct {
 // fallback). Its own address is the node's address in storetest.Table.
 func newPNode(t testing.TB, node int, tune ...func(*image.Input)) *pnode {
 	t.Helper()
+	return newPNodeWith(t, node, nil, tune...)
+}
+
+// newPNodeWith is newPNode with a hook that adds profiles of its own, which needs put.
+func newPNodeWith(t testing.TB, node int, more func(in *image.Input, put func(string, []byte, [32]byte)), tune ...func(*image.Input)) *pnode {
+	t.Helper()
 	p := &pnode{t: t, self: [16]byte(storetest.NodeID(node)), rec: &agentRec{}}
 	p.w = newWorldTuned(t, func(in *image.Input, put func(string, []byte, [32]byte)) {
 		for _, e := range []struct {
@@ -64,6 +70,9 @@ func newPNode(t testing.TB, node int, tune ...func(*image.Input)) *pnode {
 			addEndpoint(in, r)
 		}
 		in.Member.Pairs[0].LocationBitmap = []byte{0x60}
+		if more != nil {
+			more(in, put)
+		}
 		for _, f := range tune {
 			f(in)
 		}
@@ -235,13 +244,18 @@ func TestGrantsAnswerFollowsThePeersState(t *testing.T) {
 	}
 }
 
-// A Branded block follows the same derivation, and with no usable address it answers
-// 0.0.0.0, never the true answer (4.4).
+// A Branded block names only this node while its own proxy may be named (5.7: a connection open
+// at the peer would carry the blocked name), follows the derivation of 4.4 when it may not, and
+// with no usable address it answers 0.0.0.0, never the true answer.
 func TestGrantsBrandedAnswerFollowsThePeersState(t *testing.T) {
 	p := newPNode(t, 0)
 	w := p.w
-	peer := w.h.srv.Load().nodes[[16]byte(storetest.NodeID(1))]
-	wantA(t, "both usable", w.dot(epB1, "brand.example.com", dns.TypeA), "8.8.8.8", "8.8.4.4")
+	sv := w.h.srv.Load()
+	peer, me := sv.nodes[[16]byte(storetest.NodeID(1))], sv.nodes[[16]byte(storetest.NodeID(0))]
+	wantA(t, "both usable: this node alone", w.dot(epB1, "brand.example.com", dns.TypeA), "8.8.8.8")
+	me.ProxyBlocked = true
+	wantA(t, "this node is proxy_blocked: own last", w.dot(epB1, "brand.example.com", dns.TypeA), "8.8.4.4", "8.8.8.8")
+	me.ProxyBlocked = false
 	peer.ProxyBlocked = true
 	wantA(t, "the peer is proxy_blocked", w.dot(epB1, "brand.example.com", dns.TypeA), "8.8.8.8")
 	p.g.listening.Store(false)
@@ -363,6 +377,7 @@ func TestGrantsForwardIsDecidedAgainAtTheSendersSeq(t *testing.T) {
 	}
 	p.serve(func(s *shadowImage) { s.seq = 99 })
 	g.pass()
+	rejudged(t, g)
 	if _, ok := p.holder(srcAcc, "pub.example.com"); ok {
 		t.Fatal("accepted became refused: the short copy must be removed")
 	}

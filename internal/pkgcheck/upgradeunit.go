@@ -57,10 +57,16 @@ func checkUpgradeUnits(path, service string, dirs []Dir, bad func(string, ...any
 	if one(s, "ctrlz-upgrade.service", "Service.ExecStart") != upgradeExec {
 		bad("ctrlz-upgrade.service must run exactly %q", upgradeExec)
 	}
-	for _, k := range []string{"Service.ExecStartPre", "Service.ExecStartPost", "Service.ExecStop", "Service.ExecReload", "Service.Environment", "Service.EnvironmentFile"} {
+	for _, k := range []string{"Service.ExecStartPre", "Service.ExecStartPost", "Service.ExecStop", "Service.ExecReload", "Service.EnvironmentFile"} {
 		if len(s[k]) > 0 {
 			bad("ctrlz-upgrade.service: %s is not part of the design", k)
 		}
+	}
+	// Root's program takes one variable from its unit, the one that keeps a crash quiet, and no
+	// other: an environment is a way to change what it runs.
+	checkQuietCrash("ctrlz-upgrade.service", s, bad)
+	if w := s.Words("Service.Environment"); len(w) != 1 || w[0] != quietCrash {
+		bad("ctrlz-upgrade.service: Environment must be %s alone, is %q", quietCrash, w)
 	}
 	// The unit counts its own starts (10 an hour). A start limit of systemd's, once hit, leaves the
 	// path unit failed, and the node would never upgrade again.

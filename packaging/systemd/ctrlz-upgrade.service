@@ -34,6 +34,9 @@ TimeoutStopSec=15min
 # nothing else of the node: the units it restarts are not its children.
 KillMode=mixed
 LimitCORE=0
+# A crash prints the panic value and no goroutine: the argument words of a frame would put a
+# client address or the start of a queried name into the journal (SC 5.2a).
+Environment=GOTRACEBACK=none
 NoNewPrivileges=yes
 PrivateTmp=yes
 

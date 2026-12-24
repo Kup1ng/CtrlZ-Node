@@ -206,8 +206,9 @@ func TestRecorderLevelsAndOutcomes(t *testing.T) {
 	if e.Stage != sharedpolicy.StageDefault || e.Ref.Kind != sharedpolicy.RefDegraded || wire.FormatDecisionRef(e.Ref) != "degraded" {
 		t.Fatalf("%+v", e)
 	}
-	if len(e.Chain) == 0 {
-		t.Fatal("a degraded Full query keeps its chain too")
+	// A cut query looked nothing up, even at Full.
+	if e.RCode != dns.RcodeServerFailure || e.Action != sharedpolicy.ActionBypass || len(e.Chain) != 0 || e.AnswerAddr.IsValid() {
+		t.Fatalf("%+v", e)
 	}
 
 	// Nothing: step 3 (own zone), step 4a (verify), myip, no identity, an unknown rid.

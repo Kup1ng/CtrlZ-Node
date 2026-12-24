@@ -26,6 +26,9 @@ type ServeFrame struct {
 	Account  []byte `json:"account"`
 	Source   []byte `json:"src"`
 	PageHash []byte `json:"page_hash,omitempty"`
+	// Down says the connection is of a Redirect whose location has no usable exit: ctrlz-block
+	// serves our own temporary-problem page, never a block page (p4b-proxy 6.5).
+	Down bool `json:"down,omitempty"`
 }
 
 func (f *ServeFrame) check() error {
@@ -43,6 +46,9 @@ func (f *ServeFrame) check() error {
 	}
 	if err := srcIP("serve source", f.Source); err != nil {
 		return err
+	}
+	if f.Down && len(f.PageHash) != 0 {
+		return errors.New("sock: a down frame names a page")
 	}
 	return lenIs("page_hash", f.PageHash, 0, 32)
 }
@@ -101,6 +107,9 @@ type NeedPage struct {
 type NeedKey struct {
 	Endpoint []byte `json:"endpoint"`
 	Account  []byte `json:"account"`
+	// Soft marks a need that only a down page caused (p4b-proxy 6.5 item 9). An account with no
+	// root gets no answer to it by design, so it never counts towards block_key_missing.
+	Soft bool `json:"soft,omitempty"`
 }
 
 // PageMsg answers need_page. Blob is a stored BlockPage blob, or empty when the

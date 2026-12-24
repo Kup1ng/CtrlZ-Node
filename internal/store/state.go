@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"sort"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Shared/wire"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/fsx"
+	"github.com/Kup1ng/CtrlZ-Node/internal/store/image"
 )
 
 // Applied is everything a node keeps between entries: the shared quarantine
@@ -31,6 +33,13 @@ import (
 // snapshot carried. The tables it names are not in the state, they are files under catalog/
 // that the agent fetches and judges apart from Apply.
 //
+// Decoder, Refused and Blocked are what lets a node take back a verdict (SC 9.7 item 6,
+// p4-nodes 7.2a). They are saved beside the state file, not in it (verdicts.go). A hash
+// that did not open is bad for the build that judged it, not for ever, so the state
+// remembers which build that was, what each refused hash is, and the Endpoint puts that the
+// refusal held back: quarantine keeps no Pending for those, so without Blocked the newer
+// record would be lost and not even a build that opens the blob could switch the Endpoint.
+//
 // The membership is kept because an entry without a PairTable changes nothing
 // (wire.ValidatePairTable: a nil table is valid), so the table in use after a
 // restart must come from the last entry that had one, which need not be the
@@ -40,6 +49,15 @@ type Applied struct {
 	FreeDNS *policyv1.FreeDns    // nil: no value in force, free DNS counts as off
 	Member  *policyv1.PairTable  // nil: no applied entry has carried a table
 	Catalog *policyv1.CatalogRef // nil: no applied entry or snapshot has carried one
+
+	// Decoder names the build that gave the verdicts in Q.Quarantined; empty for a state
+	// written before it was recorded and for verdicts of more than one build.
+	Decoder string
+	// Refused holds the kind and size of each quarantined hash. A hash without an entry was
+	// refused before the kind was recorded.
+	Refused map[[32]byte]*policyv1.BlobRef
+	// Blocked holds, per Endpoint, the latest put that binds a quarantined hash.
+	Blocked map[[16]byte]*policyv1.EndpointRecord
 }
 
 // NewApplied is the state of a node that has applied nothing.
@@ -49,10 +67,13 @@ func NewApplied() *Applied { return &Applied{Q: quarantine.NewState()} }
 // struct, so the old maps stay as they were. That is sound because
 // quarantine.Apply and Retry build new maps and assign them at the end (their
 // swap, 9.7 item 4) and never edit a map they were given; the Apply tests of
-// this repository check that this still holds.
+// this repository check that this still holds. Refused and Blocked are shared in the
+// same way, so the apply code builds new maps for them too and never edits one in place.
 func (a *Applied) Clone() *Applied {
+	c := *a
 	q := *a.Q
-	return &Applied{Q: &q, FreeDNS: a.FreeDNS, Member: a.Member, Catalog: a.Catalog}
+	c.Q = &q
+	return &c
 }
 
 const (
@@ -60,6 +81,12 @@ const (
 	stateMagic = "CZST"
 	// stateVer 2 appends the catalogue reference after the membership. A version 1 file is
 	// still read, with no reference (p6-catalog 11.3).
+	//
+	// The version is what a rollback depends on: a build that does not know it sets the file
+	// aside and starts empty, and a node that then catches up by a snapshot has no previous
+	// binding for an Endpoint whose new put it refuses: the builds up to bundle 5 then serve
+	// that Endpoint with no filter. What an older build can do without goes into a file of its own, as the
+	// verdicts do (verdicts.go), and does not change this number.
 	stateVer = 2
 )
 
@@ -364,6 +391,45 @@ func decodeApplied(file []byte) (*Applied, blobHashes, error) {
 	return a, bh, nil
 }
 
+func setRefused(a *Applied, h [32]byte, ref *policyv1.BlobRef) {
+	if a.Refused == nil {
+		a.Refused = map[[32]byte]*policyv1.BlobRef{}
+	}
+	a.Refused[h] = ref
+}
+
+func setBlocked(a *Applied, id [16]byte, ep *policyv1.EndpointRecord) {
+	if a.Blocked == nil {
+		a.Blocked = map[[16]byte]*policyv1.EndpointRecord{}
+	}
+	a.Blocked[id] = ep
+}
+
+// blockedFromDegraded recovers what it can of Blocked for a state without a record of
+// verdicts (an older build wrote it, or the record was lost): a
+// degraded Endpoint holds the refused put itself. One that kept its previous binding has
+// lost the newer record and gets it with its next put or snapshot. An Endpoint with a
+// Pending is left alone: that record is never older than the current one, and Blocked
+// would replace it.
+func blockedFromDegraded(a *Applied) {
+	q := a.Q
+	for id, deg := range q.Degraded {
+		ep := q.Endpoints[id]
+		if !deg || ep == nil || q.Pending[id] != nil {
+			continue
+		}
+		for _, hb := range bindingHashes(ep) {
+			if len(hb) != 32 {
+				continue
+			}
+			if _, bad := q.Quarantined[[32]byte(hb)]; bad {
+				setBlocked(a, id, ep)
+				break
+			}
+		}
+	}
+}
+
 // SaveApplied writes the state atomically. It is the commit point of an Apply:
 // until this returns, a restart sees the state before the entry.
 func (r *Root) SaveApplied(a *Applied) error {
@@ -371,13 +437,29 @@ func (r *Root) SaveApplied(a *Applied) error {
 	if err != nil {
 		return fmt.Errorf("store: encode state: %w", err)
 	}
-	return r.WriteApplied(b)
+	return r.WriteApplied(a, b)
 }
 
-// WriteApplied writes bytes that EncodeApplied made. Split from SaveApplied so
-// the apply code can name the image after the state it is about to commit.
-func (r *Root) WriteApplied(b []byte) error {
-	return r.W.WriteFile(r.Path(DirState, stateFile), b, ModePrivate)
+// WriteApplied writes a with b, the bytes that EncodeApplied made of it. Split from
+// SaveApplied so the apply code can name the image after the state it is about to commit.
+//
+// The verdicts go first, under the name of the state they belong to, and the state file
+// is the commit point: a cut on either side of it leaves a state file with its own
+// verdicts beside it.
+func (r *Root) WriteApplied(a *Applied, b []byte) error {
+	v, err := encodeVerdicts(a)
+	if err != nil {
+		return fmt.Errorf("store: encode verdicts: %w", err)
+	}
+	name := verdictName(sha256.Sum256(b))
+	if err := r.W.WriteFile(r.Path(DirState, name), v, ModePrivate); err != nil {
+		return err
+	}
+	if err := r.W.WriteFile(r.Path(DirState, stateFile), b, ModePrivate); err != nil {
+		return err
+	}
+	r.dropVerdictsBut(name)
+	return nil
 }
 
 // LoadReport says what Load had to do beyond reading the file.
@@ -389,6 +471,9 @@ type LoadReport struct {
 	// from nothing and gets a snapshot from the hub; image/ keeps serving what
 	// it holds until the new state builds its own.
 	Corrupt error
+	// VerdictsCorrupt is why the record of refused blobs beside the state was not used,
+	// or nil. The state itself loads, and every verdict in it is looked at again.
+	VerdictsCorrupt error
 	// Lost lists blobs that the state names but blobs/ could not supply intact.
 	// Each went back on the wanted list, and the Endpoints that bind it are
 	// degraded and pending until Retry fetches it (9.7 items 2 and 7).
@@ -418,12 +503,40 @@ func (r *Root) LoadApplied() (*Applied, LoadReport, error) {
 		rep.Fresh, rep.Corrupt = true, derr
 		return NewApplied(), rep, nil
 	}
+	rep.VerdictsCorrupt = r.loadVerdicts(a, sha256.Sum256(file))
 	q := a.Q
+	lost := func(h [32]byte) {
+		rep.Lost = append(rep.Lost, h)
+		q.Wanted[h] = &policyv1.BlobRef{Hash: h[:], Kind: policyv1.BlobKind_BLOB_KIND_PROFILE}
+	}
+	// One failed read must not cut every Endpoint of a profile, so a file that could not be
+	// read is read again (p4-nodes 7.6a). A file that is not there, and bytes that were read
+	// whole and that this build refuses, give the same answer a second time.
+	var again [][32]byte
 	for _, h := range bh.profiles {
+		b, err := r.ReadBlob(h)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			again = append(again, h)
+			continue
+		}
+		var p *blob.Profile
+		if err == nil {
+			p, err = blob.Open(b)
+		}
+		if err != nil {
+			lost(h)
+			continue
+		}
+		q.Profiles[h] = p
+	}
+	if len(again) > 0 {
+		// Once for all of them: the start of the agent is what waits.
+		r.wait(rereadAfter)
+	}
+	for _, h := range again {
 		p, err := r.openProfile(h)
 		if err != nil {
-			rep.Lost = append(rep.Lost, h)
-			q.Wanted[h] = &policyv1.BlobRef{Hash: h[:], Kind: policyv1.BlobKind_BLOB_KIND_PROFILE}
+			lost(h)
 			continue
 		}
 		q.Profiles[h] = p
@@ -442,6 +555,10 @@ func (r *Root) LoadApplied() (*Applied, LoadReport, error) {
 	return a, rep, nil
 }
 
+// rereadAfter is how long LoadApplied waits before it reads the profiles it could not read a
+// second time.
+const rereadAfter = 50 * time.Millisecond
+
 func (r *Root) openProfile(h [32]byte) (*blob.Profile, error) {
 	b, err := r.ReadBlob(h)
 	if err != nil {
@@ -455,6 +572,12 @@ func (r *Root) checkBlockPage(h [32]byte) error {
 	if err != nil {
 		return err
 	}
+	return ValidBlockPage(b)
+}
+
+// ValidBlockPage is the check a block page blob passes before the node holds it, as
+// quarantine makes it (it does not export its own).
+func ValidBlockPage(b []byte) error {
 	if len(b) > wire.MaxBlockPageBlob {
 		return errors.New("store: block page over the cap")
 	}
@@ -546,19 +669,20 @@ func (r *Root) StateHash() ([32]byte, error) {
 	return sha256.Sum256(b), nil
 }
 
-// PeekMember is the PairTable of the applied state, or nil when there is none or the
-// file does not decode. It opens no blob and changes nothing on disk, not even a
-// damaged file, which only LoadApplied sets aside and reports: the start of an agent
-// that has no identity yet reads the node addresses from it (the do-not-query list)
-// and must leave the repair, and the alert about it, to the agent that follows.
+// PeekMember is the PairTable of the applied state. When there is no state file or it does
+// not decode (lost, damaged, or set aside by an earlier load) it is the table of the image
+// being served, or nil when there is none either: the node addresses that Xray and the
+// firewall refuse must not go missing just when the state does.
+//
+// It opens no blob and changes nothing on disk, not even a damaged file, which only
+// LoadApplied sets aside and reports: the start of an agent that has no identity yet reads
+// the node addresses from it (the do-not-query list) and must leave the repair, and the
+// alert about it, to the agent that follows.
 func (r *Root) PeekMember() *policyv1.PairTable {
-	file, err := os.ReadFile(r.Path(DirState, stateFile))
-	if err != nil {
-		return nil
+	if file, err := os.ReadFile(r.Path(DirState, stateFile)); err == nil {
+		if a, _, err := decodeApplied(file); err == nil {
+			return a.Member
+		}
 	}
-	a, _, err := decodeApplied(file)
-	if err != nil {
-		return nil
-	}
-	return a.Member
+	return image.CurrentMember(r.Path(DirImage))
 }

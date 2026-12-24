@@ -354,10 +354,12 @@ func TestXrayLabProxyReachesTheServerThroughXray(t *testing.T) {
 // T-528: a name whose address is Iranian leaves through `direct` with that numeric address and opens; the
 // location's exit sees nothing of it. A name whose address is another node's is Iranian and public, so dns
 // sends it to `direct` too, and there the finalRules of the real Xray stop it: dns has no rule of its own for
-// node addresses.
+// node addresses. The client is closed at once on both ports.
 //
 // Catches: a `direct` inbound that the proxy cannot use or that refuses public addresses; an Iranian address
-// sent to the exit; node addresses missing from the finalRules that the manager renders.
+// sent to the exit; node addresses missing from the finalRules that the manager renders; a block rule that
+// keeps the refused connection open (over 443 the silence rule would close it after 5 s, over 80 nothing
+// would for 30 to 90 s).
 func TestXrayLabProxyDialsAnIranianAddressDirect(t *testing.T) {
 	lab := xraylab.New(t, nil)
 	iranian, node := xraylab.PublicAddrs(t)
@@ -397,8 +399,17 @@ func TestXrayLabProxyDialsAnIranianAddressDirect(t *testing.T) {
 	}
 
 	mark = lp.mark()
-	nothingThrough(t, lp.addr("443"), e2eClientHello(t, atNode), "a node's address over 443")
-	nothingThrough(t, lp.addr("80"), httpGet(atNode), "a node's address over 80")
+	// Under the 5 s of the proxy's silence rule: the close is Xray's refusal and not the proxy giving up.
+	refusedAtOnce := func(port string, first []byte) {
+		t.Helper()
+		start := time.Now()
+		nothingThrough(t, lp.addr(port), first, "a node's address over "+port)
+		if d := time.Since(start); d > 4*time.Second {
+			t.Fatalf("a node's address over %s: closed after %v, want at once", port, d)
+		}
+	}
+	refusedAtOnce("443", e2eClientHello(t, atNode))
+	refusedAtOnce("80", httpGet(atNode))
 	// The proxy did ask `direct` for it, so it was not dns that stopped the connection.
 	if got := lp.since(mark); !slices.Equal(got, []string{direct, direct}) {
 		t.Fatalf("the node address was dialled through %v, want the direct inbound %s", got, direct)

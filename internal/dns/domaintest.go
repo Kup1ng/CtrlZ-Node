@@ -16,6 +16,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Shared/wire"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/listen"
+	"github.com/Kup1ng/CtrlZ-Node/internal/grant"
 )
 
 // Domain Test (p5-analytics 10.1, 10.2 step 3). The node that would serve the Endpoint runs
@@ -105,27 +106,39 @@ func (h *Handler) DomainTest(ctx context.Context, t *hubv1.DomainTest) *hubv1.Do
 
 	in := h.input(req, id, qn, qtype, now)
 	in.Trace = true
-	if st.degraded || st.rec.AdminState == commonv1.AdminState_ADMIN_STATE_SOFT_DISABLED {
-		// soft_disabled and the degraded mode of SC 9.7 item 7: no profile, and the answer is
-		// PostDefault, as for a query. The stage and reference are the ones the log row has.
+	if st.rec.AdminState == commonv1.AdminState_ADMIN_STATE_SOFT_DISABLED {
+		// No profile, and the answer is PostDefault, as for a query. It comes first, as in
+		// route: a soft_disabled Endpoint is not cut by a bad profile.
 		f := h.postDefaultWith(ctx, h.cfg.Resolver, in, qtype)
 		res.Action, res.TrafficCat = commonv1.Action(f.Action), uint32(f.TrafficCat)
 		res.Stage = commonv1.Stage_STAGE_SOFT_DISABLED
-		detail := "soft_disabled: no profile applies"
-		if st.degraded {
-			res.Stage = commonv1.Stage_STAGE_DEFAULT
-			res.DecisionRef = wire.FormatDecisionRef(sharedpolicy.Ref{Kind: sharedpolicy.RefDegraded})
-			detail = "degraded: the profile is missing"
-		}
-		res.Trace = []*hubv1.DomainTestTrace{{Stage: res.Stage, Detail: detail}}
+		res.Trace = []*hubv1.DomainTestTrace{{Stage: res.Stage, Detail: "soft_disabled: no profile applies"}}
 		return finish(fromAnswer(q, qn, f.Answer))
+	}
+	if st.degraded {
+		// A cut Endpoint: what a query gets, SERVFAIL, with no action and the true reason.
+		res.Stage = commonv1.Stage_STAGE_DEFAULT
+		res.DecisionRef = wire.FormatDecisionRef(sharedpolicy.Ref{Kind: sharedpolicy.RefDegraded})
+		res.Trace = []*hubv1.DomainTestTrace{{Stage: res.Stage, Detail: cutDetail(st.why)}}
+		return finish(cutReply(q))
 	}
 
 	// Steps 5 to 9, with the identified cache (h.cfg.Resolver) and no Grant: the answer is the
 	// evaluator's own, and an Endpoint that would have written a Grant has none written.
 	stack, _ := sharedpolicy.SelectStack(st.view, id.stackClient(), now.Unix())
 	env := h.envForSet(cs, sv, st)
-	final, _ := sharedpolicy.DecideWithPre(ctx, in, stack, &env, h.cfg.Resolver)
+	d := routed{env: &env}
+	h.decide(ctx, in, stack, &d, h.cfg.Resolver)
+	final := d.final
+	if d.down {
+		// The answer a new holder gets: a test writes no Grant, so the peer has taken none.
+		shapeDown(&final, &d.env.Self, false)
+	}
+	shapeReuse(&final, &d.env.Self)
+	if h.grants != nil && final.WantGrant && final.GrantKind == grant.KindBlockPage && !h.pageStands(ctx, in, stack, &d, &final, &qn) {
+		// A query is refused the page whatever is open or cached, so the test says the same.
+		final = refusedForm(ctx, in, stack, &d)
+	}
 	res.Action, res.Stage = commonv1.Action(final.Action), commonv1.Stage(final.Stage)
 	res.DecisionRef = wire.FormatDecisionRef(final.Ref)
 	res.Slot, res.Location, res.TrafficCat = uint32(final.Slot), uint32(final.Location), uint32(final.TrafficCat)

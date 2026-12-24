@@ -50,6 +50,9 @@ func (j *Join) stats() sock.Stats {
 		st.CacheHitPermille = uint32((cur.hits - old.hits) * 1000 / lookups)
 	}
 	st.Upstreams = j.upstreamHealth()
+	// The Endpoints whose DNS is cut go to the agent with the numbers (p4-nodes 7.6a).
+	cut, total := j.Handler.CutEndpoints()
+	st.Cut, st.CutTotal = cut, uint32(total)
 	return st
 }
 

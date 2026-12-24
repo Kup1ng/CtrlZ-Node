@@ -130,7 +130,7 @@ func (e *glueEval) Evaluate(ctx context.Context, r *vectors.Request) (*vectors.O
 	set := NewSettings(nil, e.panel, e.env.Self.DNSIP, r.Isolated)
 
 	if r.NoPolicy {
-		// The path with no profile (soft_disabled, degraded, the free path): the
+		// The path with no profile (soft_disabled, the free path): the
 		// handler's own postDefault, which the Endpoint's profile never reaches.
 		f := h.postDefault(ctx, &in, in.QType)
 		m := new(dns.Msg)

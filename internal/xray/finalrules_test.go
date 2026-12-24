@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"encoding/json"
 	"net/netip"
 	"slices"
 	"strings"
@@ -151,4 +152,60 @@ func TestFreeAddressesOfTheNodeConfigReachFinalRules(t *testing.T) {
 		j := r.slotJSON("b")
 		return strings.Contains(j, `"9.9.9.50/32"`) && strings.Contains(j, `"9.9.9.51/32"`)
 	})
+}
+
+// A refused target is closed at once (p4b-proxy 7.4): without `delay` Xray holds it for 30 to 90 s after it
+// has answered the CONNECT with success, and a plain request on port 80 waits all that time. This reads the
+// texts that reach Xray: the slot's file, with `direct` and the freedom hop of a fragment, and the outbounds
+// of a live add. An allow rule must not carry the key: Xray refuses the whole config for it.
+//
+// Mutations: `delay` left out; a delay above 0; `delay` on the allow rule.
+func TestARefusedTargetIsClosedAtOnce(t *testing.T) {
+	b := baseInput{Slot: "a", APISock: "/run/x/api.sock", Unbound: "127.0.0.10:5300", Blocked: blockedRanges(nil)}
+	rec := runRec{ID: strings.Repeat("0a", 16), Gen: 1, Port: FirstPort, Outs: 2,
+		Frag: []byte(`{"outbounds":[{"protocol":"vless","streamSettings":{"sockopt":{"dialerProxy":"1"}}},{"protocol":"freedom"}]}`)}
+	slot, err := slotConfig(b, []runRec{rec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ado, _, _, err := addCalls(b, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct {
+		text    []byte
+		freedom int
+	}{"the slot's file": {slot, 2}, "a live add": {ado, 1}} {
+		var cfg struct {
+			Outbounds []struct {
+				Protocol string `json:"protocol"`
+				Settings struct {
+					FinalRules []map[string]any `json:"finalRules"`
+				} `json:"settings"`
+			} `json:"outbounds"`
+		}
+		if err := json.Unmarshal(c.text, &cfg); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		n := 0
+		for _, o := range cfg.Outbounds {
+			if o.Protocol != "freedom" {
+				continue
+			}
+			n++
+			rules := o.Settings.FinalRules
+			if len(rules) != 2 || rules[0]["action"] != "block" || rules[1]["action"] != "allow" {
+				t.Fatalf("%s: rules %v", name, rules)
+			}
+			if d, ok := rules[0]["delay"]; !ok || d != float64(0) {
+				t.Errorf("%s: the block rule's delay is %v (present %v), want 0", name, d, ok)
+			}
+			if _, ok := rules[1]["delay"]; ok {
+				t.Errorf("%s: the allow rule carries a delay", name)
+			}
+		}
+		if n != c.freedom {
+			t.Fatalf("%s: %d freedom outbounds, want %d", name, n, c.freedom)
+		}
+	}
 }

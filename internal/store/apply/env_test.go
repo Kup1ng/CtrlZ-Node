@@ -34,6 +34,9 @@ type env struct {
 	noSnap  bool                                            // no snapshot source: a gap is an error
 	headFn  func(context.Context) (uint64, [32]byte, error) // apply.Config.Head
 	budget  time.Duration                                   // apply.Config.FailedFetchBudget, 0 for the default
+	decoder string                                          // apply.Config.Decoder, the name of the build
+	after   time.Duration                                   // apply.Config.RejudgeAfter, 0 judges in Open
+	mono    time.Time                                       // apply.Config.Mono, which a test moves
 	// hook, when set, sees every atomic write of the store.
 	hook   func(path string, s fsx.Step) error
 	rawFet quarantineFetcher // replaces the blobfetch fetcher when set
@@ -53,12 +56,20 @@ type quarantineFetcher interface {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	e := &env{t: t, dir: t.TempDir(), hub: storetest.NewHub(), keys: storetest.NewKeys(t), timeout: 5 * time.Second}
+	e := &env{t: t, dir: t.TempDir(), hub: storetest.NewHub(), keys: storetest.NewKeys(t), timeout: 5 * time.Second, mono: time.Unix(clock, 0)}
 	e.reopen()
 	return e
 }
 
 func (e *env) reopen() {
+	e.t.Helper()
+	if err := e.tryReopen(); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// tryReopen is reopen for a test that fails the writes of the start itself.
+func (e *env) tryReopen() error {
 	e.t.Helper()
 	w := &fsx.Writer{Hook: func(p string, s fsx.Step) error {
 		if e.hook != nil {
@@ -84,11 +95,12 @@ func (e *env) reopen() {
 	if e.noSnap {
 		snaps = nil
 	}
-	a, rep, err := apply.Open(apply.Config{Root: root, Fetcher: f, Tables: e.tables, Snapshots: snaps, FailedFetchBudget: e.budget, Head: e.headFn, Now: func() int64 { return clock }})
+	a, rep, err := apply.Open(apply.Config{Root: root, Fetcher: f, Tables: e.tables, Snapshots: snaps, FailedFetchBudget: e.budget, Head: e.headFn, Decoder: e.decoder, RejudgeAfter: e.after, Now: func() int64 { return clock }, Mono: func() time.Time { return e.mono }})
 	if err != nil {
-		e.t.Fatal(err)
+		return err
 	}
 	e.a, e.rep = a, rep
+	return nil
 }
 
 // blob puts a blob on the hub and returns its bytes.
@@ -130,6 +142,24 @@ func (e *env) current() *image.Image {
 		e.t.Fatalf("image/current does not open: %v", err)
 	}
 	return im
+}
+
+// currentName is the name of the image the agent would publish.
+func (e *env) currentName() string {
+	e.t.Helper()
+	n, err := image.CurrentName(e.imagesDir())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return n
+}
+
+// serve is dns taking the current image and the grace passing, which is what the deletion
+// of a blob file waits for.
+func (e *env) serve() {
+	e.t.Helper()
+	e.a.ImageAcked(e.currentName())
+	e.mono = e.mono.Add(apply.DefaultBlobGrace)
 }
 
 func (e *env) hasFile(rel ...string) bool {

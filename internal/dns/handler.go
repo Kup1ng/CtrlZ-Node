@@ -324,27 +324,24 @@ func (h *Handler) route(ctx context.Context, req *listen.Request, set *Settings,
 		return h.stepMyIP(q, id, req.Source.Addr())
 	}
 
-	in := h.input(req, id, qn, qtype, now)
 	level, client := id.levelOf()
+	// soft_disabled reads no policy, so it is asked first and a bad profile does not touch it.
+	soft := id.st.rec.AdminState == commonv1.AdminState_ADMIN_STATE_SOFT_DISABLED
+	if id.st.degraded && !soft {
+		// No usable policy: SERVFAIL, never an answer without the filters (cut.go).
+		return h.cutAnswer(q, sv, id.st, level, client)
+	}
+	in := h.input(req, id, qn, qtype, now)
 	rs, capt := h.resolverFor(level, qn)
-	if id.st.degraded || id.st.rec.AdminState == commonv1.AdminState_ADMIN_STATE_SOFT_DISABLED {
-		// soft_disabled and the degraded mode of SC 9.7 item 7: no profile, no
-		// Grant, the cache, the default resolve and the Sanity Gate stay, and the
-		// answer is PostDefault.
-		if id.st.degraded {
-			h.degraded.Add(1)
-		}
+	if soft {
+		// No profile, no Grant; the cache, the default resolve and the Sanity Gate stay,
+		// and the answer is PostDefault.
 		f := h.postDefaultWith(ctx, rs, in, qtype)
 		r := ans(fromAnswer(q, qn, f.Answer))
 		if level >= commonv1.AnalyticsLevel_ANALYTICS_LEVEL_SOME {
-			// soft_disabled is recorded with its own stage, and the degraded mode of SC 9.7
-			// with stage default and the reference "degraded" (p5-analytics 3.1).
 			r.rec = recInfo{on: true, level: level, client: client, capt: capt, stage: sharedpolicy.StageSoftDisabled,
 				catVer: catalogVersion(h.catalogSet())}
 			r.rec.action, r.rec.trafficCat = f.Action, f.TrafficCat
-			if id.st.degraded {
-				r.rec.stage, r.rec.ref = sharedpolicy.StageDefault, sharedpolicy.Ref{Kind: sharedpolicy.RefDegraded}
-			}
 		}
 		return r
 	}
@@ -355,17 +352,23 @@ func (h *Handler) route(ctx context.Context, req *listen.Request, set *Settings,
 	// while an upstream lookup is running must not change the version the row names.
 	cs := h.catalogSet()
 	env := h.envForSet(cs, sv, id.st)
-	final, pre := sharedpolicy.DecideWithPre(ctx, in, stack, &env, rs)
-	if final.WantGrant && h.grants != nil {
+	d := routed{env: &env}
+	h.decide(ctx, in, stack, &d, rs)
+	final := &d.final
+	switch {
+	case final.WantGrant && h.grants != nil:
 		var early *result
-		if final, early = h.grantStep(ctx, req, id, qn, in, stack, &env, final, pre, sv); early != nil {
+		if *final, early = h.grantStep(ctx, req, id, qn, in, stack, &d, sv); early != nil {
 			return *early
 		}
+	case d.down:
+		// The NODATA of AAAA and HTTPS writes no Grant and is short-lived all the same.
+		shapeDown(final, &d.env.Self, false)
 	}
 	r := ans(fromAnswer(q, qn, final.Answer))
 	if level >= commonv1.AnalyticsLevel_ANALYTICS_LEVEL_SOME {
 		r.rec = recInfo{on: true, level: level, client: client, capt: capt, window: window, pids: stack.ProfileIDs, catVer: catalogVersion(cs)}
-		r.rec.fromFinal(&final)
+		r.rec.fromFinal(final)
 	}
 	return r
 }
@@ -378,26 +381,83 @@ func (h *Handler) route(ctx context.Context, req *listen.Request, set *Settings,
 //	          Redirect is the built Bypass with FlagLocationUnavailable and a Branded
 //	          block is A 0.0.0.0 (never the true answer); both carry FlagGrantRefused
 //	alone:    the answer is redone without the peer's address
+//
+// An answer that gives our address is then held against the connections the client may reuse for
+// it (5.7): a page may be withheld, and a Safe Search name ends the others before it leaves.
+//
+// The answer of a location that is down is then cut to one short-lived address (6.5 item 4):
+// which one depends on whether the peer took this holder's forward, which only the table says.
+// So does whether the answer is a down one at all: a holder with a healthy pick may have joined an
+// entry whose location is down here.
 func (h *Handler) grantStep(ctx context.Context, req *listen.Request, id *ident, qn names.Name, in *sharedpolicy.Input,
-	stack *sharedpolicy.Stack, env *sharedpolicy.Env, final sharedpolicy.Final, pre sharedpolicy.PreResult, sv *Serving) (sharedpolicy.Final, *result) {
-	res := h.grants.put(ctx, &putCall{req: req, id: id, qn: qn, in: in, stack: stack, env: env, final: &final, params: pre.Params, sv: sv})
+	stack *sharedpolicy.Stack, d *routed, sv *Serving) (sharedpolicy.Final, *result) {
+	final := d.final
+	res := h.grants.put(ctx, &putCall{req: req, id: id, qn: qn, in: in, stack: stack, env: d.env, real: d.real, look: d.look,
+		final: &final, params: d.pre.Params, sv: sv})
+	if res.Verdict == grant.Ok && res.Out.Kind == grant.KindRedirect && (d.down || down(d.env, res.Out.Location)) {
+		// Its connections get the page, so it is answered and recorded as down, with the location
+		// it is cut on and not the one this decision picked: also when this decision was a down
+		// one itself and joined an entry that another holder put on another down location.
+		d.down = true
+		final.Location, final.Flags = res.Out.Location, final.Flags|sharedpolicy.FlagLocationUnavailable
+		d.final = final
+	}
 	switch {
 	case res.Verdict == grant.Validate:
 		r := refuse(listen.Truncated(req.Msg))
 		return final, &r
 	case res.Verdict == grant.Refused:
-		e2 := *env
-		e2.Locs = noLocations
-		e2.Self.ProxyDown, e2.Self.PeerProxyUsable = true, false
-		f2 := sharedpolicy.Decide(ctx, in, stack, &e2, h.cfg.Resolver)
-		f2.Flags |= sharedpolicy.FlagGrantRefused
-		return f2, nil
+		return refusedForm(ctx, in, stack, d), nil
 	case res.Alone:
-		e2 := *env
+		e2 := *d.env
 		e2.Self.PeerProxyUsable = false
-		return sharedpolicy.Decide(ctx, in, stack, &e2, h.cfg.Resolver), nil
+		final = sharedpolicy.Decide(ctx, in, stack, &e2, d.look)
+		if d.down {
+			if !redirectsToLocation(&final) {
+				// No address is left: our own proxy does not listen (4.4).
+				return final, nil
+			}
+			// The redo picks as if every location worked, so it keeps the pass's own.
+			final.Location = d.final.Location
+			final.Flags |= sharedpolicy.FlagLocationUnavailable
+		}
 	}
+	if d.down {
+		shapeDown(&final, &d.env.Self, h.grants.peerTook(&res, &d.env.Self))
+	}
+	if !final.WantGrant {
+		return final, nil
+	}
+	// 5.7: what the browser may do with a connection it has open for another name.
+	noPage := res.Out.Kind == grant.KindBlockPage && !h.pageStands(ctx, in, stack, d, &final, &qn)
+	shapeReuse(&final, &d.env.Self)
+	r := h.grants.reuse(req, &qn, &res, &final, noPage)
+	switch {
+	case r.Withhold:
+		// The Grant stands, so a device that holds an older answer with our address gets the page.
+		return refusedForm(ctx, in, stack, d), nil
+	case r.Validate:
+		early := refuse(listen.Truncated(req.Msg))
+		return final, &early
+	}
+	if r.Cap != 0 {
+		capTTL(&final, r.Cap)
+	}
+	h.grants.endBefore(r.End)
 	return final, nil
+}
+
+// refusedForm is the answer of a Grant that was refused, and of a page that 5.7 withholds: the
+// decision redone with no location and no proxy address, so a Redirect is the Bypass and a
+// Branded block is A 0.0.0.0, never the true answer. Both carry FlagGrantRefused. A refused Grant
+// has no location, down or up: the redo is one pass.
+func refusedForm(ctx context.Context, in *sharedpolicy.Input, stack *sharedpolicy.Stack, d *routed) sharedpolicy.Final {
+	e2 := *d.env
+	e2.Locs = noLocations
+	e2.Self.ProxyDown, e2.Self.PeerProxyUsable = true, false
+	f2 := sharedpolicy.Decide(ctx, in, stack, &e2, d.look)
+	f2.Flags |= sharedpolicy.FlagGrantRefused
+	return f2
 }
 
 // envFor is env with what a proxy node adds: its location view and, for the pair of

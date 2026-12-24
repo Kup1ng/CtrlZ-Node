@@ -1,6 +1,6 @@
 #!/bin/sh
 # The job "conformance" (T-552, Plan.md D54): the whole of scripts/conformance.sh, so a bump of a DNS transport or upstream
-# library can take the lighter review. unbound comes from the runner's Ubuntu 24.04 archive, govulncheck from
+# library is judged on its own commit. One half of what D54 needs for the lighter review; the other is in p4-nodes 11.4. unbound comes from the runner's Ubuntu 24.04 archive, govulncheck from
 # install-tools.sh. Only the two lab parts (SC 8a.10 faults and no-egress, which wait for the lab of T-412) may be skipped.
 set -eu
 here=$(cd "$(dirname "$0")/../.." && pwd)
@@ -14,7 +14,7 @@ if ! grep -q '^steps=.skip-rule' "$here/scripts/conformance.sh"; then
 fi
 export DEBIAN_FRONTEND=noninteractive
 sudo apt-get update -qq
-sudo apt-get install -y -qq --no-install-recommends unbound
+sudo apt-get install -y -qq --no-install-recommends unbound nftables
 dpkg-query -W -f='unbound package: ${Package} ${Version}\n' unbound
 # The package starts its own service on port 53 of loopback; the test starts the process it needs itself.
 sudo systemctl disable --now unbound.service 2>/dev/null || true

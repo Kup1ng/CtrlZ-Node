@@ -69,16 +69,17 @@ func TestSoftDisabledAnswersByPostDefault(t *testing.T) {
 	}
 }
 
-// The degraded mode of 9.7 item 7: a binding whose blob is not on disk is served
-// like soft_disabled until a valid binding arrives, and it is counted.
-func TestDegradedEndpointServedLikeSoftDisabled(t *testing.T) {
+// The degraded mode of 9.7 item 7: an Endpoint the image marks Degraded (its profile is not
+// there) has its DNS cut, and the query is counted. Mutant: the old PostDefault answer.
+func TestDegradedEndpointIsCut(t *testing.T) {
 	w := newWorld(t)
-	wantA(t, "degraded", w.dot(epH, "www.example.com", dns.TypeA), "192.0.2.20")
-	if w.h.Counters().Degraded == 0 {
-		t.Fatal("not counted")
+	wantCut(t, "degraded", w.dot(epH, "www.example.com", dns.TypeA))
+	if w.h.Counters().Degraded != 1 {
+		t.Fatalf("counted %d", w.h.Counters().Degraded)
 	}
-	// An Endpoint whose image row says it is fine but whose blob vanished after the
-	// image was built degrades too, rather than guessing a policy.
+	if n := w.back.total.Load(); n != 0 {
+		t.Fatalf("%d upstream lookups for a cut Endpoint", n)
+	}
 }
 
 // Require Authorized IPs: a source outside the list is refused as hard_disabled is,

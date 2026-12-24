@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Kup1ng/CtrlZ-Shared/wire"
 )
 
 // HashHex is the file name of a blob: the lower-case hex of its SHA-256.
@@ -48,6 +50,28 @@ func (r *Root) ReadBlob(h [32]byte) ([]byte, error) {
 	}
 	if sha256.Sum256(b) != h {
 		return nil, fmt.Errorf("store: blob %s does not hash to its name", HashHex(h)[:12])
+	}
+	return b, nil
+}
+
+// ReadQuarantined reads a set-aside blob and checks it against its name, for the build
+// that looks at a refusal again. The size is checked first: no blob of any kind is larger
+// than a profile, so a larger file is not one and is not read into memory.
+func (r *Root) ReadQuarantined(h [32]byte) ([]byte, error) {
+	p := r.QuarantinePath(h)
+	st, err := os.Stat(p)
+	if err != nil {
+		return nil, err
+	}
+	if st.Size() > wire.MaxProfileBlob {
+		return nil, fmt.Errorf("store: set-aside blob %s is over the cap", HashHex(h)[:12])
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil, err
+	}
+	if sha256.Sum256(b) != h {
+		return nil, fmt.Errorf("store: set-aside blob %s does not hash to its name", HashHex(h)[:12])
 	}
 	return b, nil
 }

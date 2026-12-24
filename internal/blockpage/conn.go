@@ -65,7 +65,7 @@ func (s *Server) tlsConfig(f *sock.ServeFrame) *tls.Config {
 				return nil, errors.New("blockpage: the name is not the frame's")
 			}
 			ctx := h.Context()
-			k, err := s.keys.get(ctx, f.Endpoint, f.Account)
+			k, err := s.keys.get(ctx, f.Endpoint, f.Account, f.Down)
 			if err != nil {
 				return nil, err
 			}
@@ -86,6 +86,13 @@ func (s *Server) request(raw net.Conn, rw io.ReadWriter, f *sock.ServeFrame, htt
 			status = http.StatusRequestHeaderFieldsTooLarge
 		}
 		writeEmpty(rw, status)
+		return
+	}
+	// The page of a location that is down is ours and has no form: nothing below, which
+	// is the block page's, applies to it.
+	if f.Down {
+		_ = raw.SetWriteDeadline(start.Add(ConnTimeout))
+		downPage(rw, req, f.Name)
 		return
 	}
 	// The body is allowed after the headers were read under their own cap.
@@ -129,7 +136,29 @@ func (s *Server) page(w io.Writer, req *http.Request, f *sock.ServeFrame, lang *
 		writeEmpty(w, http.StatusInternalServerError)
 		return
 	}
-	writePage(w, http.StatusForbidden, nonce, r, req.Method == http.MethodHead)
+	writePage(w, http.StatusForbidden, nonce, r, req.Method == http.MethodHead, "")
+}
+
+// retryAfter is the header of every answer for a location that is down (p4b-proxy 6.5 item 7):
+// the fault is temporary, and a client that obeys it does not ask for ever.
+const retryAfter = "Retry-After: 30\r\n"
+
+// downPage answers any request of a connection whose location has no usable exit: 503 with our
+// temporary-problem page for a page load, an empty 503 for anything else and for the unblock
+// path, because there is nothing to unblock. No request body is read and nothing is kept.
+func downPage(w io.Writer, req *http.Request, name string) {
+	d := req.Header.Get("Sec-Fetch-Dest")
+	if (d != "" && d != "document") || (req.Method == http.MethodPost && req.URL.Path == unblockPath) {
+		writeHeaders(w, http.StatusServiceUnavailable, 0, retryAfter)
+		return
+	}
+	nonce := newNonce()
+	r, err := renderDown(pickLang(req.Header.Get("Accept-Language")), name, nonce)
+	if err != nil {
+		writeEmpty(w, http.StatusInternalServerError)
+		return
+	}
+	writePage(w, http.StatusServiceUnavailable, nonce, r, req.Method == http.MethodHead, retryAfter)
 }
 
 // unblock takes the form (10.4). The order is cheapest check first, and nothing is
@@ -190,7 +219,7 @@ func (s *Server) unblock(w io.Writer, req *http.Request, f *sock.ServeFrame, htt
 		writeEmpty(w, http.StatusInternalServerError)
 		return
 	}
-	writePage(w, http.StatusOK, nonce, r, false)
+	writePage(w, http.StatusOK, nonce, r, false, "")
 }
 
 // sameOrigin judges the form's origin. A page with Referrer-Policy no-referrer
@@ -243,9 +272,9 @@ func writeEmpty(w io.Writer, status int) {
 
 // writePage writes the head, the logo from the cache and the tail. Nothing is
 // joined into one buffer, so the logo is not copied per connection.
-func writePage(w io.Writer, status int, nonce string, r *rendered, headOnly bool) {
+func writePage(w io.Writer, status int, nonce string, r *rendered, headOnly bool, extra string) {
 	writeHeaders(w, status, r.size(),
-		"Content-Type: text/html; charset=utf-8\r\nContent-Security-Policy: "+csp(nonce)+"\r\n")
+		"Content-Type: text/html; charset=utf-8\r\nContent-Security-Policy: "+csp(nonce)+"\r\n"+extra)
 	if headOnly {
 		return
 	}

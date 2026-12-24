@@ -17,6 +17,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/conf"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/hubconn"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/spooler"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sysx"
 	"github.com/Kup1ng/CtrlZ-Node/internal/enroll"
 	"github.com/Kup1ng/CtrlZ-Node/internal/labroot"
@@ -89,11 +90,12 @@ func boot(ctx context.Context, env bootEnv) error {
 		Version:   env.Version,
 		Dial:      func(r hubconn.Role) (*grpc.ClientConn, error) { return id.Dial(ac.HubAddr(), r) },
 		TrustRoot: trust.get, RootChanged: trust.forget,
-		Runner: sysx.ExecRunner{},
-		Files:  sysx.OSFiles{},
+		Runner:  sysx.ExecRunner{},
+		Files:   sysx.OSFiles{},
+		RunRoom: func() (spooler.Room, error) { return spooler.DirRoom(runDir) },
 		// An alert is a line in the journal, at most one a minute for a code. It holds
 		// no name, address or key (package alert).
-		Alert: &alert.Log{W: os.Stderr},
+		Alert: &alert.Log{W: os.Stdout}, // standard error of the unit goes nowhere
 	}
 	if env.Tune != nil {
 		env.Tune(&cfg)

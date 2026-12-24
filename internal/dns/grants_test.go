@@ -123,6 +123,14 @@ func redirectProfile(t testing.TB, loc uint16) ([]byte, [32]byte) {
 
 func newProxyWorld(t *testing.T, tune ...func(*grant.Limits)) (*world, *Grants, *agentRec) {
 	t.Helper()
+	return newProxyWorldWith(t, nil, tune...)
+}
+
+// newProxyWorldWith is newProxyWorld with a hook that changes the image input after the
+// proxy world's own Endpoints are in it.
+func newProxyWorldWith(t *testing.T, more func(in *image.Input, put func(string, []byte, [32]byte)),
+	tune ...func(*grant.Limits)) (*world, *Grants, *agentRec) {
+	t.Helper()
 	w := newWorldTuned(t, func(in *image.Input, put func(string, []byte, [32]byte)) {
 		for _, e := range []struct {
 			id  byte
@@ -142,6 +150,9 @@ func newProxyWorld(t *testing.T, tune ...func(*grant.Limits)) (*world, *Grants, 
 			addEndpoint(in, rec)
 		}
 		in.Member.Pairs[0].LocationBitmap = []byte{0x60} // locations 5 and 6
+		if more != nil {
+			more(in, put)
+		}
 	})
 	w.h.cfg.Self = func() sharedpolicy.SelfAddrs {
 		return sharedpolicy.SelfAddrs{DNSIP: netip.MustParseAddr(selfDNSIP), ProxyIP: netip.MustParseAddr(selfDNSIP)}
@@ -277,10 +288,18 @@ func TestGrantsHandlerVerdicts(t *testing.T) {
 	wantA(t, "proxy down", w.dot(epP1, "pub3.example.com", dns.TypeA), "8.8.4.4")
 	g.linkUp.Store(true)
 	g.listening.Store(true)
-	// With no location left the whole name is Bypass and no Grant is written.
+	// The guard off takes every location down: the name keeps its Redirect and its Grant, and
+	// the connection gets the page (p4b-proxy 6.5), so the true address is not given.
 	g.OnLocations(&sock.Locations{Guard: false})
-	wantA(t, "guard off", w.dot(epP1, "ir.example.com", dns.TypeA), "5.200.1.1")
-	if g.Table().Holders() != 1 {
+	wantA(t, "guard off", w.dot(epP1, "ir.example.com", dns.TypeA), selfDNSIP)
+	if g.Table().Holders() != 2 {
+		t.Fatalf("holders %d", g.Table().Holders())
+	}
+	// With no proxy address there is nothing to show a page on: the true answer, no Grant.
+	g.listening.Store(false)
+	w.h.srv.Load().img.PairTable().Nodes[1].SpkiSha256 = nil
+	wantA(t, "no proxy address", w.dot(epP1, "pub.example.com", dns.TypeA), "93.184.216.34")
+	if g.Table().Holders() != 2 {
 		t.Fatalf("holders %d", g.Table().Holders())
 	}
 }
@@ -434,8 +453,8 @@ func TestGrantsLinkUpJudgesTheOpenList(t *testing.T) {
 // ctrlz-block shows our default page, and the real hash after it (4.1).
 func TestGrantsBrandedBlocks(t *testing.T) {
 	w, g, _ := newProxyWorld(t)
-	if got := aAddrs(w.dot(epB1, "brand.example.com", dns.TypeA).Msg); len(got) != 2 || got[0] != selfDNSIP {
-		t.Fatalf("a Branded block answers with the proxy addresses: %v", got)
+	if got := aAddrs(w.dot(epB1, "brand.example.com", dns.TypeA).Msg); len(got) != 1 || got[0] != selfDNSIP {
+		t.Fatalf("a Branded block answers with this node's proxy address: %v", got)
 	}
 	wantA(t, "another page", w.dot(epB2, "brand.example.com", dns.TypeA), "0.0.0.0")
 	w.advance(time.Second)

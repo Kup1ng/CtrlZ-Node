@@ -90,6 +90,8 @@ Conflicts: time-daemon'
 	mkdeb nftables 1.0.9-1
 	mkdeb polkitd 124-2
 	printf '#!/bin/sh\necho node-%s\n' "$v" >"/tmp/fake-node-$v"
+	# NODE_REFUSES, when set, is what this build prints for check-policy before it exits 3.
+	[ -z "${NODE_REFUSES:-}" ] || printf '#!/bin/sh\nif [ "$1" = check-policy ]; then echo "%s"; exit 3; fi\necho node-%s\n' "$NODE_REFUSES" "$v" >"/tmp/fake-node-$v"
 	"$W/bin/bundle-lab" build --out "/hub/install/bundle/$v" --version "$v" --min-version 1 --created 1 --expires 4102444800 \
 		--packaging "$W/packaging" --node-bin "/tmp/fake-node-$v" --verify-bin "$vb" --debs /tmp/debs >/dev/null || fail 'bundle build'
 	case $sign in
@@ -173,6 +175,24 @@ check_layout() {
 	grep -q '^Storage=none$' /etc/systemd/coredump.conf.d/ctrlz.conf || fail 'coredump Storage'
 	grep -q '^ProcessSizeMax=0$' /etc/systemd/coredump.conf.d/ctrlz.conf || fail 'coredump ProcessSizeMax'
 	grep -q '^CPUQuota=[0-9]*%$' /etc/systemd/system/ctrlz-unbound-free.service.d/10-limits.conf || fail 'free unbound CPUQuota drop-in'
+
+	# ctrlz-dns: a ceiling in the unit, and the collector's soft limit below it from this host's
+	# memory (60%), in the drop-in apply.sh writes.
+	grep -qx 'MemoryMax=75%' /etc/systemd/system/ctrlz-dns.service || fail 'ctrlz-dns has no memory ceiling'
+	kb=$(sed -n 's/^MemTotal:[[:space:]]*\([0-9][0-9]*\) kB$/\1/p' /proc/meminfo)
+	drop=/etc/systemd/system/ctrlz-dns.service.d/10-limits.conf
+	eq "$(cat "$drop")" "$(printf '[Service]\nEnvironment=GOMEMLIMIT=%sMiB' "$((kb * 60 / 100 / 1024))")" 'the GOMEMLIMIT drop-in of ctrlz-dns'
+	eq "$(mode_of "$drop")" 644 'mode of the GOMEMLIMIT drop-in'
+	# Every Go service keeps a crash's goroutines out of the journal; those that see clients
+	# drop standard error altogether and are never swapped.
+	for u in agent dns proxy block upgrade; do
+		grep -qx 'Environment=GOTRACEBACK=none' "/etc/systemd/system/ctrlz-$u.service" || fail "ctrlz-$u prints tracebacks"
+	done
+	for u in agent dns proxy block; do
+		for l in StandardError=null StandardOutput=journal MemorySwapMax=0; do
+			grep -qx "$l" "/etc/systemd/system/ctrlz-$u.service" || fail "ctrlz-$u lacks $l"
+		done
+	done
 
 	# Directories: owner, group, mode and setgid exactly as dirs.conf says.
 	while read -r p o g m; do
@@ -530,15 +550,38 @@ sc_upgrade() {
 	before=$(cat /usr/local/bin/ctrlz-node)
 	: >/var/log/stub/calls.log
 	: >/var/log/stub/apt.log
+	# A node installed by a build with no memory ceiling and no traceback setting: the upgrade
+	# is what brings both to it (check_layout below), and reloads systemd before the restart.
+	rm -rf /etc/systemd/system/ctrlz-dns.service.d
+	sed -i '/^MemoryMax=/d; /^MemorySwapMax=/d; /^Environment=GOTRACEBACK=/d; /^StandardError=/d; /^StandardOutput=/d' /etc/systemd/system/ctrlz-dns.service /etc/systemd/system/ctrlz-agent.service /etc/systemd/system/ctrlz-proxy.service /etc/systemd/system/ctrlz-block.service /etc/systemd/system/ctrlz-upgrade.service
+	# What a dns that was taken over could leave in the spool: a directory of its own with files
+	# in it, which the agent cannot remove, and a link. The upgrade takes both away, follows
+	# neither, and leaves the files.
+	mkdir -p /var/lib/ctrlz/spool/log/theirs/deeper /var/lib/ctrlz/spool/bad/theirs
+	echo x >/var/lib/ctrlz/spool/log/theirs/deeper/x
+	ln -s /etc/ctrlz /var/lib/ctrlz/spool/cnt/link
+	ln -s /etc/ctrlz/agent.conf /var/lib/ctrlz/spool/log/theirs/conf
+	echo x >/var/lib/ctrlz/spool/log/a-file
+	chown -R ctrlz-dns:ctrlz /var/lib/ctrlz/spool/log/theirs
+	chmod 0700 /var/lib/ctrlz/spool/log/theirs
 	"$W/bin/upgradeshim" 4 >/tmp/out 2>&1 || {
 		cat /tmp/out
 		fail 'upgrade'
 	}
+	[ -e /var/lib/ctrlz/spool/log/theirs ] && fail 'a directory of dns stayed in the spool'
+	[ -e /var/lib/ctrlz/spool/bad/theirs ] && fail 'a directory stayed in spool/bad'
+	[ -L /var/lib/ctrlz/spool/cnt/link ] && fail 'a link stayed in the spool'
+	[ -f /etc/ctrlz/agent.conf ] || fail 'the cleaning of the spool followed a link'
+	[ -f /var/lib/ctrlz/spool/log/a-file ] || fail 'the cleaning of the spool took a file'
+	rm -f /var/lib/ctrlz/spool/log/a-file
 	after=$(cat /usr/local/bin/ctrlz-node)
 	[ "$after" != "$before" ] || fail 'the binary did not change'
 	eq "$(cat /etc/ctrlz/versions/node)" 4 'version after the upgrade'
 	eq "$(cat /etc/ctrlz/versions/node.running)" 4 'running version after the upgrade'
 	grep -qE '^systemctl restart ctrlz-agent.service ctrlz-dns.service ctrlz-proxy.service ctrlz-block.service ctrlz-xrayctl.service' /var/log/stub/calls.log || fail 'units not restarted'
+	reload=$(grep -n '^systemctl daemon-reload' /var/log/stub/calls.log | head -1 | cut -d: -f1)
+	restart=$(grep -n '^systemctl restart ctrlz-agent' /var/log/stub/calls.log | head -1 | cut -d: -f1)
+	[ -n "$reload" ] && [ "$reload" -lt "$restart" ] || fail 'systemd was not reloaded before the units were restarted'
 	check_unbound_conf_reset 'an upgrade'
 	eq "$(dpkg-query -W -f='${Version}' unbound)" 1.20.0-1 'unbound after the upgrade'
 	check_layout
@@ -1441,6 +1484,44 @@ sc_unit_upgrade() {
 	echo "PASS $SCEN"
 }
 
+# check-policy, which an upgrade asks of a staged build before it installs it (p7-admin-ops 10.3): it leaves
+# root for the agent's account and no other, and a build that cannot read the policy is not installed.
+sc_unit_policy() {
+	unit_host
+	# The real binary, as root: it leaves root for the owner of the image directory and then finds
+	# no image, which judges nothing.
+	"$W/bin/ctrlz-node" check-policy >/tmp/out 2>&1
+	eq $? 1 'check-policy with no image'
+	grep -q 'the current image does not open' /tmp/out || fail "check-policy did not get past leaving root: $(cat /tmp/out)"
+	# The agent owns the parent of the image directory, so it can put something else in its place.
+	# Root becomes no account for that: a link to another account's directory, or such a directory.
+	mv /var/lib/ctrlz/image /var/lib/ctrlz/image.kept
+	install -d -o ctrlz-dns -g ctrlz /tmp/others-dir
+	ln -s /tmp/others-dir /var/lib/ctrlz/image
+	"$W/bin/ctrlz-node" check-policy >/tmp/out 2>&1
+	eq $? 1 'check-policy with a link for an image directory'
+	grep -q "not a directory of the agent's account" /tmp/out || fail "check-policy followed the link: $(cat /tmp/out)"
+	rm /var/lib/ctrlz/image
+	install -d -o ctrlz-dns -g ctrlz /var/lib/ctrlz/image
+	"$W/bin/ctrlz-node" check-policy >/tmp/out 2>&1
+	eq $? 1 'check-policy with the image directory of another account'
+	grep -q "not a directory of the agent's account" /tmp/out || fail "check-policy took another account: $(cat /tmp/out)"
+	rmdir /var/lib/ctrlz/image
+	mv /var/lib/ctrlz/image.kept /var/lib/ctrlz/image
+	# A staged build that refuses a part of the policy the installed one reads is not installed.
+	NODE_REFUSES='blob 1111' stage_bundle 4 1.20.0-1
+	before=$(cat /usr/local/bin/ctrlz-node)
+	ask 4
+	"$W/bin/upgradeshim" unit >/tmp/out 2>&1 && fail 'a build that cannot read the policy was installed'
+	eq "$(cat /usr/local/bin/ctrlz-node)" "$before" 'the binary changed'
+	result_is 4 refused policy
+	versions_are 3 3
+	[ ! -e /var/lib/ctrlz-upgrade/inflight ] || fail 'the note of the run was left behind'
+	grep -q 1111 /var/lib/ctrlz-upgrade/result.json /tmp/out && fail 'the refusal names a profile'
+	no_leak unit-policy
+	echo "PASS $SCEN"
+}
+
 # Everything an agent could put in the request directory that is not the one exact request: the unit reads
 # none of it as a request, removes it, and says so. Then the limit of ten starts an hour.
 sc_unit_refusals() {
@@ -1666,6 +1747,7 @@ newer-package) sc_newer_package ;;
 resolver) sc_resolver ;;
 host-downloads) sc_host_downloads ;;
 unit-upgrade) sc_unit_upgrade ;;
+unit-policy) sc_unit_policy ;;
 unit-refusals) sc_unit_refusals ;;
 unit-rollback) sc_unit_rollback ;;
 unit-verdicts) sc_unit_verdicts ;;

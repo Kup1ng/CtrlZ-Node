@@ -361,7 +361,7 @@ func TestTwoTenantsShareANodeWithoutSharingState(t *testing.T) {
 	if ep, ok := im.ByResolverID("ridB1"); !ok || ep.Degraded || len(im.Claims()) != 1 || im.Claims()[0].EndpointID != key16(3) {
 		t.Fatal("B lost something when A was deleted")
 	}
-	e.mustApply(&policyv1.ConfigEntry{})
+	e.serve()
 	e.mustApply(&policyv1.ConfigEntry{})
 	if !e.root.HasBlob(storetest.Hash(pb)) || e.root.HasBlob(storetest.Hash(pa)) || e.root.HasBlob(storetest.Hash(shared)) {
 		t.Fatal("blob garbage collection kept A's or dropped B's")

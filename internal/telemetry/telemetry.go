@@ -58,11 +58,17 @@ type Config struct {
 type Stats struct {
 	QueueDropped uint64 // rows dropped because the log queue was full
 	BudgetDenied uint64 // rows not queued because the Endpoint's budget was spent (still counted)
-	NoKeyRows    uint64 // rows dropped for want of a spool key
-	DiskRows     uint64 // rows dropped because the disk had no room or the write failed
-	BadRows      uint64 // rows that fail the contract and so were never sent
-	LostWindows  uint64 // counter windows written as lost markers
-	WaitingLost  int    // lost windows that wait in memory for room on the disk
+	// AccountDenied is the rows not queued because the day of the account on this node was
+	// spent, though the Endpoint's budget had room (still counted).
+	AccountDenied uint64
+	// ShareDenied is the rows not queued because the account's rows already held its share of
+	// the log queue (still counted).
+	ShareDenied uint64
+	NoKeyRows   uint64 // rows dropped for want of a spool key
+	DiskRows    uint64 // rows dropped because the disk had no room or the write failed
+	BadRows     uint64 // rows that fail the contract and so were never sent
+	LostWindows uint64 // counter windows written as lost markers
+	WaitingLost int    // lost windows that wait in memory for room on the disk
 }
 
 // Recorder implements dns.Recorder.
@@ -80,6 +86,7 @@ type Recorder struct {
 	waiting []lostWindow
 
 	queueDropped, budgetDenied, noKeyRows, diskRows, badRows, lostWindows atomic.Uint64
+	accountDenied, shareDenied                                            atomic.Uint64
 
 	evPool sync.Pool
 }
@@ -112,7 +119,7 @@ func New(cfg Config) (*Recorder, error) {
 	if cfg.BatchEvery <= 0 {
 		cfg.BatchEvery = 5 * time.Second
 	}
-	r := &Recorder{cfg: cfg, c: newCounters(), logs: make(chan *logEvent, cfg.QueueCap)}
+	r := &Recorder{cfg: cfg, c: newCounters(cfg.QueueCap), logs: make(chan *logEvent, cfg.QueueCap)}
 	r.disk = &spoolDisk{dir: cfg.Dir, free: cfg.Free}
 	r.evPool.New = func() any { return new(logEvent) }
 	if cfg.CountFiles == nil {
@@ -141,14 +148,16 @@ func (r *Recorder) Stats() Stats {
 	return Stats{
 		QueueDropped: r.queueDropped.Load(), BudgetDenied: r.budgetDenied.Load(), NoKeyRows: r.noKeyRows.Load(),
 		DiskRows: r.diskRows.Load(), BadRows: r.badRows.Load(), LostWindows: r.lostWindows.Load(), WaitingLost: w,
+		AccountDenied: r.accountDenied.Load(), ShareDenied: r.shareDenied.Load(),
 	}
 }
 
 // Record takes one query. It never blocks and never fails: the answer is already built.
 //
 // The order is the contract's (p5-analytics 4.3): None and Do Not Log return at once, Some
-// and Full go to the counters, and Full also takes from the budget and goes to the log queue.
-// A flood therefore costs rows and never a count.
+// and Full go to the counters, and Full also takes from the Endpoint's budget and the
+// account's day and goes to the log queue, of which an account holds at most a share. A
+// flood therefore costs rows and never a count.
 func (r *Recorder) Record(e *dns.Event) {
 	if e.Level < commonv1.AnalyticsLevel_ANALYTICS_LEVEL_SOME {
 		return
@@ -173,31 +182,31 @@ func (r *Recorder) Record(e *dns.Event) {
 	s := r.c.shardOf(e.Endpoint)
 	s.mu.Lock()
 	r.c.countLocked(s, e.Endpoint, ck, gk, true)
-	admitted := false
+	var admitted, rest bool
 	if e.Level == commonv1.AnalyticsLevel_ANALYTICS_LEVEL_FULL {
-		b := s.bud[e.Endpoint]
-		if b == nil {
-			b = newLogBudget()
-			s.bud[e.Endpoint] = b
-		}
-		admitted = b.of(e.Protocol == commonv1.Protocol_PROTOCOL_UDP).take(e.At, 1)
+		admitted, rest = r.admitLocked(s, e)
 	}
 	s.mu.Unlock()
-	if e.Level != commonv1.AnalyticsLevel_ANALYTICS_LEVEL_FULL {
-		return
-	}
 	if !admitted {
-		r.budgetDenied.Add(1)
 		return
 	}
 	le := r.evPool.Get().(*logEvent)
 	le.fill(e)
+	le.rest = rest
 	select {
 	case r.logs <- le:
 	default:
 		r.queueDropped.Add(1)
+		r.leftQueue(le)
 		r.evPool.Put(le)
 	}
+}
+
+// leftQueue gives back the account's place in the log queue. It is called once for every
+// event that admitLocked let through: by logLoop when it takes it, or by Record when the
+// channel had no room for it.
+func (r *Recorder) leftQueue(l *logEvent) {
+	r.c.accounts.release(accountKey(&l.e), l.e.Protocol == commonv1.Protocol_PROTOCOL_UDP, l.rest)
 }
 
 func (r *Recorder) countRefusal(e *dns.Event) {
@@ -208,17 +217,59 @@ func (r *Recorder) countRefusal(e *dns.Event) {
 	s.mu.Unlock()
 }
 
-// chargeRest takes the part of a row's cost beyond the 1 that Record took.
-func (r *Recorder) chargeRest(ep [16]byte, udp bool, extra int64) {
+// admitLocked takes 1 unit for a row from the Endpoint's budget and from the day of its
+// account, and a place in the log queue for that account, or nothing at all, and counts what
+// refused. rest is the count the place is in (accountDays.take). The caller holds the lock of
+// s, the Endpoint's shard.
+func (r *Recorder) admitLocked(s *shard, e *dns.Event) (ok, rest bool) {
+	b := s.bud[e.Endpoint]
+	if b == nil {
+		b = newLogBudget()
+		s.bud[e.Endpoint] = b
+	}
+	udp := e.Protocol == commonv1.Protocol_PROTOCOL_UDP
+	bk := b.of(udp)
+	if !bk.can(e.At, 1) {
+		r.budgetDenied.Add(1)
+		return false, false
+	}
+	v, rest := r.c.accounts.take(accountKey(e), udp, e.At, 1)
+	switch v {
+	case accountDayFull:
+		r.accountDenied.Add(1)
+		return false, false
+	case accountShareFull:
+		r.shareDenied.Add(1)
+		return false, false
+	}
+	bk.charge(1)
+	return true, rest
+}
+
+// accountKey is what the day of an account and its share of the queue are counted under. dns
+// sets Account to the Endpoint id when the record names no account; an Event that left it
+// unset is judged the same way, so that such Events never share one count.
+func accountKey(e *dns.Event) [16]byte {
+	if e.Account == ([16]byte{}) {
+		return e.Endpoint
+	}
+	return e.Account
+}
+
+// chargeRest takes the part of a row's cost beyond the 1 that Record took, from the budget of
+// its Endpoint and from the day of its account.
+func (r *Recorder) chargeRest(e *dns.Event, extra int64) {
 	if extra <= 0 {
 		return
 	}
-	s := r.c.shardOf(ep)
+	udp := e.Protocol == commonv1.Protocol_PROTOCOL_UDP
+	s := r.c.shardOf(e.Endpoint)
 	s.mu.Lock()
-	if b := s.bud[ep]; b != nil {
+	if b := s.bud[e.Endpoint]; b != nil {
 		b.of(udp).charge(extra)
 	}
 	s.mu.Unlock()
+	r.c.accounts.charge(accountKey(e), udp, extra)
 }
 
 var errNoSealer = errors.New("telemetry: no usable spool key")

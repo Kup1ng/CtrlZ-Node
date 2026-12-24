@@ -2,12 +2,12 @@ package dns
 
 import (
 	"bytes"
-	"errors"
 	"hash/fnv"
 	"net/netip"
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Kup1ng/CtrlZ-Shared/blob"
 	commonv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/common/v1"
@@ -15,7 +15,9 @@ import (
 	"github.com/Kup1ng/CtrlZ-Shared/locations"
 	"github.com/Kup1ng/CtrlZ-Shared/names"
 	sharedpolicy "github.com/Kup1ng/CtrlZ-Shared/policy"
+	"github.com/Kup1ng/CtrlZ-Shared/reason"
 
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
 	"github.com/Kup1ng/CtrlZ-Node/internal/lru"
 	"github.com/Kup1ng/CtrlZ-Node/internal/policy"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/image"
@@ -105,12 +107,19 @@ func (t *prefixTable) lookup(a netip.Addr) (*claimEntry, bool) {
 // Endpoints holds only the ones that are asked about.
 type epState struct {
 	rec        *policyv1.EndpointRecord
-	degraded   bool // no usable binding: served as soft_disabled (SC 9.7 item 7)
+	degraded   bool // no usable policy: the Endpoint's DNS is cut (SC 9.7 item 7, cut.go)
 	view       *sharedpolicy.EndpointView
 	authorized []netip.Prefix
 	id         [16]byte
-	// transient marks a degraded state caused by a failed read of a blob, not by
-	// the blob: it serves this query and is not kept (p4n-W7-r2-6).
+	// why, blob and code say why this process cut the Endpoint. why is empty for one the
+	// image marks Degraded, whose reason the agent has.
+	why     string
+	blob    [32]byte
+	hasBlob bool
+	code    reason.Code
+	// until is when a cut state is compiled again; zero keeps it for the life of the image.
+	until time.Time
+	// transient marks the placeholder of a compile that did not return: it is not kept.
 	transient bool
 	// level is the Endpoint's analytics level and clientLevels the overrides of its clients, read
 	// from the record alone (recorder.go).
@@ -148,6 +157,11 @@ type Serving struct {
 	// so a query that needs its own entry and its peer's does not scan or copy the
 	// table (Grants.fillSelf runs for every routed query).
 	nodes map[[16]byte]*policyv1.NodeEntry
+	// cuts is the list of Endpoints found cut, handed from image to image; gen is this
+	// image's number in it, and now the clock of epState.until.
+	cuts *cutList
+	gen  uint64
+	now  func() time.Time
 }
 
 // NewServing builds a Serving over img. old, when not nil, hands its claims'
@@ -157,10 +171,16 @@ func NewServing(img Image, profiles *policy.Profiles, old *Serving) *Serving {
 	if old != nil {
 		op = old.prefixes
 	}
-	s := &Serving{img: img, prefixes: newPrefixTable(img.Claims(), op), loader: noProfiles{}}
+	s := &Serving{img: img, prefixes: newPrefixTable(img.Claims(), op), loader: noProfiles{}, now: time.Now}
 	if profiles != nil {
-		s.loader = profiles.Bind(img.ProfilePath)
+		s.loader, s.now = profiles.Bind(img.ProfilePath), profiles.Now
 	}
+	if old != nil {
+		s.cuts = old.cuts
+	} else {
+		s.cuts = newCutList(s.now)
+	}
+	s.gen = s.cuts.adopt(img)
 	s.nodeIPs = map[netip.Addr]bool{}
 	s.nodes = map[[16]byte]*policyv1.NodeEntry{}
 	for _, n := range img.PairTable().GetNodes() {
@@ -192,7 +212,7 @@ func (s *Serving) endpoint(e *image.Endpoint) *epState {
 	_, _ = h.Write(id[:])
 	sh := &s.eps[h.Sum32()%epCacheShards]
 	sh.mu.Lock()
-	if st, ok := sh.l.Get(id); ok {
+	if st, ok := sh.l.Get(id); ok && !st.expired(s.now) {
 		sh.mu.Unlock()
 		return st
 	}
@@ -216,9 +236,12 @@ func (s *Serving) endpoint(e *image.Endpoint) *epState {
 			sh.l.Add(id, c.st, 1)
 		}
 		sh.mu.Unlock()
+		// Here and not after compile: a record that makes the compile panic must be
+		// listed too, or nobody hears of it.
+		s.cuts.note(s.gen, c.st)
 		close(c.done)
 	}()
-	c.st = &epState{rec: e.Record, id: id, degraded: true, transient: true}
+	c.st = &epState{rec: e.Record, id: id, degraded: true, why: sock.CutRecord, transient: true}
 	c.st.setLevels()
 	c.st = s.compile(e, id)
 	return c.st
@@ -251,10 +274,9 @@ func (s *Serving) compile(e *image.Endpoint, id [16]byte) *epState {
 	}
 	v, err := policy.CompileEndpointPair(e.Record, s.loader, pairLocs)
 	if err != nil {
-		st.transient = errors.Is(err, policy.ErrBlobUnreadable)
-		// A blob that is missing or damaged, or a record that does not compile:
-		// serve it degraded rather than guess (SC 9.7 item 7).
-		st.degraded = true
+		// A blob that is missing, damaged, unreadable or refused, or a record that does
+		// not compile: cut the Endpoint rather than guess a policy (SC 9.7 item 7).
+		st.cutBy(err)
 		return st
 	}
 	st.view = v

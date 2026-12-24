@@ -6,7 +6,7 @@
 // Roles: dns serves queries, agent holds the panel link and the host side, proxy
 // is idle in P4 and binds nothing, block serves the branded block page (internal/blockpage), upgrade is the root one-shot that installs a
 // downloaded node bundle (internal/upgrade), upgrade-unit and rollback are its two other roots (the unit the agent's
-// request starts, and the way back), version prints the version.
+// request starts, and the way back), check-policy is what an upgrade asks a staged build, version prints the version.
 package main
 
 import (
@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	shared "github.com/Kup1ng/CtrlZ-Shared"
@@ -23,6 +24,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/blockpage"
 	"github.com/Kup1ng/CtrlZ-Node/internal/config"
 	"github.com/Kup1ng/CtrlZ-Node/internal/dnsrole"
+	"github.com/Kup1ng/CtrlZ-Node/internal/policycheck"
 	"github.com/Kup1ng/CtrlZ-Node/internal/proxy"
 	"github.com/Kup1ng/CtrlZ-Node/internal/querypath"
 	"github.com/Kup1ng/CtrlZ-Node/internal/upgrade"
@@ -62,12 +64,17 @@ func main() {
 
 func run(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: ctrlz-node dns|proxy|agent|block|xrayctl|xray-run <slot>|upgrade <version>|upgrade-unit|rollback|upgrade xray <version>|upgrade unbound <version> [--serving]|upgrade os <version> [--serving]|grants-stats|version")
+		fmt.Fprintln(os.Stderr, "usage: ctrlz-node dns|proxy|agent|block|xrayctl|xray-run <slot>|upgrade <version>|upgrade-unit|rollback|upgrade xray <version>|upgrade unbound <version> [--serving]|upgrade os <version> [--serving]|grants-stats|check-policy|version")
 		return 2
 	}
 	if args[0] == "version" {
 		fmt.Println(reportedVersion())
 		return 0
+	}
+	// check-policy says whether this build can read the policy the node serves (p7-admin-ops 10.3). The upgrade
+	// runs it on a staged build; it needs no signal context, so that the upgrade's TERM simply ends it.
+	if args[0] == "check-policy" {
+		return policycheck.Run(policycheck.DefaultImageDir, os.Stdout, os.Stderr)
 	}
 	// upgrade is the root one-shot of 7.1. It handles HUP, INT and TERM itself, so that
 	// apply.sh's exit trap runs and the staging directory is removed; it must not sit
@@ -103,9 +110,11 @@ func run(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	errOut := serviceOutput(args[0])
 	var err error
 	switch args[0] {
 	case "dns":
+		clearRunDir(filepath.Dir(querypath.ProxyPath))
 		err = runDNS(ctx)
 	case "proxy":
 		// Binds nothing until dns has sent its config over proxy.sock (p4b 5.1).
@@ -116,6 +125,7 @@ func run(args []string) int {
 		err = runAgent(ctx, reportedVersion(), agent.MainWith)
 	case "block":
 		// The branded block page process (p4b-proxy 10): unit ctrlz-block, no capability.
+		clearRunDir(filepath.Dir(blockpage.DefaultServeSock))
 		err = blockpage.Run(ctx, blockpage.Config{})
 	case "xrayctl":
 		// The privileged Xray helper (p4b-proxy 3.2): starts and stops Xray for the manager.
@@ -125,7 +135,7 @@ func run(args []string) int {
 		return 2
 	}
 	if err != nil && !errors.Is(err, context.Canceled) {
-		fmt.Fprintf(os.Stderr, "ctrlz-node %s: %v\n", args[0], err)
+		fmt.Fprintf(errOut, "ctrlz-node %s: %v\n", args[0], err)
 		return 1
 	}
 	return 0

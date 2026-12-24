@@ -94,6 +94,9 @@ const (
 	// ErrNoNote is a start that could not write its note of the run, so nothing was touched. It says
 	// nothing about the version: the agent asks again after a pause (nodeupgrade.Transient).
 	ErrNoNote = "no_note"
+	// ErrPolicy is a build that refuses a part of the node's policy that the installed one
+	// reads (policy.go). The agent does not ask for that version again by itself.
+	ErrPolicy = "policy"
 )
 
 // UnitEnv is where things are for the unit and for `ctrlz-node rollback`.
@@ -370,6 +373,8 @@ func (u UnitEnv) Run(ctx context.Context) int {
 			return u.afterBadApply(ctx, v, running)
 		case ctx.Err() != nil:
 			return u.end(v, StateFailed, ErrInterrupted)
+		case errors.Is(err, errPolicy):
+			return u.end(v, StateRefused, ErrPolicy)
 		}
 		return u.end(v, StateRefused, ErrVerify)
 	}

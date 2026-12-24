@@ -5,7 +5,7 @@ import "testing"
 // Each case is a change to the packaging that would give the agent a way to install something, or would
 // leave the node unable to upgrade or to go back (p7-admin-ops 10.3); the check must name it.
 func TestUpgradeUnitMutantsAreFound(t *testing.T) {
-	const rollbackSteps = "\tquiesce\n\tplain_dirs\n\tapply_binaries\n\tapply_dirs\n\tapply_files\n\treset_unbound_conf\n"
+	const rollbackSteps = "\tquiesce\n\tplain_dirs\n\tapply_binaries\n\tapply_dirs\n\tclean_spool\n\tapply_files\n\treset_unbound_conf\n"
 	cases := []struct {
 		name, file, from, to, want string
 	}{

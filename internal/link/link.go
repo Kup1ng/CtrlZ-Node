@@ -20,12 +20,14 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"log"
 	"net"
 	"net/netip"
 	"os"
 	"os/user"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
@@ -62,7 +64,18 @@ type Config struct {
 	HelloWithin time.Duration
 	// MaxLookups bounds the lookups being answered at once; zero is 8192 (12).
 	MaxLookups int
+	// GiveUp ends the process when recovered panics have left it unfit to go on; nil is
+	// os.Exit(1), which systemd answers with a fresh process.
+	GiveUp func()
+	// StuckAfter is how long a call into the Backend may run, once a lookup has panicked,
+	// before the process counts as stuck; zero is 10 s.
+	StuckAfter time.Duration
 }
+
+// maxRecovered is how many panics one process recovers from. The Backend does not release
+// what it took when it panics, and the A waits of one Endpoint are 64 (internal/dns): this is
+// well under it, so no Endpoint can be left refusing every lookup for good.
+const maxRecovered = 8
 
 // Server is the end of proxy.sock that dns runs.
 type Server struct {
@@ -77,6 +90,18 @@ type Server struct {
 	// the write side. So no late moved, closed or state of the old proxy lands in the
 	// table the new proxy's open list built (ids restart with each proxy run).
 	gate sync.RWMutex
+
+	panics atomic.Int32 // lookups that ended on a panic, since the start
+
+	// calls holds when each call into the Backend that has not returned began, for the
+	// watch that the first panic starts. Every call is entered, not only those made after a
+	// panic: one already waiting on the lock the panic left is the one that must be seen.
+	callMu  sync.Mutex
+	calls   map[uint64]time.Time
+	callSeq uint64
+
+	ended   chan struct{} // closed when Serve returns
+	endOnce sync.Once
 }
 
 // New makes a Server.
@@ -90,7 +115,13 @@ func New(cfg Config) *Server {
 	if cfg.Get == nil {
 		cfg.Get = sock.PeerUID
 	}
-	return &Server{cfg: cfg}
+	if cfg.GiveUp == nil {
+		cfg.GiveUp = func() { os.Exit(1) }
+	}
+	if cfg.StuckAfter == 0 {
+		cfg.StuckAfter = 10 * time.Second
+	}
+	return &Server{cfg: cfg, calls: map[uint64]time.Time{}, ended: make(chan struct{})}
 }
 
 type session struct {
@@ -171,6 +202,7 @@ func (s *Server) End(ids []uint64, socks []string) bool {
 
 // Serve accepts connections until ln is closed.
 func (s *Server) Serve(ln net.Listener) error {
+	defer s.endOnce.Do(func() { close(s.ended) })
 	wait := 5 * time.Millisecond
 	for {
 		c, err := ln.Accept()
@@ -251,7 +283,7 @@ func (s *Server) serveProxy(ss *session) {
 		}
 		s.mu.Unlock()
 		if last {
-			s.cfg.Backend.LinkDown()
+			s.watched(s.cfg.Backend.LinkDown)
 		}
 	}()
 	if !installed {
@@ -269,7 +301,12 @@ func (s *Server) serveProxy(ss *session) {
 // Backend once the write side of the gate is released. It reports false when the
 // list holds an address that does not read; the session is then current and the
 // caller ends it.
-func (s *Server) install(ss *session, run uint64, items []sock.OpenItem) bool {
+func (s *Server) install(ss *session, run uint64, items []sock.OpenItem) (installed bool) {
+	s.watched(func() { installed = s.installGated(ss, run, items) })
+	return installed
+}
+
+func (s *Server) installGated(ss *session, run uint64, items []sock.OpenItem) bool {
 	s.gate.Lock()
 	defer s.gate.Unlock()
 	s.mu.Lock()
@@ -293,7 +330,12 @@ func (s *Server) install(ss *session, run uint64, items []sock.OpenItem) bool {
 
 // current runs f with the gate held for reading when ss is still the current
 // session, and says whether it ran.
-func (s *Server) current(ss *session, f func()) bool {
+func (s *Server) current(ss *session, f func()) (ran bool) {
+	s.watched(func() { ran = s.currentGated(ss, f) })
+	return ran
+}
+
+func (s *Server) currentGated(ss *session, f func()) bool {
 	s.gate.RLock()
 	defer s.gate.RUnlock()
 	s.mu.Lock()
@@ -333,7 +375,6 @@ func (s *Server) Reconfigure() {
 }
 
 func (s *Server) loop(ss *session) {
-	ctx := ss.ctx
 	sem := make(chan struct{}, s.cfg.MaxLookups)
 	b := s.cfg.Backend
 	for {
@@ -347,7 +388,8 @@ func (s *Server) loop(ss *session) {
 			if !ok {
 				return
 			}
-			known := b.Source(a.Unmap())
+			var known bool
+			s.watched(func() { known = b.Source(a.Unmap()) })
 			if ss.send(&sock.LinkMsg{Type: sock.TLinkSourceKnown, SourceKnown: &sock.LinkSourceKnown{ID: m.Source.ID, Known: known}}) != nil {
 				return
 			}
@@ -369,15 +411,7 @@ func (s *Server) loop(ss *session) {
 			l := *m.Lookup
 			go func() {
 				defer func() { <-sem }()
-				v := b.Lookup(ctx, l.ID, a.Unmap(), l.Name, l.Port)
-				if ctx.Err() != nil {
-					return // the session was replaced or closed: nobody reads this verdict
-				}
-				if v == nil {
-					v = &sock.LinkVerdict{Kind: sock.VerdictNone}
-				}
-				v.ID = l.ID
-				_ = ss.send(&sock.LinkMsg{Type: sock.TLinkVerdict, Verdict: v})
+				s.lookup(ss, l, a.Unmap())
 			}()
 		case sock.TLinkMoved:
 			if !s.current(ss, func() { b.Moved(m.Moved) }) {
@@ -393,6 +427,94 @@ func (s *Server) loop(ss *session) {
 			}
 		case sock.TLinkOpen, sock.TLinkHello:
 			return // the list comes once, right after hello
+		}
+	}
+}
+
+// lookup answers one lookup, on a goroutine of its own. It has a recover because it is
+// the path where a name and a client address a stranger chose reach the node's tables: one
+// name that hits a bug must not end DNS for every tenant. The panic value, which may quote
+// either, is dropped and never logged; the connection is told there is no verdict, which
+// closes it with no byte.
+//
+// A panic can leave the Backend holding what it took: a lock, or a place in a bounded count.
+// Nothing restarts a process that has not ended, so this ends it in the two cases where that
+// shows: the panics add up (maxRecovered), or, after any one, a call into the Backend does not
+// come back (StuckAfter), as one that waits on a lock that will never be released does not.
+func (s *Server) lookup(ss *session, l sock.LinkLookup, src netip.Addr) {
+	defer func() {
+		if recover() == nil {
+			return
+		}
+		log.Print("link: a lookup stopped on a panic; its value is dropped")
+		// Counted before the verdict is sent, which may wait on a slow proxy.
+		n := s.panics.Add(1)
+		if n == 1 {
+			go s.watchCalls()
+		}
+		_ = ss.send(&sock.LinkMsg{Type: sock.TLinkVerdict, Verdict: &sock.LinkVerdict{ID: l.ID, Kind: sock.VerdictNone}})
+		if n >= maxRecovered {
+			log.Print("link: too many lookups stopped on a panic; the process ends")
+			s.cfg.GiveUp()
+		}
+	}()
+	v := s.ask(ss.ctx, l, src)
+	if ss.ctx.Err() != nil {
+		return // the session was replaced or closed: nobody reads this verdict
+	}
+	if v == nil {
+		v = &sock.LinkVerdict{Kind: sock.VerdictNone}
+	}
+	v.ID = l.ID
+	_ = ss.send(&sock.LinkMsg{Type: sock.TLinkVerdict, Verdict: v})
+}
+
+// ask is the lookup in the Backend. Only that call is watched, not the write of the verdict
+// to a slow proxy.
+func (s *Server) ask(ctx context.Context, l sock.LinkLookup, src netip.Addr) (v *sock.LinkVerdict) {
+	s.watched(func() { v = s.cfg.Backend.Lookup(ctx, l.ID, src, l.Name, l.Port) })
+	return v
+}
+
+// watched runs a call into the Backend, the wait for the gate included, and keeps its start
+// for watchCalls while it runs.
+func (s *Server) watched(f func()) {
+	s.callMu.Lock()
+	s.callSeq++
+	id := s.callSeq
+	s.calls[id] = time.Now()
+	s.callMu.Unlock()
+	defer func() {
+		s.callMu.Lock()
+		delete(s.calls, id)
+		s.callMu.Unlock()
+	}()
+	f()
+}
+
+// watchCalls runs from the first recovered panic on and ends the process when a call into
+// the Backend has not returned for StuckAfter. The message loop makes such calls too: a
+// state frame that waits on the lock a panic left stops the loop, and then no later lookup is
+// read that could show it.
+func (s *Server) watchCalls() {
+	t := time.NewTicker(max(s.cfg.StuckAfter/4, time.Millisecond))
+	defer t.Stop()
+	for {
+		select {
+		case <-s.ended:
+			return
+		case <-t.C:
+		}
+		stuck := false
+		s.callMu.Lock()
+		for _, since := range s.calls {
+			stuck = stuck || time.Since(since) >= s.cfg.StuckAfter
+		}
+		s.callMu.Unlock()
+		if stuck {
+			log.Print("link: the node's tables do not answer after a panic; the process ends")
+			s.cfg.GiveUp()
+			return
 		}
 	}
 }

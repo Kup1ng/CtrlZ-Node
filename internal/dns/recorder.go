@@ -32,6 +32,10 @@ type Event struct {
 	Source   netip.Addr // unmapped
 	Protocol commonv1.Protocol
 	Endpoint [16]byte
+	// Account is the account the Endpoint counts in: the record's account_hash, or the
+	// Endpoint id when the record has none. The recorder bounds each account's log rows of a
+	// day with it (p5-analytics 4.3); it is in no row and no file.
+	Account [16]byte
 	// Client is the ClientHash of the label the query named, else of "default".
 	Client [16]byte
 	// Window is the schedule window the stack came from, zero outside one.
@@ -187,7 +191,7 @@ func (h *Handler) record(req *listen.Request, id *ident, qn *names.Name, res *re
 	chain, qbuf := ev.Chain[:0], ev.qbuf[:0]
 	*ev = Event{
 		At: now, Source: req.Source.Addr().Unmap(), Protocol: protocolOf(req.Transport),
-		Endpoint: id.st.id, Client: ri.client, Window: ri.window, ProfileIDs: ri.pids, Level: ri.level,
+		Endpoint: id.st.id, Account: accountOf(id.st.rec, id.st.id), Client: ri.client, Window: ri.window, ProfileIDs: ri.pids, Level: ri.level,
 		QName: append(qbuf, qn.Wire()...), qbuf: qbuf, QType: req.Msg.Question[0].Qtype,
 		Action: ri.action, Stage: ri.stage, Ref: ri.ref, Location: ri.location, Flags: ri.flags, TrafficCat: ri.trafficCat,
 		ConfigSeq: sv.img.Seq(), Chain: chain,
@@ -235,7 +239,7 @@ func (h *Handler) recordRefusal(req *listen.Request, id *ident, g gateResult, no
 	}
 	ev := eventPool.Get().(*Event)
 	chain := ev.Chain[:0]
-	*ev = Event{At: now, Source: req.Source.Addr().Unmap(), Protocol: protocolOf(req.Transport), Endpoint: id.st.id, Client: client, Level: level, Refusal: reason, Chain: chain}
+	*ev = Event{At: now, Source: req.Source.Addr().Unmap(), Protocol: protocolOf(req.Transport), Endpoint: id.st.id, Account: accountOf(id.st.rec, id.st.id), Client: client, Level: level, Refusal: reason, Chain: chain}
 	h.cfg.Recorder.Record(ev)
 	eventPool.Put(ev)
 }

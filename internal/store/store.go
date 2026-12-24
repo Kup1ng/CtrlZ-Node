@@ -13,7 +13,7 @@
 // group `ctrlz`, which holds only the dns and agent users; this package sets
 // only the mode bits):
 //
-//	state/       agent only  0700  applied state (state.bin)
+//	state/       agent only  0700  applied state (state.bin) and its refused blobs (verdicts-*)
 //	log/         agent only  0700  stored entries, exact bytes
 //	blobs/       group read  0750  content-addressed profile and block page blobs, files 0640
 //	quarantine/  agent only  0700  set-aside bytes (SC 9.7), and incoming/ for blobs being fetched
@@ -39,6 +39,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/fsx"
 )
@@ -101,6 +102,8 @@ type Root struct {
 	// W does every atomic write. A test installs a hook on it; production
 	// leaves it empty.
 	W *fsx.Writer
+	// wait is the pause before LoadApplied reads a profile a second time.
+	wait func(time.Duration)
 }
 
 // Open creates the layout under dir when it is missing, fixes the modes of what
@@ -113,7 +116,7 @@ func Open(dir string, w *fsx.Writer) (*Root, error) {
 	if w == nil {
 		w = &fsx.Writer{}
 	}
-	r := &Root{dir: dir, W: w}
+	r := &Root{dir: dir, W: w, wait: time.Sleep}
 	for _, l := range layout {
 		p := filepath.Join(dir, l.name)
 		if err := os.MkdirAll(p, l.mode); err != nil {

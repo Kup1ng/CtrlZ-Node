@@ -72,7 +72,12 @@ func (a *Agent) onServerTime(now int64) {
 func (a *Agent) onHeadNotice(seq uint64, _ bool) {
 	for {
 		cur := a.highHead.Load()
-		if seq <= cur || a.highHead.CompareAndSwap(cur, seq) {
+		if seq <= cur {
+			break
+		}
+		if a.highHead.CompareAndSwap(cur, seq) {
+			a.headNews.Store(true)
+			a.cuts.interrupt() // the entry goes before the Retry
 			break
 		}
 	}

@@ -425,8 +425,8 @@ func sortedIDs[V any](m map[[16]byte]V) [][16]byte {
 // Endpoint is one Endpoint of an image.
 type Endpoint struct {
 	Record *policyv1.EndpointRecord
-	// Degraded is the Endpoint with no usable binding: served as soft_disabled
-	// with decision_ref=degraded until a valid binding arrives (SC 9.7 item 7).
+	// Degraded is the Endpoint with no usable binding: its DNS is cut, recorded with
+	// decision_ref=degraded, until a valid binding arrives (SC 9.7 item 7).
 	Degraded bool
 }
 
@@ -598,6 +598,29 @@ func OpenCurrent(imagesDir string) (*Image, error) {
 		}
 	}
 	return nil, err
+}
+
+// CurrentMember is the PairTable of image/current, or nil when there is no image, it has
+// none or the file fails its check. It reads that one file, not the image: the caller asks
+// often and has no use for the Endpoints.
+func CurrentMember(imagesDir string) *policyv1.PairTable {
+	name, err := CurrentName(imagesDir)
+	if err != nil {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(imagesDir, name, fileZone))
+	if err != nil {
+		return nil
+	}
+	body, err := fsx.Unseal(magicZone, raw)
+	if err != nil {
+		return nil
+	}
+	pt := &policyv1.PairTable{}
+	if proto.Unmarshal(body, pt) != nil {
+		return nil
+	}
+	return pt
 }
 
 type frame struct {

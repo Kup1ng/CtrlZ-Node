@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"io/fs"
@@ -272,6 +273,21 @@ func Contains(t testing.TB, dir string, secret []byte) bool {
 		t.Fatal(err)
 	}
 	return found
+}
+
+// HexFile reads a fixture kept as hex text, white space ignored. The publish gate takes no
+// binary file that is not listed in it, so a file written by an older build is kept so.
+func HexFile(t testing.TB, path string) []byte {
+	t.Helper()
+	text, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := hex.DecodeString(string(bytes.Join(bytes.Fields(text), nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 // RandomSecret returns n random bytes.

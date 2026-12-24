@@ -28,6 +28,7 @@ type Sink struct {
 	free     map[freeKey]uint64
 	activity []sock.ActivityItem
 	stats    func() sock.Stats
+	urgent   func() bool
 	dropped  uint64
 	// actDropped is the part of dropped that was activity, which the agent must hear of as a loss.
 	actDropped uint64
@@ -98,6 +99,14 @@ func (s *Sink) SetStats(f func() sock.Stats) {
 	s.mu.Unlock()
 }
 
+// SetUrgent gives the Sink the check for a change of the stats that must not wait for the next
+// 5 s: an Endpoint whose DNS has just been cut (p4-nodes 7.6a). It is asked every second.
+func (s *Sink) SetUrgent(f func() bool) {
+	s.mu.Lock()
+	s.urgent = f
+	s.mu.Unlock()
+}
+
 // SetFreeBindFailed records whether the FREE_IP listeners could not be opened, for the
 // agent to raise or end its free_bind_failed alert with the next stats message.
 func (s *Sink) SetFreeBindFailed(failed bool) {
@@ -113,7 +122,8 @@ func (s *Sink) Dropped() uint64 {
 	return s.dropped
 }
 
-// run flushes every second and sends the stats every 5 s.
+// run flushes every second and sends the stats every 5 s, and at the next second when urgent
+// says so.
 func (s *Sink) run(ctx context.Context) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
@@ -125,9 +135,19 @@ func (s *Sink) run(ctx context.Context) {
 		case <-t.C:
 		}
 		s.flush()
-		if n++; n%5 == 0 {
-			s.sendStats()
-		}
+		n++
+		s.tickStats(n)
+	}
+}
+
+// tickStats sends the stats on the n-th second if they are due. urgent is asked first: it
+// forgets what it was asked about, and the send that follows carries it.
+func (s *Sink) tickStats(n int) {
+	s.mu.Lock()
+	urgent := s.urgent
+	s.mu.Unlock()
+	if now := urgent != nil && urgent(); now || n%5 == 0 {
+		s.sendStats()
 	}
 }
 

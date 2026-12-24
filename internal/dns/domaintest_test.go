@@ -169,8 +169,8 @@ func TestDomainTestClientLabelSelectsTheClientStack(t *testing.T) {
 	}
 }
 
-// soft_disabled and a degraded Endpoint have no profile: the test says so with the stage the
-// log row has, and the answer is the true one.
+// soft_disabled has no profile and answers truly; a cut Endpoint gets the SERVFAIL a query
+// gets, no action, and the true reason.
 func TestDomainTestSoftDisabledDegradedAndSystemNames(t *testing.T) {
 	w, _ := recWorld(t)
 	r := domainTest(t, w, epD, "www.example.com", 1, "")
@@ -178,7 +178,8 @@ func TestDomainTestSoftDisabledDegradedAndSystemNames(t *testing.T) {
 		t.Errorf("soft_disabled: %+v", r)
 	}
 	r = domainTest(t, w, epH, "www.example.com", 1, "")
-	if r.Stage != commonv1.Stage_STAGE_DEFAULT || r.DecisionRef != "degraded" {
+	if r.Stage != commonv1.Stage_STAGE_DEFAULT || r.DecisionRef != "degraded" || r.Rcode != uint32(dns.RcodeServerFailure) ||
+		r.Action != commonv1.Action_ACTION_UNSPECIFIED || len(r.Answers) != 0 || len(r.Trace) != 1 || r.Trace[0].Detail != "cut: no usable profile binding" {
 		t.Errorf("degraded: %+v", r)
 	}
 	// Step 2: a panel hostname is answered by the system, whatever the profile says.

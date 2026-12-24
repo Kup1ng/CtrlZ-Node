@@ -3,6 +3,7 @@ package grant
 import (
 	"encoding/binary"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -50,11 +51,19 @@ type Conn struct {
 	// most 8; More says there were others (4.1).
 	Holders []Holder
 	More    bool
-	Socks   string // current SOCKS target, empty for a block page
-	Opened  time.Time
+	// Down says the connection is our own page for a location that was down: Out is a block page
+	// while the entry it came from stays a Redirect (Hit.Down).
+	Down   bool
+	Socks  string // current SOCKS target, empty for a block page
+	Opened time.Time
+	// Cleartext is a connection of port 80, which a browser does not reuse for another host (5.7).
+	Cleartext bool
 
 	pl      place
 	charged bool
+	asn     uint32     // of EntrySrc, for the carrier width of 5.7
+	keys    []shareKey // where 5.7 indexed it
+	endAt   time.Time  // its end time (5.7 rule 3), zero for none
 }
 
 type hold struct {
@@ -103,6 +112,15 @@ type Conns struct {
 	// began under: one that began under the previous proxy session must charge
 	// nothing into the table the next session's open list built (AdmitAt).
 	gen uint64
+
+	// Connection reuse (share.go). The notes outlive a rebuild of the connections: a link that
+	// comes back has the same DNS caches behind it.
+	shares map[shareKey]*share
+	noteQ  noteQueue
+	marks  marks              // the families whose page and redirected name have met (marks.go)
+	ending map[*Conn]struct{} // connections with an end time
+	width  Width
+	asnOf  func(netip.Addr) uint32
 }
 
 // NewConns makes the table. now is a clock of elapsed time, never hub time
@@ -115,7 +133,8 @@ func NewConns(lim Limits, now func() time.Time, count func(string)) *Conns {
 		node: newPool(lim.NodeOpen), exits: map[string]*pool{}, exitOf: map[string]string{},
 		opened: newPool(lim.OpenedLast30s), blockNode: newPool(lim.BlockNode),
 		epOpen: map[[16]byte]int{}, epSrcN: map[epSrc]int{}, srcOpen: map[netip.Addr]int{},
-		entryOpen: map[entryKey]int{}, blockEp: map[[16]byte]int{}}
+		entryOpen: map[entryKey]int{}, blockEp: map[[16]byte]int{},
+		shares: map[shareKey]*share{}, marks: newMarks(lim), ending: map[*Conn]struct{}{}}
 }
 
 // SetExits tells the table which exit each SOCKS address leaves through (the
@@ -213,11 +232,14 @@ func (c *Conns) tickLocked(now time.Time) {
 }
 
 // Tick gives back what has aged out: the window of connections opened lately and
-// the places held after a dial (5.5). The owner calls it every second.
-func (c *Conns) Tick() {
+// the places held after a dial (5.5). The owner calls it every second, and ends the
+// connections it returns, whose end time has come (5.7 rule 3).
+func (c *Conns) Tick() []uint64 {
 	c.mu.Lock()
-	c.tickLocked(c.now())
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	now := c.now()
+	c.tickLocked(now)
+	return c.dueLocked(now)
 }
 
 // capRefusal is the first part of acquire's order: the entry, endpoint and source caps,
@@ -407,6 +429,10 @@ func (c *Conns) AdmitAt(gen, id uint64, src netip.Addr, h Hit, exits []string, s
 	}
 	now := c.now()
 	c.tickLocked(now)
+	if c.pageHeld(&h, now) {
+		c.cnt("page_held")
+		return nil, nil, "page_held"
+	}
 	pl := placeOf(src, h)
 	pl.entryCap = c.entryCap(h)
 	var rooms []int
@@ -438,21 +464,47 @@ func (c *Conns) AdmitAt(gen, id uint64, src netip.Addr, h Hit, exits []string, s
 		c.cnt(r)
 		return nil, nil, r
 	}
-	cn := &Conn{ID: id, Source: src, Name: h.Name, EntrySrc: h.EntrySrc, Out: h.Out, Holders: h.Holders, More: h.More,
-		Socks: socks, Opened: now, pl: pl, charged: true}
+	cn := &Conn{ID: id, Source: src, Name: h.Name, EntrySrc: h.EntrySrc, Out: h.Out, Holders: h.Holders, More: h.More, Down: h.Down,
+		Socks: socks, Opened: now, Cleartext: h.Cleartext, pl: pl, charged: true}
 	if old := c.byID[id]; old != nil {
 		c.dropLocked(old)
 	}
 	c.byID[id] = cn
+	c.indexLocked(cn, now)
 	return cn, rooms, ""
 }
 
 func (c *Conns) dropLocked(cn *Conn) {
+	c.unindexLocked(cn)
 	if cn.charged {
 		c.release(&cn.pl, false)
 		cn.charged = false
 	}
 	delete(c.byID, cn.ID)
+}
+
+// Drop removes a connection that AdmitAt admitted under gen and that gets no verdict. It does
+// nothing when the table was rebuilt since, as PlacedAt does.
+func (c *Conns) Drop(gen, id uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cn := c.byID[id]; cn != nil && gen == c.gen {
+		c.dropLocked(cn)
+	}
+}
+
+// On lists the connections whose current SOCKS target is one of socks.
+func (c *Conns) On(socks []string) []uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var ids []uint64
+	for id, cn := range c.byID {
+		if slices.Contains(socks, cn.Socks) {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 // Get returns a copy of a connection.
@@ -586,6 +638,7 @@ func (c *Conns) Rebuild(items []OpenItem) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, cn := range c.byID {
+		c.unindexLocked(cn)
 		if cn.charged {
 			c.release(&cn.pl, false)
 		}
@@ -614,6 +667,7 @@ func (c *Conns) Rebuild(items []OpenItem) {
 			cn.charged = true
 		}
 		c.byID[it.ID] = cn
+		c.indexLocked(cn, now)
 	}
 }
 
@@ -631,14 +685,20 @@ func (c *Conns) JudgeConns(judge Judge, live func(name []byte, src netip.Addr) (
 	for _, cn := range cs {
 		all := true
 		nb := []byte(cn.Name)
+		// The holders of a down page connection are those of a Redirect: they are judged, and
+		// looked for in the table, as that.
+		want := cn.Out
+		if cn.Down {
+			want.Kind = KindRedirect
+		}
 		for i := range cn.Holders {
-			if !judge(nb, cn.EntrySrc, cn.Out, &cn.Holders[i]) {
+			if !judge(nb, cn.EntrySrc, want, &cn.Holders[i]) {
 				all = false
 				break
 			}
 		}
 		if all && cn.More {
-			if out, ok := live(nb, cn.EntrySrc); ok && out == cn.Out {
+			if out, ok := live(nb, cn.EntrySrc); ok && out == want {
 				all = false
 			}
 		}
@@ -721,6 +781,13 @@ func (c *Conn) Tag(max int) []byte {
 	}
 	if c.Out.Dial != "" {
 		flags |= 2
+	}
+	if c.Down {
+		flags |= 8
+	}
+	// A tag without the bit is read as port 443, which only withholds and ends more (5.7).
+	if c.Cleartext {
+		flags |= 16
 	}
 	b = append(b, c.pl.ep[:]...)
 	b = append(b, c.pl.acct[:]...)
@@ -835,6 +902,8 @@ func decodeTag(b []byte) *Conn {
 		}
 	}
 	cn.More = flags&4 != 0
+	cn.Down = flags&8 != 0
+	cn.Cleartext = flags&16 != 0
 	for i := 0; i < n && !r.bad; i++ {
 		f := r.take(1)
 		if r.bad {

@@ -155,6 +155,8 @@ func (a *Agent) syncProbeTargets() {
 // Heartbeat or dns needs into atomics. It takes the Applier's lock, so only the
 // log worker and start call it: never a Heartbeat (L11, round 42).
 func (a *Agent) refreshAppliedViews() {
+	// What is cut is what dns serves as cut, which below the floor is not what the state says.
+	a.cuts.setState(a.app.ServedCuts())
 	a.app.Inspect(func(ap *store.Applied) {
 		a.quarantined.Store(uint32(len(ap.Q.Quarantined)))
 		a.catalogWanted(ap.Catalog)

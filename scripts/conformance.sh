@@ -1,8 +1,9 @@
 #!/bin/sh
 # The conformance suite of the Node (p4-nodes 11.4, Plan.md T-552 and D54).
 #
-# What it is for. A bump of a DNS transport or upstream client library (miekg/dns, quic-go, dnsproxy
-# upstream, Go) that changes none of our code takes the reduced review of D54 when this suite passes.
+# What it is for. Plan.md D54 gives a bump of a DNS transport or upstream client library (miekg/dns,
+# quic-go, dnsproxy upstream, Go) that changes none of our code a reduced review. A pass of this suite
+# is one half of what that needs and is never enough alone (see "What it is not" below).
 # So the suite judges what a library can break: the listeners on every transport (DoH3 included),
 # the limits registry and the listener settings walk, the query path end to end, the upstream
 # clients, the telemetry queues, the injection test against a real Unbound, and the built binary's
@@ -23,6 +24,12 @@
 #   scripts/conformance.sh --list     print the steps and what each runs, and run nothing
 #   scripts/conformance.sh --only registry,licences    run only the named steps (a bump is judged on
 #                                     the full run; --only is for debugging the suite itself)
+#
+# The log of a green run. A step that passed prints its own "conformance:" lines of what ran: the
+# versions of Go and of the three libraries in the built binary, every package go test reports as
+# passed, the computed importer list and every accepted skip. A reviewer of a bump reads them in the
+# job log; the step logs stay on the runner. A run of less than the whole suite (CONFORMANCE_RUN,
+# --only, or a GOFLAGS flag not known to be harmless) ends in a "NARROWED" line in place of a verdict.
 #
 # Exit status: 0 when every step that ran passed, 1 when one failed, 2 on a bad argument. A SKIPPED
 # step never fails the run and is never counted as passed.
@@ -54,7 +61,95 @@ licences|licence scan of the modules in the built binary|step_licences'
 skipped='faults|SC 8a.10 fault, failback, drain and split-brain tests|needs the lab topology (T-412): four VMs and a test recursive resolver; open rows T-074, T-540, T-541
 no-egress|no-egress run of the node and of the whole install|needs the lab VMs with egress limited to the panel; open rows T-357, T-362'
 
-step_build() { go build -o "$bin" ./cmd/ctrlz-node; }
+# set -e does not apply to a step (the run loop tests its status), so each failure returns by hand.
+step_build() {
+  go build -o "$bin" ./cmd/ctrlz-node || return 1
+  built_versions "$bin"
+}
+
+# built_versions <binary>: what the binary was built with, read from the binary and not from go.mod, so
+# that the log proves the bumped version is the one that was judged. A replace of a library is printed
+# on its line, since the version alone would then name code that was not built. A list with a library
+# missing fails: it would read as a full one.
+built_versions() {
+  info=$(go version -m "$1") || return 1
+  lines=$(printf '%s\n' "$info" | awk -F'\t' '
+    NR == 1 { v = $0; sub(/^.*: /, "", v); print "go " v; next }
+    $2 == "=>" { if (held != "") held = held " => " $3 " " $4; next }
+    held != "" { print held; held = "" }
+    $2 == "dep" && ($3 == "github.com/miekg/dns" || $3 == "github.com/quic-go/quic-go" || $3 == "github.com/AdguardTeam/dnsproxy") { held = $3 " " $4 }
+    END { if (held != "") print held }
+  ') || return 1
+  printf '%s\n' "$lines" | sed 's/^/conformance: built with /'
+  if [ "$(printf '%s\n' "$lines" | grep -c .)" != 4 ]; then
+    echo "conformance: the binary does not list Go and all three libraries" >&2
+    return 1
+  fi
+}
+
+# passed_lines <step log>: the lines of a passed step that the job log must show. Only our own lines,
+# which start a line; what a test logs is indented and is not repeated.
+passed_lines() {
+  grep -E '^conformance: (built with |ran |importers: |the other steps name |SKIPPED )' "$1" || true
+}
+
+# ran_lines <go test log>: one line for each package go test itself reports as passed, so that the job
+# log proves what ran, and not only what a step asked for. The match is go test's own result line, "ok",
+# two spaces and a tab, so that a test that prints a word "ok" is not taken for a package.
+#
+# An "ok" alone does not say that a test ran: with -list or -exec in GOFLAGS go test prints it for a
+# package of which nothing ran. So a package counts only when a top-level "--- PASS:" line of -v came
+# before its result line, and a log with such an "ok", or with no result line at all, fails.
+ran_lines() {
+  awk -F'\t' '
+    /^--- PASS: / { passed = 1; next }
+    $1 == "FAIL" { passed = 0; next }
+    $1 == "ok  " {
+      oks++
+      if (!passed) { print "conformance: go test says ok for " $2 " and no test passed there"; bad = 1 }
+      else if (!seen[$2]++) print "conformance: ran " $2
+      passed = 0
+    }
+    END {
+      if (!oks) { print "conformance: go test reported no package as passed"; bad = 1 }
+      exit bad
+    }
+  ' "$1"
+}
+
+# narrowed_by: what makes this run less than the whole suite, or nothing. Such a run is for debugging
+# the suite, and its last line must not read as the verdict of a bump. GOFLAGS is asked of go, since
+# go env -w sets it as well as the environment does. It is judged by the flags that are known to change
+# neither which tests run nor what is built, and every other one counts: -run has many spellings
+# (-test.run, -list, -exec, -short), -tags builds another binary, and a later Go may add a flag.
+narrowed_by() {
+  by=""
+  [ -z "${CONFORMANCE_RUN:-}" ] || by="$by CONFORMANCE_RUN"
+  flags=$(go env GOFLAGS) || flags=unreadable
+  # A word with a * is a word and not a list of files. This function is only run in a subshell.
+  set -f
+  for w in $flags; do
+    case "$w" in
+      -count=1 | -mod=readonly | -mod=mod | -modcacherw | -trimpath | -buildvcs=* | -p=*) ;;
+      *) by="$by GOFLAGS"; break ;;
+    esac
+  done
+  set +f
+  [ -z "${only:-}" ] || by="$by --only"
+  printf '%s' "${by# }"
+}
+
+# verdict <number of skipped steps>: the last line of a run in which nothing failed.
+verdict() {
+  by=$(narrowed_by)
+  if [ -n "$by" ]; then
+    echo "conformance: NARROWED by $by, not a verdict"
+  elif [ "$1" != 0 ]; then
+    echo "conformance: PASS (the skipped parts did not run; D54 stays off until T-552, T-074, T-540, T-541, T-357 and T-362 are closed, and then needs them green on the bump's own commit)"
+  else
+    echo "conformance: PASS"
+  fi
+}
 
 # -p 2 and a timeout keep a hung test from holding a runner or a machine. CONFORMANCE_RUN, a go test -run
 # expression, narrows the test steps for debugging the suite on a small machine; a verdict for a bump is
@@ -73,6 +168,7 @@ step_test() {
   # shellcheck disable=SC2086
   go test -v -count=1 -p 2 -timeout 20m $run "$@" >"$log" 2>&1 || rc=$?
   cat "$log"
+  ran_lines "$log" || rc=1
   # A package with no test, or a -run that matches none, exits 0 and must not read as a pass.
   if grep -q -e 'no test files' -e 'no tests to run' "$log"; then
     echo "conformance: a package ran no test, which is a failure" >&2
@@ -323,7 +419,9 @@ GO
     "SKIPPED (lab case) TestGoldenVectors/pair-table-validate/ptv-050: $lab" \
     "SKIPPED (lab case) TestGoldenVectors/pair-table-validate/ptv-052: $lab" \
     "SKIPPED (lab case) TestGoldenVectors/pair-table-validate/ptv-053: $lab" \
-    "SKIPPED (environment) TestGoldenVectors/as-root: root writes into a directory that is read-only for others"
+    "SKIPPED (environment) TestGoldenVectors/as-root: root writes into a directory that is read-only for others" \
+    "ran skiprule" \
+    "ran skiprule/other"
   # The next four catch a lab-case rule wider than its names: by id (of both tests), by reason and by test.
   skip_case other-id 1 "SKIPPED $glue/ptv-054: $lab"
   skip_case reference-other-id 1 "SKIPPED TestGoldenVectors/pair-table-validate/ptv-054: $lab"
@@ -343,6 +441,71 @@ GO
   skip_case silent-skip 1 "SKIPPED TestOther: "
   # catches a SKIP marker looked for at the start of a line only, which drops the skip altogether.
   skip_case glued 1 "SKIPPED TestOther: the library changed"
+  # catches a ran_lines that takes go test's "ok" as proof of a run: -list makes go test print the
+  # names, run nothing and still say ok, for both packages.
+  got=0
+  (
+    cd "$mod"
+    export SKIP_CASE="" GOWORK=off GOFLAGS=-list=.
+    CONFORMANCE_RUN=""
+    step_test ./...
+  ) >"$out/skip-rule.listing.log" 2>&1 || got=1
+  if [ "$got" = 1 ] &&
+    grep -q -x -F -e "conformance: go test says ok for skiprule and no test passed there" "$out/skip-rule.listing.log" &&
+    grep -q -x -F -e "conformance: go test says ok for skiprule/other and no test passed there" "$out/skip-rule.listing.log" &&
+    ! grep -q '^conformance: ran ' "$out/skip-rule.listing.log"; then
+    echo "skip-rule: ok nothing-ran"
+  else
+    echo "skip-rule: FAILED nothing-ran (status $got, wanted 1), the end of its log:" >&2
+    tail -n 4 "$out/skip-rule.listing.log" >&2
+    wrong="$wrong nothing-ran"
+  fi
+  # catches a passed_lines that loses a kind of line (the accepted skips of the listed case, the two
+  # forms of the importers step) or repeats what a test logged.
+  {
+    echo "conformance: importers: skiprule/a"
+    echo "conformance: the other steps name every package that imports a library"
+    echo "conformance: built with go go1.0"
+    echo "    skip_test.go:1: conformance: SKIPPED not ours"
+    cat "$out/skip-rule.listed.log"
+  } >"$out/skip-rule.passed.in"
+  got=$(passed_lines "$out/skip-rule.passed.in" | grep -c .) || true
+  if [ "$got" != 13 ]; then
+    echo "skip-rule: FAILED passed-lines (got $got lines, wanted 13)" >&2
+    wrong="$wrong passed-lines"
+  else
+    echo "skip-rule: ok passed-lines"
+  fi
+  # catches a narrowed run whose last line reads as a verdict, by any of the three ways to narrow one.
+  # Each case sets all three, so that the run this self-test is part of does not decide its result.
+  # verdict_case <name> <CONFORMANCE_RUN> <--only> <GOFLAGS> <wanted start of the line>
+  verdict_case() {
+    got=$(
+      CONFORMANCE_RUN=$2
+      only=$3
+      export GOFLAGS="$4"
+      verdict 0
+    ) || true
+    case "$got" in
+      "conformance: $5"*) echo "skip-rule: ok verdict-$1" ;;
+      *)
+        echo "skip-rule: FAILED verdict-$1 (got: $got)" >&2
+        wrong="$wrong verdict-$1"
+        ;;
+    esac
+  }
+  # -count=1 is a flag that narrows nothing, so that the case does not depend on a go env file.
+  verdict_case whole "" "" -count=1 PASS
+  # catches an allowlist that loses a harmless flag or takes the whole value for one word.
+  verdict_case harmless "" "" "-mod=readonly -trimpath -p=4 -count=1" PASS
+  verdict_case run-variable TestOther "" -count=1 "NARROWED by CONFORMANCE_RUN,"
+  verdict_case only "" build -count=1 "NARROWED by --only,"
+  verdict_case goflags "" "" -skip=TestOther "NARROWED by GOFLAGS,"
+  # These catch a check that knows -run and -skip by their short spellings only.
+  verdict_case list "" "" -list=. "NARROWED by GOFLAGS,"
+  verdict_case test-run "" "" -test.run=TestOther "NARROWED by GOFLAGS,"
+  # catches a lab build read as the release one; the harmless word first catches a check of one word.
+  verdict_case tags "" "" "-count=1 -tags=ctrlz_lab" "NARROWED by GOFLAGS,"
   [ -z "$wrong" ] || { echo "skip-rule: failed cases:$wrong" >&2; return 1; }
 }
 
@@ -350,6 +513,10 @@ GO
 step_unbound() {
   if ! command -v unbound >/dev/null 2>&1 && [ ! -x /usr/sbin/unbound ]; then
     echo "SKIP: no unbound binary on this machine" >&2
+    return 77
+  fi
+  if ! command -v nft >/dev/null 2>&1 && [ ! -x /usr/sbin/nft ]; then
+    echo "SKIP: no nft binary, which the host filter test of the lab needs" >&2
     return 77
   fi
   if [ "$(id -u)" != 0 ] && ! sudo -n true 2>/dev/null; then
@@ -360,7 +527,13 @@ step_unbound() {
     echo "SKIP: no running systemd, which the restart test of the lab needs" >&2
     return 77
   fi
-  sh "$here/scripts/unbound-lab.sh"
+  log="$out/unbound-lab.$$"
+  rc=0
+  sh "$here/scripts/unbound-lab.sh" >"$log" 2>&1 || rc=$?
+  cat "$log"
+  ran_lines "$log" || rc=1
+  rm -f "$log"
+  return "$rc"
 }
 
 step_vuln() {
@@ -464,6 +637,8 @@ echo "$steps" | while IFS='|' read -r name desc cmd; do
   # to relay it, and the steps after that one would be dropped without a word, the verdict still PASS.
   $cmd </dev/null >"$out/$name.log" 2>&1 || rc=$?
   if [ "$rc" = 0 ]; then
+    # To the job log and not to results, which holds one verdict a step.
+    passed_lines "$out/$name.log"
     echo "PASS $name" | tee -a "$out/results"
   elif [ "$rc" = 77 ]; then
     tail -n 3 "$out/$name.log"
@@ -488,8 +663,4 @@ if [ "$fail" != 0 ] || [ "$pass" = 0 ]; then
   echo "conformance: FAIL"
   exit 1
 fi
-if [ "$skip" != 0 ]; then
-  echo "conformance: PASS (the skipped parts did not run; D54 stays off until T-552, T-074, T-540, T-541, T-357 and T-362 are closed, and then needs them green on the bump's own commit)"
-else
-  echo "conformance: PASS"
-fi
+verdict "$skip"

@@ -33,6 +33,12 @@ export PATH
 # a newer upstream passes. P6 re-confirms the pin against later advisories.
 UNBOUND_FLOOR='1.19.2-1ubuntu3.1'
 
+# The soft memory limit of the DNS process's collector, as a share of the host's memory. It
+# must stay below the MemoryMax of ctrlz-dns.service (75%), which is the hard stop: between the
+# two the collector works harder, and the room also holds what it does not count (socket
+# buffers, mapped tables). internal/pkgcheck holds the two numbers apart.
+DNS_GOMEMLIMIT_PERCENT=60
+
 die() {
 	printf 'ctrlz-install: %s\n' "$*" >&2
 	exit 1
@@ -521,6 +527,17 @@ apply_dirs() {
 	done <"$STAGE/packaging/dirs.conf"
 }
 
+# clean_spool removes what is not a file from the spool. ctrlz-dns can make files there and
+# nothing else, but a dns of an older build, taken over, could leave a directory of its own with
+# files in it, which the agent (another user) cannot empty and no cap counts. The units are
+# stopped here (quiesce), dirs.conf's paths are real directories (plain_dirs), and find and rm
+# follow no link.
+clean_spool() {
+	for d in /var/lib/ctrlz/spool/log /var/lib/ctrlz/spool/cnt /var/lib/ctrlz/spool/bad; do
+		find "$d" -mindepth 1 -maxdepth 1 ! -type f -exec rm -rf -- {} + || die "what is not a file in $d could not be removed"
+	done
+}
+
 # apparmor_active: the kernel enforces AppArmor profiles. aa-enabled says so where it
 # exists (the apparmor package, on every Ubuntu 24.04 image); the module parameter is
 # the same answer without it.
@@ -561,6 +578,20 @@ apply_files() {
 	mkdir -p /etc/systemd/system/ctrlz-unbound-free.service.d
 	printf '[Service]\nCPUQuota=%s%%\n' "$((n * 25))" >/etc/systemd/system/ctrlz-unbound-free.service.d/10-limits.conf
 	chmod 0644 /etc/systemd/system/ctrlz-unbound-free.service.d/10-limits.conf
+	put_dns_memory_limit
+}
+
+# put_dns_memory_limit writes GOMEMLIMIT for ctrlz-dns from the memory of this host, in every
+# mode, so a node installed before it had one gets it from its first upgrade. MemoryMax is in
+# the unit itself, where systemd takes a percentage; the Go runtime does not. A host whose
+# memory was resized gets the new value from its next install or upgrade. A rollback to a
+# build without the ceiling leaves this soft limit in place, which stops nothing.
+put_dns_memory_limit() {
+	kb=$(sed -n 's/^MemTotal:[[:space:]]*\([0-9][0-9]*\) kB$/\1/p' /proc/meminfo) || kb=
+	case $kb in '' | *[!0-9]*) die 'the memory of this host could not be read from /proc/meminfo' ;; esac
+	mkdir -p /etc/systemd/system/ctrlz-dns.service.d
+	printf '[Service]\nEnvironment=GOMEMLIMIT=%sMiB\n' "$((kb * DNS_GOMEMLIMIT_PERCENT / 100 / 1024))" >/etc/systemd/system/ctrlz-dns.service.d/10-limits.conf
+	chmod 0644 /etc/systemd/system/ctrlz-dns.service.d/10-limits.conf
 }
 
 # --- identity and configuration (first install only) ---------------------------
@@ -832,6 +863,7 @@ if [ "$MODE" = rollback ]; then
 	plain_dirs
 	apply_binaries
 	apply_dirs
+	clean_spool
 	apply_files
 	reset_unbound_conf
 	apply_kernel
@@ -847,6 +879,7 @@ quiesce
 plain_dirs
 apply_binaries
 apply_dirs
+clean_spool
 apply_files
 [ "$MODE" != install ] || apply_identity
 reset_unbound_conf

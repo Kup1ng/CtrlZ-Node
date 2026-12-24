@@ -284,21 +284,21 @@ func TestProfilesLoaderChecksHashAndCaches(t *testing.T) {
 	bad := [32]byte{0xee}
 	bp, _ := path(bad)
 	_ = os.WriteFile(bp, mustRead(t, filepath.Join(dir, nameOf(h))), 0o644)
-	if _, err := p.Profile(bad); err != ErrBlobMissing {
+	if _, err := p.Profile(bad); !errors.Is(err, ErrBlobMissing) {
 		t.Fatalf("a renamed blob was accepted: %v", err)
 	}
 	// Garbage and a missing file likewise.
 	g := [32]byte{0xdd}
 	gp, _ := path(g)
 	_ = os.WriteFile(gp, []byte("not a profile"), 0o644)
-	if _, err := p.Profile(g); err != ErrBlobMissing {
+	if _, err := p.Profile(g); !errors.Is(err, ErrBlobMissing) {
 		t.Fatal("garbage accepted")
 	}
-	if _, err := p.Profile([32]byte{0xcc}); err != ErrBlobMissing {
+	if _, err := p.Profile([32]byte{0xcc}); !errors.Is(err, ErrBlobMissing) {
 		t.Fatal("missing file")
 	}
 	// No path at all.
-	if _, err := NewProfiles(1).Bind(func([32]byte) (string, bool) { return "", false }).Profile(h); err != ErrBlobMissing {
+	if _, err := NewProfiles(1).Bind(func([32]byte) (string, bool) { return "", false }).Profile(h); !errors.Is(err, ErrBlobMissing) {
 		t.Fatal("no path")
 	}
 }
@@ -356,7 +356,7 @@ func TestCompileEndpoint(t *testing.T) {
 	rec.Schedule.Grid[11] = 0
 	// A profile that is not on disk is ErrBlobMissing, whichever slot names it.
 	rec.Base.Profile2Hash = bytes.Repeat([]byte{0x99}, 32)
-	if _, err := CompileEndpoint(rec, p); err != ErrBlobMissing {
+	if _, err := CompileEndpoint(rec, p); !errors.Is(err, ErrBlobMissing) {
 		t.Fatalf("%v", err)
 	}
 	rec.Base.Profile2Hash = nil
@@ -489,8 +489,8 @@ func TestProfilesColdLoadsAreCoalesced(t *testing.T) {
 			t.Fatal("waiters hold different copies")
 		}
 	}
-	// A failed load is shared by the waiters of the same file, and the next call
-	// tries again.
+	// A failed load is shared by the waiters of the same file, and it is held: see
+	// bloberr_test.go for how long.
 	bad := [32]byte{0xaa}
 	reads.Store(0)
 	release = make(chan struct{})
@@ -504,7 +504,7 @@ func TestProfilesColdLoadsAreCoalesced(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := load.Profile(bad); err == ErrBlobMissing {
+			if _, err := load.Profile(bad); errors.Is(err, ErrBlobMissing) {
 				errs.Add(1)
 			}
 		}()
@@ -518,13 +518,18 @@ func TestProfilesColdLoadsAreCoalesced(t *testing.T) {
 }
 
 // A read that fails for a reason that is not about the blob is not "missing": it
-// is ErrBlobUnreadable, and the next call reads again (p4n-W7-r2-6).
+// is ErrBlobUnreadable, and it is remembered for HoldUnreadable only (p4n-W7-r2-6,
+// p4-nodes 7.6a).
 func TestProfilesTransientReadErrorIsDistinct(t *testing.T) {
 	dir := t.TempDir()
 	h := writeBlob(t, dir, &blob.Spec{Default: blob.ActBlock})
 	p := NewProfiles(4)
-	fail := true
+	now := time.Unix(1000, 0)
+	p.SetClock(func() time.Time { return now })
+	p.wait = func(time.Duration) {}
+	fail, reads := true, 0
 	p.read = func(f string) ([]byte, error) {
+		reads++
 		if fail {
 			return nil, &fs.PathError{Op: "open", Path: f, Err: syscall.EMFILE}
 		}
@@ -534,9 +539,16 @@ func TestProfilesTransientReadErrorIsDistinct(t *testing.T) {
 	if _, err := load.Profile(h); !errors.Is(err, ErrBlobUnreadable) || errors.Is(err, ErrBlobMissing) {
 		t.Fatalf("EMFILE gave %v", err)
 	}
+	if reads != 2 {
+		t.Fatalf("%d reads of a failing file, want the second read", reads)
+	}
 	fail = false
+	if _, err := load.Profile(h); !errors.Is(err, ErrBlobUnreadable) || reads != 2 {
+		t.Fatalf("within the hold: %v after %d reads", err, reads)
+	}
+	now = now.Add(HoldUnreadable)
 	if _, err := load.Profile(h); err != nil {
-		t.Fatalf("the next call did not retry: %v", err)
+		t.Fatalf("the call after the hold did not retry: %v", err)
 	}
 }
 

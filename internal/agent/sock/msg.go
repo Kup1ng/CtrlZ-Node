@@ -279,6 +279,35 @@ type Stats struct {
 	// buffer was full, or the socket would not take them), since dns started. The agent
 	// turns a rise into dropped_more of the next ActivityBatch (p5-analytics 5.5).
 	ActivityDropped uint64 `json:"ad,omitempty"`
+	// Cut lists the Endpoints dns found it cannot serve, at most MaxCuts of them, and
+	// CutTotal counts them all (p4-nodes 7.6a). One stays counted until dns compiles it or no
+	// longer serves it, so the agent reads one that left a complete list as a cut that ended.
+	// The ones the image marks Degraded are not listed: the agent marked those itself. The
+	// agent repairs the files, raises the alert and tells the hub.
+	Cut      []CutEndpoint `json:"cut,omitempty"`
+	CutTotal uint32        `json:"cutn,omitempty"`
+}
+
+// MaxCuts is the most cut Endpoints one Stats lists.
+const MaxCuts = 64
+
+// Why an Endpoint is cut: the reason of its first profile that cannot be used (the words of
+// policy.BlobWhy), or CutRecord for a record that does not compile.
+const (
+	CutMissing    = "missing"
+	CutDamaged    = "damaged"
+	CutUnreadable = "unreadable"
+	CutRefused    = "refused"
+	CutRecord     = "record"
+)
+
+// CutEndpoint is one Endpoint whose DNS is cut. Its ids go to the agent and the hub, never to
+// a journal.
+type CutEndpoint struct {
+	Endpoint []byte `json:"ep"`             // 16 bytes
+	Blob     []byte `json:"blob,omitempty"` // the hash of the profile that failed, 32 bytes
+	Why      string `json:"why"`
+	Code     string `json:"code,omitempty"` // the decoder's reason code of a refused profile
 }
 
 // Outbound is a NodeMessage the agent relays to the hub: a

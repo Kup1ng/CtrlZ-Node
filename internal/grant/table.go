@@ -4,6 +4,7 @@ import (
 	"context"
 	"hash/fnv"
 	"net/netip"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -67,6 +68,36 @@ type PutReq struct {
 	// whether this holder's own decision allows that outcome. It may be slow (it
 	// reruns the evaluator), so it is called with no lock held. Nil means no.
 	Joins func(live Outcome) bool
+	// Dead says a location has no usable exit on this node, so that a Put whose own location has
+	// one may take the entry off it (moves). Nil means never, which every forwarded Put is. It is
+	// called under the shard's lock and must not block.
+	Dead func(location uint16) bool
+	// Confirm says an answer for this location would rest on the peer's copy alone (p4b-proxy 6.5
+	// item 4), so that an old acceptance is asked for again. Nil means never. It is called under
+	// the shard's lock and must not block.
+	Confirm func(location uint16) bool
+}
+
+// moves says a Put may take the entry off a location that is down here (p4b-proxy 4.2): every
+// other holder drew its location from a rule that holds the new one too, so nobody's connections
+// are sent anywhere that holder's own rule would not send them. Without this an entry that only
+// Auto and Random hold would stay on the dead location while another of their set works, for as
+// long as any of them keeps asking.
+func (p *PutReq) moves(e *entry) bool {
+	if p.Dead == nil || e.out.Kind != KindRedirect || p.Out.Kind != KindRedirect || e.out.Dial != p.Out.Dial ||
+		e.out.Location == p.Out.Location || !p.Dead(e.out.Location) {
+		return false
+	}
+	for i := range e.holders {
+		h := &e.holders[i]
+		if h.Endpoint == p.Holder.Endpoint && h.Client == p.Holder.Client {
+			continue // this decision is the newer one of these
+		}
+		if h.Pick == PickFixed || !slices.Contains(h.Set, p.Out.Location) {
+			return false
+		}
+	}
+	return true
 }
 
 // PutResult is the answer of Put.
@@ -78,6 +109,12 @@ type PutResult struct {
 	// Offer: a deciding query of a holder decided here whose peer copy is missing or
 	// past half its life; the caller queues a forward.
 	Offer bool
+	// Ask marks an Offer made only to confirm a copy the peer already accepted: its failure
+	// takes the trust from that copy (Doubt) and does not make the holder alone.
+	Ask bool
+	// Down marks an Offer made while an answer may rest on the peer's copy alone (PutReq.Confirm):
+	// the location is likely down on the peer too, and no refusal of it is kept for long.
+	Down bool
 	// Holder is the stored holder after the write (Ok only).
 	Holder Holder
 	// Out is the outcome the entry holds after the write (Ok only). A holder that
@@ -581,6 +618,7 @@ func refresh(dst *Holder, src Holder, short bool) {
 	}
 	// What the offer machinery learned about the peer survives a refresh.
 	dst.Alone, dst.OfferAt, dst.SentAt = keep.Alone, keep.OfferAt, keep.SentAt
+	dst.AskAt, dst.Unsure = keep.AskAt, keep.Unsure
 	if keep.forwarded() {
 		dst.Alone = false
 	}
@@ -602,13 +640,27 @@ func (t *Table) Put(p *PutReq) PutResult {
 			// Step 2: writes nothing, refreshes nothing, replaces nothing.
 			res := PutResult{Verdict: Validate}
 			if e != nil {
-				if i := e.find(id); i >= 0 && e.out == p.Out && e.holders[i].Expires-now >= MaxProxyTTL {
+				// A down answer that could only name our own node, although the peer may well serve
+				// it, sends the client to TCP: a validated query asks the peer again.
+				// The same for a holder the peer never took, whose offer is due again.
+				if i := e.find(id); i >= 0 && e.out == p.Out && e.holders[i].Expires-now >= MaxProxyTTL &&
+					!(p.asks(e.out, &e.holders[i], now) && now-e.holders[i].SentAt > 2*peerFreshS) &&
+					!p.reoffers(e.out, &e.holders[i], now) {
 					res = PutResult{Verdict: Ok, Alone: e.holders[i].Alone, Holder: e.holders[i], Out: e.out}
 				}
 			}
 			sh.mu.Unlock()
 			t.Count("put_" + map[Verdict]string{Ok: "ok", Validate: "validate"}[res.Verdict])
 			return res
+		}
+
+		// A forward older than the one that wrote this holder changes nothing (Holder.Arrived).
+		if e != nil {
+			if i := e.find(id); i >= 0 && e.holders[i].Arrived > p.Holder.Arrived {
+				res := PutResult{Verdict: Ok, Alone: e.holders[i].Alone, Holder: e.holders[i], Out: e.out}
+				sh.mu.Unlock()
+				return res
+			}
 		}
 
 		stamped := t.stamp(p, now)
@@ -641,8 +693,9 @@ func (t *Table) Put(p *PutReq) PutResult {
 			refresh(&e.holders[i], stamped, p.Short > 0)
 			e.index()
 			return t.written(sh, e, id, now, p)
-		case allMine:
-			// Its own newer decision: the outcome becomes the new one (not an end of 4.6).
+		case allMine || p.moves(e):
+			// Its own newer decision, or a way off a location that is down that every holder's rule
+			// allows: the outcome becomes the new one (not an end of 4.6).
 			e.unindex()
 			old := e.out
 			e.out = p.Out
@@ -660,7 +713,7 @@ func (t *Table) Put(p *PutReq) PutResult {
 				// leave the old copy answering a failover for up to half a holder life (4.5).
 				for k := range e.holders {
 					if h := &e.holders[k]; !h.forwarded() {
-						h.OfferAt, h.SentAt = 0, 0
+						h.OfferAt, h.SentAt, h.AskAt, h.Unsure = 0, 0, 0, false
 					}
 				}
 			}
@@ -733,10 +786,18 @@ func (t *Table) written(sh *shard, e *entry, id holderID, now int64, p *PutReq) 
 	i := e.find(id)
 	h := &e.holders[i]
 	res := PutResult{Verdict: Ok, Alone: h.Alone, Out: e.out}
-	if !h.forwarded() && now >= h.OfferAt {
+	switch {
+	case !h.forwarded() && now >= h.OfferAt:
 		res.Offer = true
-		h.OfferAt = now + int64(UnsentRetry/time.Second)
+		h.OfferAt, h.AskAt = now+int64(UnsentRetry/time.Second), now+peerFreshS
+	case p.asks(e.out, h, now):
+		res.Offer, res.Ask = true, true
+		h.AskAt = now + peerFreshS
+	case p.reoffers(e.out, h, now):
+		res.Offer = true
+		h.AskAt = now + peerFreshS
 	}
+	res.Down = res.Offer && p.restsOnPeer(e.out)
 	res.Holder = *h
 	src := e.src
 	sh.mu.Unlock()
@@ -746,6 +807,46 @@ func (t *Table) written(sh *shard, e *entry, id holderID, now int64, p *PutReq) 
 }
 
 func name2(b []byte) string { return string(b) }
+
+const peerFreshS = int64(PeerFresh / time.Second)
+
+// asks says the peer's copy of this holder is due to be confirmed: it accepted one long enough
+// ago, an answer for the entry's location would rest on it alone, and no ask is on the way.
+func (p *PutReq) asks(out Outcome, h *Holder, now int64) bool {
+	return !h.forwarded() && !h.Alone && h.SentAt != 0 && now-h.SentAt >= peerFreshS && now >= h.AskAt &&
+		p.restsOnPeer(out)
+}
+
+// restsOnPeer says an answer for this outcome may rest on the peer's copy alone.
+func (p *PutReq) restsOnPeer(out Outcome) bool {
+	return out.Kind == KindRedirect && p.Confirm != nil && p.Confirm(out.Location)
+}
+
+// reoffers says a holder the peer does not hold is offered again ahead of the wait of 4.5,
+// because the peer is now the only way to the site: a refusal from before the outage, or one of a
+// peer that had the location down too, would otherwise keep our page for ten minutes after the
+// peer can serve.
+func (p *PutReq) reoffers(out Outcome, h *Holder, now int64) bool {
+	return !h.forwarded() && h.Alone && now >= h.AskAt && p.restsOnPeer(out)
+}
+
+// PeerHolds says the peer confirmed its copy of the holder recently enough for a down answer to
+// name the peer alone (6.5 item 4).
+func (t *Table) PeerHolds(h *Holder) bool {
+	return h.SentAt != 0 && !h.Unsure && t.now().Unix()-h.SentAt <= 2*peerFreshS
+}
+
+// Reload reads h again, as the entry of (name, src) holds it now: what a forward's answer changed.
+func (t *Table) Reload(name []byte, src netip.Addr, h *Holder) {
+	sh := t.shard(name)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if e := t.live(sh, string(name), src, t.now().Unix()); e != nil {
+		if i := e.find(h.id()); i >= 0 {
+			*h = e.holders[i]
+		}
+	}
+}
 
 func (t *Table) refused(reason string) PutResult {
 	t.Count("refused_" + reason)
@@ -834,16 +935,21 @@ func (t *Table) Wait(ctx context.Context, name []byte, src netip.Addr, d time.Du
 // Hit is what a lookup found. Holders are at most the 8 whose deciding query is
 // newest, More says there are others.
 type Hit struct {
-	Name     string
-	Out      Outcome
-	Holders  []Holder
-	More     bool
+	Name    string
+	Out     Outcome
+	Holders []Holder
+	More    bool
+	// Down is set by the caller that shows our page in place of a Redirect whose location is
+	// down, having rewritten Out to a block page (Conn.Down).
+	Down     bool
 	EntrySrc netip.Addr
 	Via      Width // exact, or the width that matched
 	// Endpoints is the number of distinct Endpoints among the holders, Accounts of
 	// accounts: charging reads them (4.3).
 	Endpoints int
 	Accounts  int
+	// Cleartext is set by the caller of AdmitAt for a connection of port 80 (5.7).
+	Cleartext bool
 }
 
 func hitOf(e *entry, via Width, widenOnly bool) Hit {
@@ -1115,12 +1221,31 @@ func (t *Table) Sent(name []byte, src netip.Addr, ep, client [16]byte, result st
 		}
 		switch result {
 		case "accepted":
-			h.Alone, h.SentAt = false, now
+			h.Alone, h.SentAt, h.Unsure = false, now, false
 			h.OfferAt = now + int64(HolderLife/2/time.Second)
 		case "refused":
 			h.Alone, h.OfferAt = true, now+int64(RefusedRetry/time.Second)
 		default: // unsent
 			h.Alone, h.OfferAt = true, now+int64(UnsentRetry/time.Second)
+		}
+	}
+}
+
+// Doubt records that an ask (PutResult.Ask) did not confirm the peer's copy. The holder does not
+// become alone: the peer may still hold what it accepted, answers for a location that is up keep
+// its address, and so does a node whose own proxy cannot show the page. A down answer prefers our
+// own address until a later ask or offer is accepted.
+func (t *Table) Doubt(name []byte, src netip.Addr, ep, client [16]byte) {
+	sh := t.shard(name)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	e := t.live(sh, string(name), src, t.now().Unix())
+	if e == nil {
+		return
+	}
+	for i := range e.holders {
+		if h := &e.holders[i]; h.Endpoint == ep && h.Client == client && !h.forwarded() {
+			h.Unsure = true
 		}
 	}
 }
@@ -1163,9 +1288,10 @@ func itoa(n uint32) string {
 	return string(b[i:])
 }
 
-// Drop removes one holder (a forwarded Grant whose second look refused it). It
-// closes nothing.
-func (t *Table) Drop(name []byte, src netip.Addr, ep, client, origin [16]byte) {
+// Drop removes one holder (a forwarded Grant whose second look refused it) unless a
+// forward that arrived after the refused one wrote it since: the peer was told of that
+// one on its own. It closes nothing.
+func (t *Table) Drop(name []byte, src netip.Addr, ep, client, origin [16]byte, arrived uint64) {
 	sh := t.shard(name)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
@@ -1174,7 +1300,7 @@ func (t *Table) Drop(name []byte, src netip.Addr, ep, client, origin [16]byte) {
 		return
 	}
 	i := e.find(holderID{ep, client, origin})
-	if i < 0 {
+	if i < 0 || e.holders[i].Arrived > arrived {
 		return
 	}
 	e.unindex()

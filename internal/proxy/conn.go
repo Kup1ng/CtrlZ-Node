@@ -39,6 +39,7 @@ type conn struct {
 	dead    bool
 	entry   *poolEntry
 	entryIn *pool
+	loop    *loopEntry // the loop rule's entry of a kind 1 connection (5.6)
 
 	gotByte atomic.Bool
 
@@ -105,7 +106,7 @@ func (cn *conn) kill() {
 	}
 	cn.dead = true
 	kind, startMS, dialed := cn.kind, cn.dialMS, cn.dialed
-	target, serve, entry, inPool := cn.target, cn.serve, cn.entry, cn.entryIn
+	target, serve, entry, inPool, looped := cn.target, cn.serve, cn.entry, cn.entryIn, cn.loop
 	cn.mu.Unlock()
 
 	// Before the sockets are closed: a dial in flight holds a SOCKS leg that is
@@ -124,6 +125,11 @@ func (cn *conn) kill() {
 		inPool.release(entry)
 	}
 	p := cn.p
+	if looped != nil && !cn.gotByte.Load() {
+		// One that has had its byte is taken out by answered, which alone knows how
+		// it got it.
+		p.loops.leave(looped)
+	}
 	p.mu.Lock()
 	delete(p.conns, cn.id)
 	if kind != 0 {
@@ -195,15 +201,21 @@ func (p *Proxy) handle(c net.Conn, port uint16) {
 		name     string
 		recorded []byte
 		movable  = true
+		mark     firstBytes // what the loop rule compares (5.6)
+		head     int        // of a request: where its headers end in recorded
 	)
 	deadline := time.Now().Add(within)
 	if port == 443 {
-		name, recorded, err = sniffTLS(c, deadline)
+		var hello []byte
+		name, recorded, hello, err = sniffTLS(c, deadline)
+		if err == nil {
+			mark = helloBytes(hello)
+		}
 	} else {
 		var h *httpFirst
 		h, err = sniffHTTP(c, deadline)
 		if err == nil {
-			name, recorded, movable = h.Host, h.Recorded, h.Movable
+			name, recorded, movable, head = h.Host, h.Recorded, h.Movable, h.Head
 		}
 	}
 	if err != nil {
@@ -220,17 +232,26 @@ func (p *Proxy) handle(c net.Conn, port uint16) {
 		p.count(rLookup)
 		return
 	}
-	lctx, lcancel := context.WithTimeout(ctx, within+5*time.Second)
-	v, err := lk.lookup(lctx, cn.id, src, wire, port)
-	lcancel()
+	// The lookup is bound to the process and the link, never to the connection
+	// (5.2 step 4). dns charges the place before it sends the verdict, so a
+	// `closed` that left earlier would name an id dns does not know yet, be ignored,
+	// and the place would stay charged until a restart. A connection that ends
+	// meanwhile is closed at once and keeps its lookup slot, since dns is still at
+	// work on it, and setVerdict reports it when the verdict comes. dns answers
+	// every lookup or the link ends, and the next open list then settles the places.
+	// The time limit ends the client's connection and not the wait.
+	limit := time.AfterFunc(within+5*time.Second, func() {
+		if !cn.isDead() {
+			p.count(rLink)
+			cn.kill()
+		}
+	})
+	v, err := lk.lookup(p.ctx, cn.id, src, wire, port)
+	limit.Stop()
 	p.looks.put(cn.key)
 	if err != nil {
-		p.count(rLink)
-		if errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
-			// dns may still have answered and charged a place for it (or the
-			// connection was ended while it waited): tell it the connection is
-			// gone. An id it does not know is ignored there.
-			p.noteClosedID(cn.id)
+		if !cn.isDead() {
+			p.count(rLink)
 		}
 		return
 	}
@@ -252,7 +273,11 @@ func (p *Proxy) handle(c net.Conn, port uint16) {
 			p.count(rIran)
 			return
 		}
-		cn.runProxy(ctx, cfg, v, recorded, movable)
+		if port == 80 {
+			// Only now: the verdict says which account the request is counted for.
+			mark = requestBytes(src, chargedAccount(v.Tag), recorded[:head], recorded[head:])
+		}
+		cn.runProxy(ctx, cfg, v, recorded, movable, mark)
 	case sock.VerdictBlock:
 		if !cn.setVerdict(lk, v) {
 			return
@@ -264,8 +289,8 @@ func (p *Proxy) handle(c net.Conn, port uint16) {
 }
 
 // setVerdict records what dns decided. A connection that was closed while it waited
-// (evicted, ended) still has a place charged in dns, so its close is reported here,
-// where kill could not know it.
+// (evicted, ended, over its time) has a place charged in dns by now, so its close is
+// reported here, where kill could not know it.
 //
 // lk is the link the lookup went out on. The comparison with the proxy's link and
 // the write of kind are one step under p.mu, as is the snapshot of a new session's
@@ -322,7 +347,7 @@ func (cn *conn) runBlock(ctx context.Context, cfg *sock.ProxyConfig, v *sock.Lin
 	cn.serve = sc
 	cn.mu.Unlock()
 	_ = sc.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	f := &sock.ServeFrame{Name: name, Port: cn.port, Endpoint: v.Endpoint, Account: v.Account, Source: cn.src, PageHash: v.PageHash}
+	f := &sock.ServeFrame{Name: name, Port: cn.port, Endpoint: v.Endpoint, Account: v.Account, Source: cn.src, PageHash: v.PageHash, Down: v.Down}
 	if err := sock.ServeCodec.Write(sc, f); err != nil {
 		p.count(rServe)
 		return
@@ -338,14 +363,31 @@ func (cn *conn) runBlock(ctx context.Context, cfg *sock.ProxyConfig, v *sock.Lin
 // runProxy dials the targets in order (5.2 step 6). A target that fails before its
 // first byte hands the connection to the next one, with the recorded bytes sent
 // again; after a first byte there is no failover.
-func (cn *conn) runProxy(ctx context.Context, cfg *sock.ProxyConfig, v *sock.LinkVerdict, recorded []byte, movable bool) {
+func (cn *conn) runProxy(ctx context.Context, cfg *sock.ProxyConfig, v *sock.LinkVerdict, recorded []byte, movable bool, mark firstBytes) {
 	p := cn.p
 	firstByte := time.Duration(cfg.DialFirstByteMS) * time.Millisecond
+	// Twice the silence after which a target is given up: long enough for the ones
+	// before this one to be answered after one move (5.6).
+	only, ok := cn.passLoop(ctx, mark, 2*firstByte)
+	if !ok {
+		return
+	}
 	targets := v.Targets
 	if !movable {
 		// A request that is not a bodiless GET or HEAD may have had an effect at
 		// the first target, so it stays there.
 		targets = targets[:1]
+	}
+	if only != "" {
+		// One with the same first bytes had moved on to a later target that answered. A
+		// loop can walk that way, each hop answered by a later target after its first one
+		// led back, so this one dials the target that answered and moves nowhere; one
+		// whose verdict does not list it dials its first target and no other (5.6).
+		t := targetAt(targets, only)
+		if t.Socks != targets[0].Socks && !p.sendMoved(cn, &sock.LinkMoved{ID: cn.id, Socks: t.Socks}) {
+			return
+		}
+		targets = []sock.Target{t}
 	}
 	for i, t := range targets {
 		// A connection that dns ended, or the sweeper, goes to no further exit and
@@ -355,7 +397,13 @@ func (cn *conn) runProxy(ctx context.Context, cfg *sock.ProxyConfig, v *sock.Lin
 		}
 		start := time.Now()
 		startMS := uint32(start.Sub(cn.verdAt) / time.Millisecond)
+		// The check and the mark are one step: a connection that kill has reported as
+		// closed with no dial must not start one.
 		cn.mu.Lock()
+		if cn.dead {
+			cn.mu.Unlock()
+			return
+		}
 		cn.socks, cn.dialMS, cn.dialed = t.Socks, startMS, true
 		cn.mu.Unlock()
 		cn.gotByte.Store(false)
@@ -370,14 +418,33 @@ func (cn *conn) runProxy(ctx context.Context, cfg *sock.ProxyConfig, v *sock.Lin
 			}
 			cn.target = sc
 			cn.mu.Unlock()
+			moved := ""
+			if i > 0 {
+				moved = t.Socks
+			}
 			if len(first) > 0 {
-				cn.gotByte.Store(true)
+				cn.answered(moved)
 				if _, err := cn.c.Write(first); err != nil {
 					return
 				}
 			}
-			cn.pipe(sc, first2(first, movable))
+			var read *firstRead
+			switch {
+			case len(first) > 0:
+			case !movable:
+				read = &firstRead{}
+			default:
+				// Port 80, and the target has said nothing for the whole first-byte time: a slow
+				// page, which this request stays with. Its dial may go on all the same, so the
+				// loop rule is told (5.6 rule 6).
+				cn.waited()
+				read = &firstRead{late: true, moved: moved}
+			}
+			cn.pipe(sc, read)
 			return
+		}
+		if left {
+			cn.silentDial()
 		}
 		if cn.isDead() || ctx.Err() != nil {
 			return
@@ -396,25 +463,34 @@ func (cn *conn) runProxy(ctx context.Context, cfg *sock.ProxyConfig, v *sock.Lin
 	}
 }
 
-// first2 says whether the target→client copy must read the first bytes itself:
-// only when nothing has been read yet, which is a request that cannot move on.
-func first2(first []byte, movable bool) *firstRead {
-	if len(first) > 0 || movable {
-		return nil
+// targetAt is the target behind socks, or the first one when the list of this
+// verdict has none there.
+func targetAt(targets []sock.Target, socks string) sock.Target {
+	for _, t := range targets {
+		if t.Socks == socks {
+			return t
+		}
 	}
-	return &firstRead{}
+	return targets[0]
 }
 
 // firstRead marks a connection whose first byte from the target is read inside the
-// splice (a request that cannot move on has no first-byte wait).
-type firstRead struct{}
+// splice: a request that cannot move on has no first-byte wait, and one on port 80 that
+// may move on stays with a target that is silent past it (5.2 step 6).
+type firstRead struct {
+	late  bool   // the first-byte time is over
+	moved string // the target the request had moved on to, else empty
+}
 
 var errNoByte = errors.New("proxy: no byte from the target")
 
 // dialTarget opens the SOCKS leg and sends the recorded bytes. For a request that
 // may move on it also waits for the first byte; left reports that the failure was
 // 5 s of silence, after which the exit's own dial goes on (5.5), and not an error or
-// an end that finished it.
+// an end that finished it. On port 80 silence is no failure: a page that takes longer
+// than the first-byte time is a slow page and not a dead exit, and a second exit would
+// only ask the slow site again (T-404-proxy-grant-2). The leg is then returned with no
+// first bytes.
 func (cn *conn) dialTarget(ctx context.Context, t sock.Target, recorded []byte, deadline time.Time, movable bool) (sc net.Conn, first []byte, left bool, err error) {
 	p := cn.p
 	dctx, cancel := context.WithDeadline(ctx, deadline)
@@ -425,8 +501,10 @@ func (cn *conn) dialTarget(ctx context.Context, t sock.Target, recorded []byte, 
 	}
 	// The leg is not in cn.target until the wait is over, so the end of the
 	// connection closes it through the context: that is what interrupts the
-	// first-byte read.
-	stop := context.AfterFunc(ctx, func() { _ = sc.Close() })
+	// first-byte read. It closes this leg and never the result sc, which a failure
+	// sets to nil while the function may still be about to run.
+	leg := sc
+	stop := context.AfterFunc(ctx, func() { _ = leg.Close() })
 	defer func() {
 		if err != nil {
 			stop()
@@ -460,6 +538,9 @@ func (cn *conn) dialTarget(ctx context.Context, t sock.Target, recorded []byte, 
 	}
 	var ne net.Error
 	if errors.As(rerr, &ne) && ne.Timeout() {
+		if cn.port == 80 {
+			return sc, nil, false, nil
+		}
 		return fail(errNoByte, true)
 	}
 	return fail(errNoByte, false)
@@ -472,9 +553,13 @@ func (cn *conn) dialTarget(ctx context.Context, t sock.Target, recorded []byte, 
 func (cn *conn) pipe(t net.Conn, first *firstRead) {
 	var wg sync.WaitGroup
 	wg.Add(2)
+	var clientDone atomic.Bool
 	go func() {
 		defer wg.Done()
 		_, err := io.Copy(t, cn.c)
+		// Before anything that could end the leg from here: a target that ends because the
+		// client did has not ended by itself.
+		clientDone.Store(true)
 		if err != nil {
 			cn.kill()
 			return
@@ -487,11 +572,21 @@ func (cn *conn) pipe(t net.Conn, first *firstRead) {
 			buf := make([]byte, 4096)
 			n, err := t.Read(buf)
 			if n > 0 {
-				cn.gotByte.Store(true)
+				cn.answered(first.moved)
 				if _, werr := cn.c.Write(buf[:n]); werr != nil {
 					cn.kill()
 					return
 				}
+			}
+			if err != nil && first.late && n == 0 {
+				// No byte will come, and nothing moves on this late: with a move here the site
+				// would be asked twice, and a loop would branch at every hop (5.6). When the
+				// target ended the leg itself its dial is over, so nothing is left to count.
+				if !clientDone.Load() && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.ErrClosedPipe) {
+					cn.waitOver()
+				}
+				cn.kill()
+				return
 			}
 			if err != nil {
 				if errors.Is(err, io.EOF) {

@@ -483,7 +483,7 @@ func TestNoHostDropsEverything(t *testing.T) {
 	if err := p.Bundle(&hubv1.CertBundle{}); err == nil {
 		t.Fatal("a bundle was taken with no host")
 	}
-	p.needKey(id16(1), id16(2))
+	p.needKey(id16(1), id16(2), false)
 	p.needPage(make([]byte, 32))
 	p.check()
 }
@@ -775,4 +775,163 @@ func TestEpochGoesBeforeTheBundleItWaitedFor(t *testing.T) {
 			t.Fatalf("round %d: a key reached ctrlz-block before the epoch it belongs to: %+v", i, m)
 		}
 	}
+}
+
+// softNeed is the need_key of a down page (p4b-proxy 6.5 item 9).
+func (r *rig) softNeed(endpoint, account []byte) {
+	r.t.Helper()
+	if err := r.block.Send(&sock.BlockMsg{Type: sock.BlockNeedKey, NeedKey: &sock.NeedKey{Endpoint: endpoint, Account: account, Soft: true}}); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// An account with no root gets no answer from the hub by design, and every one of them asks
+// while a location is down: those asks reach the hub and raise nothing, however long they go
+// on. An ask of a Branded page of the same account starts the clock as before. It fails when
+// the soft flag is dropped on the way, or when a soft ask starts or holds the clock.
+func TestSoftKeyAsksRaiseNoFault(t *testing.T) {
+	r := newRig(t)
+	r.connectBlock()
+	r.recv()
+	r.softNeed(id16(1), id16(2))
+	eventually(t, func() bool { return len(r.sentMsgs()) == 1 }) // the hub is asked all the same
+	for i := 0; i < 3; i++ {
+		r.advance(SoftAskMax) // past every back-off of an ask that only down pages want
+		r.softNeed(id16(1), id16(2))
+		eventually(t, func() bool { return len(r.sentMsgs()) == i+2 })
+		r.p.check()
+		if r.faults.has(hubv1.NodeFault_NODE_FAULT_BLOCK_KEY_MISSING) {
+			t.Fatalf("soft asks raised block_key_missing after %d rounds", i+1)
+		}
+	}
+	// A Branded page of the same account: the clock starts now, not with the first soft ask.
+	r.advance(2 * time.Minute)
+	r.needKey(id16(1), id16(2))
+	eventually(t, func() bool { return len(r.sentMsgs()) == 5 })
+	r.p.check()
+	if r.faults.has(hubv1.NodeFault_NODE_FAULT_BLOCK_KEY_MISSING) {
+		t.Fatal("the clock of a counted ask started before it was made")
+	}
+	r.advance(11 * time.Minute)
+	r.p.check()
+	if !r.faults.has(hubv1.NodeFault_NODE_FAULT_BLOCK_KEY_MISSING) {
+		t.Fatal("no fault for a counted ask that has no answer")
+	}
+	// Soft asks after it do not hold the fault: NeedLife after the last counted one it ends.
+	for i := 0; i < 6; i++ {
+		r.advance(11 * time.Minute)
+		r.softNeed(id16(1), id16(2))
+		eventually(t, func() bool { return len(r.sentMsgs()) == 6+i })
+		r.p.check()
+	}
+	if r.faults.has(hubv1.NodeFault_NODE_FAULT_BLOCK_KEY_MISSING) {
+		t.Fatal("soft asks held the fault past NeedLife of the counted one")
+	}
+}
+
+// The table of asks is bounded, and the soft asks of every account that visits a down page must
+// not leave a Branded page without its ask.
+func TestCountedAskTakesTheRoomOfASoftOne(t *testing.T) {
+	r := newRig(t)
+	r.connectBlock()
+	r.recv()
+	r.p.mu.Lock()
+	for i := 0; len(r.p.pend) < MaxKeys; i++ {
+		var a [16]byte
+		a[0], a[1], a[2] = 0xEE, byte(i), byte(i>>8)
+		r.p.pend[a] = &pending{lastNeed: r.p.cfg.Now()}
+	}
+	r.p.mu.Unlock()
+	r.softNeed(id16(1), id16(5))
+	r.needKey(id16(1), id16(2))
+	eventually(t, func() bool { return len(r.sentMsgs()) == 1 })
+	r.p.mu.Lock()
+	defer r.p.mu.Unlock()
+	if len(r.p.pend) != MaxKeys {
+		t.Fatalf("%d pending asks, want the cap", len(r.p.pend))
+	}
+	var counted, refused [16]byte
+	copy(counted[:], id16(2))
+	copy(refused[:], id16(5))
+	if pd := r.p.pend[counted]; pd == nil || pd.first.IsZero() {
+		t.Fatalf("the counted ask was not kept: %+v", pd)
+	}
+	if r.p.pend[refused] != nil {
+		t.Fatal("a soft ask pushed another out of a full table")
+	}
+}
+
+// needAfter moves the clock and needs the key of one account once. The need_page behind it is
+// answered only when the need has been handled, so the count of asks is final.
+func (r *rig) needAfter(d time.Duration, soft bool, asks int) {
+	r.t.Helper()
+	r.advance(d)
+	if soft {
+		r.softNeed(id16(1), id16(2))
+	} else {
+		r.needKey(id16(1), id16(2))
+	}
+	if err := r.block.Send(&sock.BlockMsg{Type: sock.BlockNeedPage, NeedPage: &sock.NeedPage{Hash: make([]byte, 32)}}); err != nil {
+		r.t.Fatal(err)
+	}
+	if m := r.recv(); m.Type != sock.BlockPage {
+		r.t.Fatalf("frame %v", m.Type)
+	}
+	if n := len(r.sentMsgs()); n != asks {
+		r.t.Fatalf("after %v: %d asks, want %d", d, n, asks)
+	}
+}
+
+// With no Control stream an ask only waits in the outside queue until it is dropped as too old:
+// the hub was not asked, so its silence grows no pause, and when the stream is back the next need
+// asks at once. It fails when the pause grows while Control is down, and when the pause or the
+// time of the last ask of a soft need outlives the reconnect.
+func TestSoftAsksWithNoControlDoNotBackOff(t *testing.T) {
+	r := newRig(t)
+	r.connectBlock()
+	r.recv()
+	control := func(up bool) {
+		r.mu.Lock()
+		r.up = up
+		r.mu.Unlock()
+		r.p.check()
+	}
+	r.needAfter(0, true, 1)
+	control(false)
+	r.needAfter(SoftAskEvery, true, 2)
+	r.needAfter(SoftAskEvery, true, 3)
+	r.needAfter(time.Minute, true, 3)
+	control(true)
+	r.needAfter(0, true, 4)
+	r.needAfter(SoftAskEvery-time.Minute, true, 4)
+	r.needAfter(time.Minute, true, 5)
+}
+
+// An account with no root asks for as long as a location is down and is never answered, on the
+// outside queue that every tenant of the node shares. The pause between those asks grows from
+// SoftAskEvery to SoftAskMax, and a counted need is asked after AskEvery as always. It fails
+// with no back-off, with no upper bound of it, and when a counted need leaves the long pause
+// behind for the down pages after it.
+func TestUnansweredSoftAsksBackOff(t *testing.T) {
+	r := newRig(t)
+	r.connectBlock()
+	r.recv()
+	after := r.needAfter
+	after(0, true, 1)
+	after(SoftAskEvery-time.Minute, true, 1)
+	after(time.Minute, true, 2)
+	after(2*SoftAskEvery-time.Minute, true, 2)
+	after(time.Minute, true, 3)
+	after(4*SoftAskEvery-time.Minute, true, 3)
+	after(time.Minute, true, 4)
+	after(SoftAskMax, true, 5) // the next double would be above it
+
+	after(AskEvery, false, 6)
+	// Down pages keep the entry until NeedLife after the counted need, and then the pause
+	// starts again from the shortest.
+	after(NeedLife/2, true, 7)
+	after(NeedLife/2, true, 8)
+	r.advance(time.Minute)
+	r.p.check()
+	after(AskEvery, true, 9)
 }

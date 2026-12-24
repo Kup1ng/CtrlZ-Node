@@ -2,12 +2,14 @@ package telemetry
 
 import "time"
 
-// The row budget of an Endpoint on one node (p5-analytics 4.3, D31). Cost is wire.LogRowCost,
-// so the budget bounds bytes as well as rows.
+// The row budget of an Endpoint on one node (p5-analytics 4.3, D31, D167 item 4). Cost is
+// wire.LogRowCost, so the budget bounds bytes as well as rows. It is a flood bound and not the
+// plan's cap, which the hub applies: the day of an account (account.go) is what keeps one user
+// from the others.
 const (
-	budgetRate  = 100    // cost units a second
-	budgetBurst = 20_000 // and the burst
-	budgetDay   = 750_000
+	budgetRate  = 500     // cost units a second; the day needs it, since 100 a second is 8,640,000
+	budgetBurst = 100_000 // and the burst, 200 seconds of the rate
+	budgetDay   = 15_000_000
 )
 
 // bucket is a token bucket with a day count. It is not safe for concurrent use: the shard's
@@ -26,27 +28,25 @@ func newBucket(rate, burst float64, dayMax int64) bucket {
 	return bucket{rate: rate, burst: burst, dayMax: dayMax, tokens: burst}
 }
 
-// take charges n units at time t and says whether the row may go on. A row that finds the
-// bucket or the day empty is not charged. The refill follows the hub's clock: a step back
-// refills nothing, and a step forward refills at most to the burst.
-func (b *bucket) take(t time.Time, n int64) bool {
+// can refills the bucket to time t and says whether it and its day have room for n units. It
+// charges nothing: a row is charged only when its account takes it too. The refill follows
+// the hub's clock: a step back refills nothing, and a step forward refills at most to the
+// burst.
+func (b *bucket) can(t time.Time, n int64) bool {
 	b.advance(t)
-	if b.tokens < float64(n) || b.dayUsed+n > b.dayMax {
-		return false
-	}
-	b.tokens -= float64(n)
-	b.dayUsed += n
-	return true
+	return b.tokens >= float64(n) && b.dayUsed+n <= b.dayMax
 }
 
-// charge takes the rest of a row's cost once it is encoded. It never refuses: the row is
-// already in the queue. Tokens may go below zero, which is the debt that makes the next
-// rows wait, and the day count may pass its limit by one row's cost.
+// charge deducts n units. admitLocked calls it for the 1 of a row that can found room for,
+// and the encoder for the rest of the row's cost, which it never refuses: the row was admitted
+// already. Tokens may go below zero, which is the debt that makes the next rows wait. The day
+// count may pass its limit by the rest of the cost of every row admitted on 1 unit and not yet
+// encoded, and the account's share of the queue bounds how many those are.
 //
-// charge never moves the bucket's clock. It runs from the encoder for a row that take saw
+// charge never moves the bucket's clock. It runs from the encoder for a row that can saw
 // already, so it is always behind. If it could step the clock back, the next new query would
 // refill the bucket to its burst again, and a drain of the queue after a step of hub time
-// would leave the budget off (B1-r2-3). Only take, at the time of the current query, moves it.
+// would leave the budget off (B1-r2-3). Only can, at the time of the current query, moves it.
 func (b *bucket) charge(n int64) {
 	b.tokens -= float64(n)
 	b.dayUsed += n

@@ -216,7 +216,7 @@ jobs:
       - name: Xray fault tests against the pinned binary
         run: sh .github/ci/xray-lab.sh
 
-  # The conformance suite of the DNS transport and upstream libraries (T-552): what lets a bump take the lighter review of D54.
+  # The conformance suite of the DNS transport and upstream libraries (T-552): one half of what a bump needs for the lighter review of D54 (p4-nodes 11.4).
   # No cache, as in the scan job: govulncheck must not be compiled from what another job saved.
   conformance:
     name: conformance

@@ -765,6 +765,10 @@ func TestBootBindsTheBlockPartAndThePeerPart(t *testing.T) {
 	if !blk.Attached() {
 		t.Error("the block part has no Host: it would drop every ask")
 	}
+	// Mutation caught: the production wiring leaving /run unwatched (freeHeldSpace).
+	if a.cfg.RunRoom == nil {
+		t.Error("boot set no RunRoom: a /run that dns filled would go unseen")
+	}
 	if !pp.Bound() {
 		t.Error("the peer part has no Env: it would open no listener")
 	}

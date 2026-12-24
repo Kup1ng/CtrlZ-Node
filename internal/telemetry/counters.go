@@ -51,12 +51,14 @@ type shard struct {
 // counters is the 64 shards. A shard is chosen by Endpoint id, so one Endpoint's counts and
 // its budget share one lock.
 type counters struct {
-	shards [shardCount]shard
-	keys   atomic.Int64 // counter keys of the window in progress, all shards
+	shards   [shardCount]shard
+	keys     atomic.Int64 // counter keys of the window in progress, all shards
+	accounts *accountDays // the day counts of the accounts, under locks of their own
 }
 
-func newCounters() *counters {
-	c := &counters{}
+// newCounters makes the counts of a recorder whose log queue holds queueCap events.
+func newCounters(queueCap int) *counters {
+	c := &counters{accounts: newAccountDays(queueCap)}
 	for i := range c.shards {
 		c.shards[i].acc = map[[16]byte]*epCounts{}
 		c.shards[i].bud = map[[16]byte]*logBudget{}
@@ -64,11 +66,15 @@ func newCounters() *counters {
 	return c
 }
 
-func (c *counters) shardOf(ep [16]byte) *shard {
+// hashID picks the shard of an Endpoint or an account. Ids are hashed because an Endpoint id
+// may start with its creation time.
+func hashID(id [16]byte) uint32 {
 	h := fnv.New32a()
-	_, _ = h.Write(ep[:])
-	return &c.shards[h.Sum32()%shardCount]
+	_, _ = h.Write(id[:])
+	return h.Sum32()
 }
+
+func (c *counters) shardOf(ep [16]byte) *shard { return &c.shards[hashID(ep)%shardCount] }
 
 // countLocked adds one query to the window under the shard's lock. client and the profile
 // ids are what the query had; they are dropped when a limit is met.
@@ -99,8 +105,8 @@ func (c *counters) addCounter(a *epCounts, ck counterKey) {
 	a.c[ck]++
 }
 
-// swap takes the window's counts and starts an empty one. Budgets stay, except those of a
-// day that is over.
+// swap takes the window's counts and starts an empty one. Budgets and account days stay,
+// except those of a day that is over.
 func (c *counters) swap(now time.Time) []epRows {
 	var out []epRows
 	today := now.Unix() / 86400
@@ -110,7 +116,7 @@ func (c *counters) swap(now time.Time) []epRows {
 		old := s.acc
 		s.acc = map[[16]byte]*epCounts{}
 		for ep, b := range s.bud {
-			if b.other.day != today && b.udp.day != today {
+			if dayOver(b.other.day, today) && dayOver(b.udp.day, today) {
 				delete(s.bud, ep)
 			}
 		}
@@ -119,6 +125,7 @@ func (c *counters) swap(now time.Time) []epRows {
 			out = append(out, epRows{ep: ep, counts: a})
 		}
 	}
+	c.accounts.sweep(today)
 	c.keys.Store(0)
 	return out
 }

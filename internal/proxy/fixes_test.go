@@ -3,8 +3,10 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,12 +15,18 @@ import (
 )
 
 // frames collects what dns receives, so a test can look at a period of silence on
-// the link. The reader ends when the rig closes the link.
+// the link. It reads with no time limit. On Recv the reader ended without a word
+// after its 5 s limit of silence, and the proxy's `state` frames can come further
+// apart than that: a late one found nobody reading, its write held the link's write
+// lock, and the `closed` a test waited for never left. The reader ends when the link
+// does.
 func (r *rig) frames() <-chan *sock.LinkMsg {
 	out := make(chan *sock.LinkMsg, 256)
+	// The deadline of the last Recv stays on the connection until it is cleared.
+	_ = r.dns.Conn.SetReadDeadline(time.Time{})
 	go func() {
 		for {
-			m, err := r.dns.Recv()
+			m, err := r.dns.Codec.Read(r.dns.Conn)
 			if err != nil {
 				return
 			}
@@ -26,6 +34,68 @@ func (r *rig) frames() <-chan *sock.LinkMsg {
 		}
 	}()
 	return out
+}
+
+// A frame that follows a silence longer than the fake dns's limit for one Recv is
+// still collected.
+// Mutation: frames reading with Recv.
+func TestFramesReadOnThroughASilence(t *testing.T) {
+	r := newRig(t, nil)
+	r.handshake(testConfig())
+	r.dns.Timeout = 50 * time.Millisecond // the limit a reader on Recv would have
+	got := r.frames()
+	time.Sleep(300 * time.Millisecond)
+	dialClient(t, r.addr(1)) // the proxy asks dns for the source of a new connection
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case m := <-got:
+			if m.Type == sock.TLinkSource {
+				return
+			}
+		case <-deadline:
+			t.Fatal("the frame after the silence was not collected")
+		}
+	}
+}
+
+// The retry of a failed bind sends no `state` of its own: the frame goes out when
+// `listening` changes, and every 10 s (p4b-proxy 2.1).
+// Mutations: `state` after every retry; no `state` after the retry that binds.
+func TestABindRetrySendsStateOnlyWhenListeningChanges(t *testing.T) {
+	var free atomic.Bool
+	var tries atomic.Int64
+	r := newRig(t, func(o *Options) {
+		o.BindRetry = 10 * time.Millisecond
+		listen := o.Listen
+		o.Listen = func(addr string) (net.Listener, error) {
+			tries.Add(1)
+			if !free.Load() {
+				return nil, errors.New("address not available")
+			}
+			return listen(addr)
+		}
+	})
+	r.handshake(nil)
+	got := r.frames()
+	if err := r.dns.Send(&sock.LinkMsg{Type: sock.TLinkConfig, Config: testConfig()}); err != nil {
+		t.Fatal(err)
+	}
+	waitPoll(t, "the bind is tried again and again", func() bool { return tries.Load() >= 10 })
+	select {
+	case m := <-got:
+		t.Fatalf("a %q frame from a retry that changed nothing", m.Type)
+	case <-time.After(100 * time.Millisecond):
+	}
+	free.Store(true)
+	select {
+	case m := <-got:
+		if m.Type != sock.TLinkState || !m.State.Listening {
+			t.Fatalf("after the bind: %q frame %+v", m.Type, m.State)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("dns was not told that the proxy listens")
+	}
 }
 
 // waitPoll waits up to 3 s for cond.
@@ -333,42 +403,150 @@ func TestLinkDropDuringALookup(t *testing.T) {
 	dns2.Close()
 }
 
-// A connection ended while its lookup is in flight is reported closed to dns (which
-// may already have charged a place for it), and the verdict that comes late is
-// dropped: nothing is dialled for it.
-func TestEndDuringALookupReportsClosedAndIgnoresTheLateVerdict(t *testing.T) {
+// namesClosed says whether a `closed` frame lists id, in either of its lists.
+func namesClosed(m *sock.LinkMsg, id uint64) bool {
+	if m.Type != sock.TLinkClosed {
+		return false
+	}
+	for _, x := range m.Closed.IDs {
+		if x == id {
+			return true
+		}
+	}
+	for _, x := range m.Closed.Pending {
+		if x.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// toldClosed reports whether a `closed` for id arrives within d.
+func toldClosed(got <-chan *sock.LinkMsg, id uint64, d time.Duration) bool {
+	timeout := time.After(d)
+	for {
+		select {
+		case m := <-got:
+			if namesClosed(m, id) {
+				return true
+			}
+		case <-timeout:
+			return false
+		}
+	}
+}
+
+// A connection ended while its lookup is in flight is closed at once, but dns is
+// told only once the verdict has come: dns charges the place just before it sends
+// the verdict, and drops a `closed` for an id it does not know yet
+// (NODE-PROXY-2). The verdict is not acted on: nothing is dialled.
+// Mutations: the lookup cancelled with its connection; `closed` sent when the
+// connection ends; setVerdict silent for an ended connection.
+func TestEndDuringALookupReportsClosedAfterTheVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind uint8
+	}{{"proxy", sock.VerdictProxy}, {"block page", sock.VerdictBlock}, {"none", sock.VerdictNone}} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, nil)
+			r.handshake(testConfig())
+			s := newSocks(t, answerThenEcho)
+			c := dialClient(t, r.addr(1))
+			_, _ = c.Write(clientHello(t, "example.com"))
+			id := r.answerSource(true)
+			r.recvType(sock.TLinkLookup)
+			got := r.frames()
+			if err := r.dns.Send(&sock.LinkMsg{Type: sock.TLinkEnd, End: &sock.LinkEnd{IDs: []uint64{id}}}); err != nil {
+				t.Fatal(err)
+			}
+			expectClosed(t, c)
+			if toldClosed(got, id, 300*time.Millisecond) {
+				t.Fatal("dns was told of the close before it gave its verdict")
+			}
+			v := &sock.LinkVerdict{Kind: tc.kind}
+			switch tc.kind {
+			case sock.VerdictProxy:
+				v = proxyVerdict(s.addr())(id)
+			case sock.VerdictBlock:
+				v.Endpoint, v.Account = bytes.Repeat([]byte{1}, 16), bytes.Repeat([]byte{2}, 16)
+			}
+			v.ID = id
+			r.verdict(v)
+			charged := tc.kind != sock.VerdictNone
+			wait := 3 * time.Second
+			if !charged {
+				wait = 300 * time.Millisecond // dns charged nothing, so there is nothing to tell
+			}
+			if told := toldClosed(got, id, wait); told != charged {
+				t.Fatalf("closed told %v after a verdict of kind %d", told, tc.kind)
+			}
+			if len(s.requests()) != 0 || r.p.Open() != 0 {
+				t.Fatal("a late verdict was acted on")
+			}
+		})
+	}
+}
+
+// An evicted connection keeps its lookup slot until its verdict, because dns is
+// still working on it (5.2 step 4).
+// Mutation: the slot given back when the connection ends.
+func TestAnEvictedConnectionKeepsItsLookupSlotUntilItsVerdict(t *testing.T) {
+	cfg := testConfig()
+	cfg.MainPerSource, cfg.LookupPerSource = 1, 1
 	r := newRig(t, nil)
-	r.handshake(testConfig())
-	s := newSocks(t, answerThenEcho)
+	r.handshake(cfg)
+	hello := clientHello(t, "example.com")
+	c1 := dialClient(t, r.addr(1))
+	_, _ = c1.Write(hello)
+	id1 := r.answerSource(true)
+	r.recvType(sock.TLinkLookup)
+
+	c2 := dialClient(t, r.addr(1))
+	_, _ = c2.Write(hello)
+	r.answerSource(true) // the second takes the one place of the pool
+	expectClosed(t, c1)
+	expectClosed(t, c2)
+	if n := r.p.refused[rLookup].Load(); n != 1 {
+		t.Fatalf("%d lookup refusals while the first is at dns", n)
+	}
+	r.verdict(&sock.LinkVerdict{ID: id1, Kind: sock.VerdictNone})
+	waitPoll(t, "the verdict frees the slot", func() bool {
+		r.p.looks.mu.Lock()
+		defer r.p.looks.mu.Unlock()
+		return r.p.looks.n == 0
+	})
+}
+
+// The time limit of a connection (its sniff time and 5 s) ends the client and not
+// the lookup: a verdict that comes after it still gives the place back.
+// Mutation: the lookup given up at the limit, with `closed` sent then.
+func TestAVerdictAfterTheTimeLimitStillReportsTheClose(t *testing.T) {
+	cfg := testConfig()
+	cfg.MainSniffMS = 300
+	r := newRig(t, nil)
+	r.handshake(cfg)
 	c := dialClient(t, r.addr(1))
 	_, _ = c.Write(clientHello(t, "example.com"))
 	id := r.answerSource(true)
 	r.recvType(sock.TLinkLookup)
 	got := r.frames()
-	if err := r.dns.Send(&sock.LinkMsg{Type: sock.TLinkEnd, End: &sock.LinkEnd{IDs: []uint64{id}}}); err != nil {
-		t.Fatal(err)
+	start := time.Now()
+	_ = c.SetReadDeadline(start.Add(9 * time.Second))
+	n, err := c.Read(make([]byte, 1))
+	if ne, ok := err.(net.Error); n != 0 || err == nil || ok && ne.Timeout() {
+		t.Fatalf("the connection outlived its limit: %d bytes, %v", n, err)
 	}
-	expectClosed(t, c)
-	told := false
-	timeout := time.After(3 * time.Second)
-	for !told {
-		select {
-		case m := <-got:
-			if m.Type == sock.TLinkClosed {
-				for _, x := range m.Closed.IDs {
-					told = told || x == id
-				}
-			}
-		case <-timeout:
-			t.Fatal("dns was not told the connection closed")
-		}
+	if d := time.Since(start); d < 4*time.Second {
+		t.Fatalf("closed after %v, before its limit of 5.3 s", d)
 	}
-	v := proxyVerdict(s.addr())(id)
+	if toldClosed(got, id, 300*time.Millisecond) {
+		t.Fatal("dns was told of the close before it gave its verdict")
+	}
+	v := proxyVerdict("127.0.0.1:1")(id)
 	v.ID = id
 	r.verdict(v)
-	time.Sleep(200 * time.Millisecond)
-	if len(s.requests()) != 0 || r.p.Open() != 0 {
-		t.Fatal("a late verdict was acted on")
+	if !toldClosed(got, id, 3*time.Second) {
+		t.Fatal("dns was not told the connection closed")
 	}
 }
 
@@ -403,7 +581,7 @@ func TestSniffTLSReadsNoMoreThanTheLimit(t *testing.T) {
 		msg = msg[n:]
 	}
 	go func() { _, _ = a.Write(wire) }()
-	_, rec, err := sniffTLS(b, time.Now().Add(2*time.Second))
+	_, rec, _, err := sniffTLS(b, time.Now().Add(2*time.Second))
 	if err == nil {
 		t.Fatal("an oversize hello was accepted")
 	}

@@ -74,6 +74,9 @@ type texts struct {
 	Lang, Dir                                          string
 	DefTitle, DefMessage, Blocked, Button, Label, Link string
 	Received                                           string
+	// The page of a location that is down (p4b-proxy 6.5 item 7). It must not read as a
+	// block: the site is closed only until the route the user chose works again.
+	DownTitle, DownMessage, Address string
 }
 
 var textFA = texts{Lang: "fa", Dir: "rtl",
@@ -84,6 +87,10 @@ var textFA = texts{Lang: "fa", Dir: "rtl",
 	Label:      "پیام شما (اختیاری)",
 	Link:       "درخواست رفع انسداد",
 	Received:   "درخواست شما ثبت شد.",
+
+	DownTitle:   "این سایت موقتا در دسترس نیست",
+	DownMessage: "مسیر اتصالی که برای این سایت انتخاب شده موقتا مشکل دارد و قطع است. چند دقیقه دیگر دوباره امتحان کنید. این سایت مسدود نشده است.",
+	Address:     "نشانی",
 }
 
 var textEN = texts{Lang: "en", Dir: "ltr",
@@ -94,6 +101,10 @@ var textEN = texts{Lang: "en", Dir: "ltr",
 	Label:      "Your message (optional)",
 	Link:       "Request unblock",
 	Received:   "Your request was received.",
+
+	DownTitle:   "This site is temporarily unavailable",
+	DownMessage: "The connection route chosen for this site has a temporary problem and is cut. Please try again in a few minutes. The site is not blocked.",
+	Address:     "Address",
 }
 
 // pickLang chooses the page's language from Accept-Language: Persian by default,
@@ -115,18 +126,20 @@ func pickLang(accept string) *texts {
 }
 
 type view struct {
-	T        *texts
-	Title    string
-	Message  string
-	Name     string
-	Nonce    string
-	Brand    bool
-	Logo     bool
-	LogoURL  template.URL
-	Form     bool
-	Token    string
-	Link     string
-	Received bool
+	T       *texts
+	Title   string
+	Message string
+	Name    string
+	// NameLabel stands above the name: "Blocked address" on a block page, "Address" on a down one.
+	NameLabel string
+	Nonce     string
+	Brand     bool
+	Logo      bool
+	LogoURL   template.URL
+	Form      bool
+	Token     string
+	Link      string
+	Received  bool
 }
 
 // The page has no script and no external file. The style is inline under a nonce;
@@ -163,7 +176,7 @@ button,.btn{display:inline-block;margin-top:12px;padding:10px 18px;border:0;bord
 <h1>{{.Title}}</h1>
 {{if .Received}}<p>{{.T.Received}}</p>{{else}}
 {{if .Message}}<p>{{.Message}}</p>{{end}}
-<div class="name">{{.T.Blocked}}<code>{{.Name}}</code></div>
+<div class="name">{{.NameLabel}}<code>{{.Name}}</code></div>
 {{if .Form}}<form method="post" action="/.ctrlz/unblock">
 <input type="hidden" name="t" value="{{.Token}}">
 <label for="m">{{.T.Label}}</label>
@@ -191,7 +204,7 @@ func (r *rendered) size() int { return len(r.head) + len(r.logo) + len(r.tail) }
 // has no form. The tenant's text is escaped by html/template; the nonce is fresh
 // for every response.
 func (p *Page) render(lang *texts, name, nonce, token string) (*rendered, error) {
-	v := view{T: lang, Name: name, Nonce: nonce}
+	v := view{T: lang, Name: name, NameLabel: lang.Blocked, Nonce: nonce}
 	if !p.Custom {
 		v.Title, v.Message, v.Brand = lang.DefTitle, lang.DefMessage, true
 	} else {
@@ -214,6 +227,14 @@ func (p *Page) render(lang *texts, name, nonce, token string) (*rendered, error)
 		}
 	}
 	return finish(&v, p.logoURI)
+}
+
+// renderDown is the page of a location that is down: ours alone, with no logo, text or form
+// of any tenant, because the entry may have holders of several accounts, and with no location
+// name, which the node does not know.
+func renderDown(lang *texts, name, nonce string) (*rendered, error) {
+	return finish(&view{T: lang, Name: name, NameLabel: lang.Address, Nonce: nonce,
+		Title: lang.DownTitle, Message: lang.DownMessage, Brand: true}, "")
 }
 
 // renderReceived is the answer to an accepted or rate-limited unblock form: the

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -36,7 +37,7 @@ func newWorld(t *testing.T, mod func(*Config)) *world {
 	w := &world{t: t, dir: t.TempDir(), al: &alert.Memory{}}
 	w.now.Store(t0.UnixNano())
 	cfg := Config{Dir: w.dir, Now: func() time.Time { return time.Unix(0, w.now.Load()) }, Alert: w.al,
-		FS: func(string) (uint64, uint64, error) { return 50 << 30, 100 << 30, nil }}
+		FS: func(string) (Room, error) { return Room{Free: 50 << 30, Total: 100 << 30}, nil }}
 	if mod != nil {
 		mod(&cfg)
 	}
@@ -201,7 +202,7 @@ func TestHostileFilesGoToBad(t *testing.T) {
 	wb := &telemetryv1.CountersBatch{BatchId: 11, BucketStart: t0.Unix(), Window: 300, EphemeralPub: bytes.Repeat([]byte{7}, 32), Sealed: []byte{1}}
 	data, _ = proto.Marshal(wb)
 	w.put("cnt", fmt.Sprintf("%013d-1800-%016x.cb", t0.Unix(), 11), data)
-	// Over 4 MiB.
+	// Over 4 MiB: deleted and not kept, since bad/ is under no byte cap.
 	w.put("log", fmt.Sprintf("%013d-%016x-1.lb", ms(t0), 12), bytes.Repeat([]byte{1}, 4<<20+1))
 
 	w.s.Scan()
@@ -218,7 +219,7 @@ func TestHostileFilesGoToBad(t *testing.T) {
 	if len(w.ls("cnt")) != 0 {
 		t.Fatalf("cnt %v", w.ls("cnt"))
 	}
-	if n := len(w.ls("bad")); n != 8 {
+	if n := len(w.ls("bad")); n != 7 {
 		t.Fatalf("bad has %d", n)
 	}
 }
@@ -518,8 +519,9 @@ func TestLongSpoolIsTrimmedNotCalledBad(t *testing.T) {
 	for range 4 { // the files that were not listed come into view and the directory settles inside the bound
 		w.s.Scan()
 	}
-	if got := len(w.ls("log")); got > 100 || got < 80 {
-		t.Fatalf("%d files after the scans, want between 80 and 100", got)
+	// The second cut listing in a row goes down to half, so the end is between that and the bound.
+	if got := len(w.ls("log")); got > 100 || got < 50 {
+		t.Fatalf("%d files after the scans, want between 50 and 100", got)
 	}
 }
 
@@ -554,5 +556,348 @@ func TestFullDiskStillFreesCounterFiles(t *testing.T) {
 	}
 	if w.s.lostWaiting() {
 		t.Fatal("markers still wait after there was room")
+	}
+}
+
+// Nothing that is not a file of dns stays in the spool or goes to bad/ with its bytes: bad/ is
+// under no byte cap, and neither are dot files. Mutations caught: the size check of a listing
+// or of toBad removed, a long file kept in bad/ (before the fix, or grown after its move), and
+// the dot files judged by age alone.
+func TestForeignAndOversizedFilesDoNotStay(t *testing.T) {
+	w := newWorld(t, nil)
+	good, _ := w.logFile(ms(t0), 1, 100)
+	long := bytes.Repeat([]byte{1}, maxFileBytes+1)
+	w.put("log", "long-and-badly-named", long)
+	w.put("log", ".long.tmp", long)
+	w.put("cnt", fmt.Sprintf("%013d-0300-%016x.cb", t0.Unix(), 1), long)
+	w.put("bad", "from-before", long)
+	// Odd names, each one a file of a kind the spool does not hold.
+	odd := []string{"with space", "-rf", "name.lb.extra", "Zاسم", strings.Repeat("n", 200) + ".lb"}
+	for _, n := range odd {
+		w.put("log", n, []byte("x"))
+	}
+	w.s.Scan()
+	if l := w.ls("log"); len(l) != 1 || l[0] != good {
+		t.Fatalf("left in log: %v", l)
+	}
+	if l := w.ls("cnt"); len(l) != 0 {
+		t.Fatalf("left in cnt: %v", l)
+	}
+	if n := len(w.ls("bad")); n != len(odd) {
+		t.Fatalf("bad holds %d, want the %d short files: %v", n, len(odd), w.ls("bad"))
+	}
+	if st := w.s.Stats(); st.Bytes > 1<<10 {
+		t.Fatalf("%d bytes counted", st.Bytes)
+	}
+	// The read of an upload finds a file that grew after the listing: deleted, not kept.
+	grown, _ := w.logFile(ms(t0.Add(time.Second)), 1, 100)
+	w.s.Scan()
+	w.put("log", grown, long)
+	for _, it := range w.s.TakeLogs(8) {
+		if it.Name == grown {
+			t.Fatal("a file over 4 MiB was offered")
+		}
+	}
+	if _, err := os.Stat(filepath.Join(w.dir, "log", grown)); err == nil || len(w.ls("bad")) != len(odd) {
+		t.Fatalf("the grown file was kept: %v", w.ls("bad"))
+	}
+}
+
+// Dot files are in no cap, so only a handful of young ones may wait. Mutations caught: the
+// bound of the count removed, and one bound shared by both directories.
+func TestYoungDotFilesAreBounded(t *testing.T) {
+	w := newWorld(t, nil)
+	for i := range maxHidden + 20 {
+		w.put("log", fmt.Sprintf(".%d.tmp", i), []byte("x"))
+		w.put("cnt", fmt.Sprintf(".%d.tmp", i), []byte("x"))
+	}
+	w.s.Scan()
+	for _, d := range []string{"log", "cnt"} {
+		if n := len(w.ls(d)); n != maxHidden {
+			t.Errorf("%s: %d dot files stay, want %d", d, n, maxHidden)
+		}
+	}
+}
+
+// A directory the agent cannot remove is told to the admin, at most once an hour, and the
+// scan goes on. Mutations caught: the error of the removal dropped again, an alert at every
+// scan, and a scan that stops at the directory.
+func TestADirectoryTheAgentCannotRemoveIsReported(t *testing.T) {
+	w := newWorld(t, nil)
+	denied := true
+	real := w.s.rmAll
+	w.s.rmAll = func(name string) error {
+		if denied {
+			return &os.PathError{Op: "unlinkat", Path: name, Err: os.ErrPermission}
+		}
+		return real(name)
+	}
+	for _, d := range []string{"log", "cnt"} {
+		if err := os.Mkdir(filepath.Join(w.dir, d, "theirs"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(w.dir, d, "theirs", "x"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	good, _ := w.logFile(ms(t0), 1, 100)
+	w.s.Scan()
+	w.s.Scan()
+	if n := w.al.Count(alert.SpoolStuck); n != 1 {
+		t.Fatalf("%d spool_stuck, want 1", n)
+	}
+	if got := w.s.TakeLogs(8); len(got) != 1 || got[0].Name != good {
+		t.Fatalf("the files beside the directory were not offered: %d", len(got))
+	}
+	w.advance(fullAlertEvery)
+	w.s.Scan()
+	if n := w.al.Count(alert.SpoolStuck); n != 2 {
+		t.Fatalf("%d spool_stuck an hour later, want 2", n)
+	}
+	denied = false
+	w.s.Scan()
+	if l := w.ls("cnt"); len(l) != 0 {
+		t.Fatalf("left once it could be removed: %v", l)
+	}
+}
+
+// A file small enough to pass for a lost marker is in no byte cap, so a listing that is cut
+// takes the oldest of them too. Mutations caught: markers exempt from trimCount (the directory
+// never comes inside the bound), and markers taken while sealed files could go.
+func TestAFloodOfMarkersIsTrimmed(t *testing.T) {
+	w := newWorld(t, nil)
+	w.s.scanLimit = 100
+	base := t0.Add(-time.Hour).Unix()
+	base -= base % 300
+	for i := range 140 {
+		w.put("cnt", fmt.Sprintf("%013d-0300-%016x.cb", base+int64(i), i+1), []byte("tiny"))
+	}
+	for range 6 { // a cut listing takes a tenth of the bound at each scan
+		w.s.Scan()
+	}
+	if got := len(w.ls("cnt")); got > 100 || got < 80 {
+		t.Fatalf("%d markers after the scans, want between 80 and 100", got)
+	}
+
+	w2 := newWorld(t, nil)
+	w2.s.scanLimit = 100
+	w2.s.mark = func(int64, uint32) error { return nil } // no marker takes a dropped file's place
+	for i := range 50 {
+		w2.put("cnt", fmt.Sprintf("%013d-0300-%016x.cb", base+int64(i), i+1), []byte("tiny"))
+	}
+	for i := range 80 {
+		w2.cntFile(base+300+int64(i), 300)
+	}
+	w2.s.Scan()
+	markers := 0
+	for _, f := range w2.ls("cnt") {
+		if fi, err := os.Stat(filepath.Join(w2.dir, "cnt", f)); err == nil && fi.Size() < markerBytes {
+			markers++
+		}
+	}
+	if markers != 50 {
+		t.Fatalf("%d of 50 markers stayed while sealed files could go", markers)
+	}
+}
+
+// Short is what tells the agent that room went where no listing shows it. Mutations caught: a
+// disk with room, or one the listed spool fills, taken for short; the floor gone or not scaled
+// to a small disk; a disk with no inode left taken for a healthy one, and a filesystem that
+// counts no inodes for one with none; and an unreadable filesystem taken for a full one.
+func TestShortIsRoomTheSpoolDoesNotAccountFor(t *testing.T) {
+	const gib = 1 << 30
+	var room Room
+	var fsErr error
+	s, err := New(Config{Dir: t.TempDir(), Now: time.Now, FS: func(string) (Room, error) { return room, fsErr }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	b := func(free, total uint64) Room { return Room{Free: free, Total: total} }
+	inodes := func(free, all uint64) Room {
+		return Room{Free: 50 * gib, Total: 100 * gib, FreeFiles: free, Files: all}
+	}
+	cases := []struct {
+		name  string
+		room  Room
+		held  int64
+		files int
+		want  bool
+	}{
+		{"room to spare", b(2*gib, 100*gib), 0, 0, false},
+		{"at the floor", b(gib, 100*gib), 0, 0, false},
+		{"under the floor, nothing listed", b(gib-1, 100*gib), 0, 0, true},
+		{"the spool is under half of what is used", b(gib/2, 100*gib), 20 * gib, 1, true},
+		{"the spool is most of what is used", b(gib/2, 100*gib), 60 * gib, 1, false},
+		{"a small disk with a twentieth free", b(gib/2, 10*gib), 0, 0, false},
+		{"a small disk under a twentieth", b(gib/2-1, 10*gib), 0, 0, true},
+		{"a twentieth of the inodes free", inodes(50_000, 1_000_000), 0, 0, false},
+		{"no inode left, nothing listed", inodes(0, 1_000_000), 0, 0, true},
+		{"no inode left, the spool is under half", inodes(49_999, 1_000_000), 0, 400_000, true},
+		{"no inode left, the spool is most of them", inodes(0, 1_000_000), 0, 600_000, false},
+		{"a filesystem that counts no inodes", inodes(0, 0), 0, 0, false},
+	}
+	for _, c := range cases {
+		room = c.room
+		s.mu.Lock()
+		s.listed = [2]listing{{held: c.held, files: c.files}, {}}
+		s.mu.Unlock()
+		if got := s.Short(); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+	// Twice the floor of both is clear of the line; anything less is not. Mutation caught: one
+	// floor, or the inodes left out.
+	for _, c := range []struct {
+		name string
+		room Room
+		want bool
+	}{
+		{"twice the floor", b(2*gib, 100*gib), true},
+		{"just above the floor", b(gib+1, 100*gib), false},
+		{"few inodes", inodes(60_000, 1_000_000), false},
+		{"inodes to spare", inodes(100_000, 1_000_000), true},
+	} {
+		room = c.room
+		if got := s.Roomy(); got != c.want {
+			t.Errorf("%s: roomy %v, want %v", c.name, got, c.want)
+		}
+	}
+	room, fsErr = b(0, 100*gib), errors.New("statfs")
+	if s.Short() || s.Roomy() {
+		t.Error("a filesystem that could not be asked was judged")
+	}
+}
+
+// counterFiles counts cnt/ and the files of it that are small enough to be lost markers.
+func (w *world) counterFiles() (all, markers int) {
+	for _, f := range w.ls("cnt") {
+		all++
+		if fi, err := os.Stat(filepath.Join(w.dir, "cnt", f)); err == nil && fi.Size() < markerBytes {
+			markers++
+		}
+	}
+	return all, markers
+}
+
+// A dns that was taken over floods cnt/ with files too long to pass for markers, under valid
+// names. With the real marker writer the directory must still shrink: a marker for each file
+// taken would leave it as long as before and use up the inodes (NUNITS-S2-1). Mutations caught:
+// a marker for every file of a cut listing, no bound on the markers of a run of them, a cut
+// listing that only ever takes a tenth (ten new files a scan then hold the directory where it
+// is), and the bound still in force once the listing is whole again.
+func TestAFloodOfCounterFilesShrinks(t *testing.T) {
+	w := newWorld(t, func(c *Config) { c.ScanLimit = 100 })
+	base := t0.Add(-time.Hour).Unix()
+	next := 0
+	flood := func(n int) {
+		for range n {
+			next++
+			w.put("cnt", fmt.Sprintf("%013d-0300-%016x.cb", base+int64(next), next), make([]byte, markerBytes))
+		}
+	}
+	flood(400)
+	for range 12 {
+		w.s.Scan()
+	}
+	all, markers := w.counterFiles()
+	if all > 100 || all < 50 {
+		t.Fatalf("%d files after the scans, want between 50 and 100", all)
+	}
+	if markers != 10 { // a tenth of the bound
+		t.Fatalf("%d markers for one run of cut listings, want 10", markers)
+	}
+	for range 30 {
+		flood(10)
+		w.s.Scan()
+	}
+	if all, _ := w.counterFiles(); all > 150 {
+		t.Fatalf("%d files under a flood of ten a scan", all)
+	}
+
+	// The next listing is whole, and a file it drops leaves its marker again.
+	w2 := newWorld(t, func(c *Config) { c.ScanLimit = 100 })
+	for i := range 130 {
+		w2.put("cnt", fmt.Sprintf("%013d-0300-%016x.cb", base+int64(i), i+1), make([]byte, markerBytes))
+	}
+	for range 4 {
+		w2.s.Scan()
+	}
+	old := t0.Add(-31 * 24 * time.Hour).Unix()
+	w2.put("cnt", fmt.Sprintf("%013d-0300-%016x.cb", old, 9999), make([]byte, markerBytes))
+	w2.s.Scan()
+	found := false
+	for _, f := range w2.ls("cnt") {
+		found = found || strings.HasPrefix(f, fmt.Sprintf("%013d-0300-", old)) && !strings.HasSuffix(f, fmt.Sprintf("%016x.cb", 9999))
+	}
+	if !found {
+		t.Fatalf("no marker for a window dropped from a whole listing: %d files", len(w2.ls("cnt")))
+	}
+}
+
+// Files of one window leave one marker between them. Mutation caught: the set of marked windows
+// not asked.
+func TestACutListingMarksAWindowOnce(t *testing.T) {
+	w := newWorld(t, func(c *Config) { c.ScanLimit = 100 })
+	start := t0.Add(-time.Hour).Unix()
+	for i := range 110 {
+		w.put("cnt", fmt.Sprintf("%013d-0300-%016x.cb", start, i+1), make([]byte, markerBytes))
+	}
+	w.s.Scan()
+	if all, markers := w.counterFiles(); markers != 1 || all >= 110 {
+		t.Fatalf("%d files and %d markers, want one marker and fewer files", all, markers)
+	}
+}
+
+// A directory that stays too long to list, scan after scan, is a writer the agent cannot keep up
+// with. Mutations caught: no count of cut listings, one that a whole listing does not end, and a
+// bound of one scan (a backlog after an outage is cut once).
+func TestAListingThatStaysCutIsAnOverrun(t *testing.T) {
+	w := newWorld(t, func(c *Config) { c.ScanLimit = 10 })
+	next := 0
+	for i := range overrunScans {
+		for range 12 {
+			next++
+			w.put("log", fmt.Sprintf("%013d-%016x-1.lb", ms(t0), next), []byte("x"))
+		}
+		w.s.Scan()
+		if got, want := w.s.Overrun(), i == overrunScans-1; got != want {
+			t.Fatalf("scan %d: overrun %v, want %v", i+1, got, want)
+		}
+	}
+	for _, f := range w.ls("log") {
+		if err := os.Remove(filepath.Join(w.dir, "log", f)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.s.Scan()
+	if w.s.Overrun() {
+		t.Fatal("still an overrun with a listing that is whole")
+	}
+}
+
+// On a small state disk both caps are a share of it, or the spool alone could fill the disk
+// while each directory stays inside its own (NUNITS-S3-3). Mutations caught: the fixed 4 GiB
+// of the counters kept on a small disk, a share taken of a large disk too, and a set cap
+// overridden by the share.
+func TestBothCapsAreAShareOfASmallDisk(t *testing.T) {
+	var total uint64 = 10 << 30
+	fsOf := func(c *Config) {
+		c.FS = func(string) (Room, error) { return Room{Free: total, Total: total}, nil }
+	}
+	w := newWorld(t, fsOf)
+	for _, k := range []Kind{KindLog, KindCnt} {
+		if got := w.s.limit(k); got != 2<<30 {
+			t.Errorf("%s cap on a 10 GiB disk: %d", k.dir(), got)
+		}
+	}
+	total = 1 << 40
+	if l, c := w.s.limit(KindLog), w.s.limit(KindCnt); l != maxLogBytes || c != maxCntBytes {
+		t.Errorf("caps on a large disk: %d and %d", l, c)
+	}
+	total = 10 << 30
+	w = newWorld(t, func(c *Config) { fsOf(c); c.MaxCntBytes = 3 << 30 })
+	if got := w.s.limit(KindCnt); got != 3<<30 {
+		t.Errorf("a set cap: %d", got)
 	}
 }

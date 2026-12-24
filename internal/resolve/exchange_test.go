@@ -69,7 +69,16 @@ func stallServers(t *testing.T) (tcp, udp netip.AddrPort) {
 
 // Exchange returns within one Timeout whatever the transport does, and at once
 // when ctx ends. dnsproxy's DoT handshake limit is a fixed 10 s and plain UDP
-// retries with a fresh timeout, so the bound has to live in Exchange.
+// retries with a fresh timeout, so the bound has to live in Exchange. All four
+// kinds are here: dnsproxy serves dot and doq, and a bump of it or of quic-go
+// must not be able to hold a query past Timeout, or to lose the deadline in the
+// error that the failover reads.
+//
+// Mutation caught: Exchange waiting for the client's result alone, without the
+// case on ctx.Done (row dot fails, its handshake limit is 10 s). Row doq stays
+// green under that one alone, because dnsproxy gives its DoQ dial the same
+// deadline; it turns red when dnsproxy also stops holding it (tried with no
+// Options.Timeout and no context passed to the client: 5 s).
 func TestExchangeBoundedByTimeout(t *testing.T) {
 	_, pool := testCert(t)
 	stall, _ := stallServers(t)
@@ -83,6 +92,7 @@ func TestExchangeBoundedByTimeout(t *testing.T) {
 		{"udp", commonv1.UpstreamKind_UPSTREAM_KIND_UDP},
 		{"dot", commonv1.UpstreamKind_UPSTREAM_KIND_DOT},
 		{"doh", commonv1.UpstreamKind_UPSTREAM_KIND_DOH},
+		{"doq", commonv1.UpstreamKind_UPSTREAM_KIND_DOQ},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := Config{Kind: tc.kind, Address: stall.String(), RootCAs: pool, Timeout: timeout}

@@ -36,6 +36,12 @@ import (
 const (
 	// AskEvery is the least time between two BlockKeyRequests for one account.
 	AskEvery = time.Minute
+	// SoftAskEvery is the pause after an unanswered ask that only down pages want, doubled
+	// at each further one up to SoftAskMax. Silence is the normal answer for an account with
+	// no root, and during an outage every such account would ask once a minute on the outside
+	// queue that all tenants share with learned IPs, unblock requests and counted keys.
+	SoftAskEvery = 10 * time.Minute
+	SoftAskMax   = time.Hour
 	// MissingAfter is how long a key asked for and not received, with Control up,
 	// takes to set the fault block_key_missing.
 	MissingAfter = 10 * time.Minute
@@ -112,11 +118,17 @@ type key struct {
 	notAfter  time.Time
 }
 
+// A soft need is one that only a down page caused (p4b-proxy 6.5 item 9): the hub gives no
+// answer for an account with no root, which is the normal state of one that never chose
+// Branded. It is asked for like any other, and it neither starts nor holds the clock of
+// block_key_missing.
 type pending struct {
 	endpoint []byte
-	first    time.Time // the first ask still unanswered
-	lastNeed time.Time // the last need_key for it
-	lastSent time.Time // the last BlockKeyRequest, zero if none went
+	first    time.Time     // the first need that is not soft still unanswered; zero while only down pages asked
+	lastHard time.Time     // the last need_key that was not soft
+	lastNeed time.Time     // the last need_key for it
+	lastSent time.Time     // the last BlockKeyRequest, zero if none went
+	softWait time.Duration // the pause after lastSent while only down pages ask
 }
 
 // Part is the agent's end. Make it with New, give it its Host with Attach once
@@ -401,7 +413,7 @@ func (p *Part) session(ctx context.Context, c net.Conn) {
 		case sock.BlockNeedPage:
 			p.needPage(m.NeedPage.Hash)
 		case sock.BlockNeedKey:
-			p.needKey(m.NeedKey.Endpoint, m.NeedKey.Account)
+			p.needKey(m.NeedKey.Endpoint, m.NeedKey.Account, m.NeedKey.Soft)
 		case sock.BlockUnblock:
 			p.unblock(m.Unblock)
 		}
@@ -468,7 +480,7 @@ func (p *Part) needPage(hash []byte) {
 
 // needKey answers from memory when the agent holds a good key, and asks the hub
 // when it does not, or when a third of a key's life is left.
-func (p *Part) needKey(endpoint, account []byte) {
+func (p *Part) needKey(endpoint, account []byte, soft bool) {
 	var acct [16]byte
 	copy(acct[:], account)
 	now := p.cfg.Now()
@@ -493,7 +505,7 @@ func (p *Part) needKey(endpoint, account []byte) {
 	if ask {
 		pd = p.pend[acct]
 		if pd == nil {
-			if len(p.pend) >= MaxKeys {
+			if len(p.pend) >= MaxKeys && (soft || !p.dropSoftLocked()) {
 				p.mu.Unlock()
 				// A key that is still good is handed over whatever the table of asks holds: the
 				// cap bounds the asks, not the answers.
@@ -502,18 +514,29 @@ func (p *Part) needKey(endpoint, account []byte) {
 				}
 				return
 			}
-			pd = &pending{first: now}
+			pd = &pending{}
 			p.pend[acct] = pd
 		}
 		pd.endpoint = append(pd.endpoint[:0], endpoint...)
 		pd.lastNeed = now
-		if now.Sub(pd.lastSent) < p.cfg.AskEvery {
+		if !soft {
+			pd.lastHard = now
+			pd.softWait = 0
+			if pd.first.IsZero() {
+				pd.first = now
+			}
+		}
+		gap := p.cfg.AskEvery
+		if pd.first.IsZero() {
+			gap = max(gap, pd.softWait)
+		}
+		if now.Sub(pd.lastSent) < gap {
 			ask = false
 		}
 	}
 	// A key that is still good answers the need while the next one is asked for,
 	// and then it is not "missing": only an ask with no key at all can be.
-	if have && pd != nil {
+	if have && pd != nil && !pd.first.IsZero() {
 		pd.first = now
 	}
 	p.mu.Unlock()
@@ -528,12 +551,32 @@ func (p *Part) needKey(endpoint, account []byte) {
 		return
 	}
 	if h.Outside(m) {
+		// With no Control stream the message only waits in the queue and is dropped there after a
+		// few minutes: the hub was not asked, so its silence says nothing about the account and
+		// the pause does not grow.
+		heard := h.ControlUp()
 		p.mu.Lock()
 		if pd := p.pend[acct]; pd != nil {
 			pd.lastSent = now
+			if heard && pd.first.IsZero() {
+				pd.softWait = min(max(2*pd.softWait, SoftAskEvery), SoftAskMax)
+			}
 		}
 		p.mu.Unlock()
 	}
+}
+
+// dropSoftLocked makes room for an ask that counts when the table is full. The asks of down
+// pages come from every account that visits one, root or none, and must not crowd out the key
+// of a Branded page.
+func (p *Part) dropSoftLocked() bool {
+	for a, pd := range p.pend {
+		if pd.first.IsZero() {
+			delete(p.pend, a)
+			return true
+		}
+	}
+	return false
 }
 
 // unblock relays a visitor's request. The hub decides whether it belongs to a
@@ -754,11 +797,25 @@ func (p *Part) check() {
 		p.upSince = time.Time{}
 	} else if p.upSince.IsZero() {
 		p.upSince = now
+		// What was asked of a hub that could not be reached is asked again at the next need.
+		for _, pd := range p.pend {
+			if pd.first.IsZero() {
+				pd.softWait, pd.lastSent = 0, time.Time{}
+			}
+		}
 	}
 	missing := false
 	for a, pd := range p.pend {
 		if now.Sub(pd.lastNeed) > NeedLife {
 			delete(p.pend, a)
+			continue
+		}
+		// The soft needs of down pages keep the entry alive but hold no clock: an ask that
+		// counted is forgotten after NeedLife without one, as it was before.
+		if now.Sub(pd.lastHard) > NeedLife {
+			pd.first = time.Time{}
+		}
+		if pd.first.IsZero() {
 			continue
 		}
 		// An ask made while a key still good is held (the refresh of the last third

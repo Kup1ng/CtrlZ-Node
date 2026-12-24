@@ -76,18 +76,31 @@ type Grants struct {
 	kick    chan struct{}
 	kickNow chan struct{}
 
-	mu       sync.Mutex
-	noA      map[string]noAMark
-	aWaits   map[[16]byte]int
-	refused  map[string]uint64
-	waiting  []waitFwd
-	inSec    int64
-	inN      int
-	stateAt  time.Time
-	stateKey string
+	// confirmFor bounds the wait of a query for the peer's word on a down answer (awaitPeer).
+	confirmFor time.Duration
+
+	// redecideFor bounds the lookups of one offer judged again.
+	redecideFor time.Duration
+
+	mu      sync.Mutex
+	noA     map[string]noAMark
+	aWaits  map[[16]byte]int
+	refused map[string]uint64
+	waiting []waitFwd
+	// The places of 4.5 that are taken: of grant_in by account, and of the offers judged
+	// again by holder and by account.
+	inBy      map[[16]byte]int
+	judging   map[holderKey]bool
+	judgingBy map[[16]byte]int
+	inSec     int64
+	inN       int
+	stateAt   time.Time
+	stateKey  string
 
 	warm chan struct{}
 	fsem chan struct{}
+	// arrivals numbers the forwards of the pair node (grant.Holder.Arrived).
+	arrivals atomic.Uint64
 }
 
 func newGrants(h *Handler, o ProxyOptions) *Grants {
@@ -96,7 +109,8 @@ func newGrants(h *Handler, o ProxyOptions) *Grants {
 	}
 	g := &Grants{h: h, o: o, lim: o.Limits, start: h.steady(), kick: make(chan struct{}, 1), kickNow: make(chan struct{}, 1),
 		noA: map[string]noAMark{}, aWaits: map[[16]byte]int{}, refused: map[string]uint64{},
-		warm: make(chan struct{}, 64), fsem: make(chan struct{}, 256)}
+		warm: make(chan struct{}, 64), fsem: make(chan struct{}, 256), confirmFor: confirmWait,
+		inBy: map[[16]byte]int{}, judging: map[holderKey]bool{}, judgingBy: map[[16]byte]int{}, redecideFor: redecideWait}
 	g.table = grant.NewTable(o.Limits, h.steady)
 	g.conns = grant.NewConns(o.Limits, h.steady, g.table.Count)
 	g.fwd = grant.NewFwdQueue(o.Limits)
@@ -164,11 +178,30 @@ func holderFor(st *epState, f *sharedpolicy.Final, claim [16]byte, client, origi
 	}
 	switch f.Target {
 	case sharedpolicy.TargetAuto:
-		h.Pick = grant.PickAuto
+		h.Pick, h.Set = grant.PickAuto, f.Effective
 	case sharedpolicy.TargetRandom:
-		h.Pick = grant.PickRandom
+		h.Pick, h.Set = grant.PickRandom, f.Effective
 	}
 	return h
+}
+
+// ruleSet is Holder.Set: what the rule of an Auto or Random decision draws from with health left
+// out. Final.Effective holds the healthy ones alone, so while any location of the pair is down the
+// decision is asked once more as if every one were up. A set taken during an outage would
+// otherwise keep the entry on a location that dies later, though the holder's rule has the one
+// that came back.
+func (g *Grants) ruleSet(ctx context.Context, in *sharedpolicy.Input, stack *sharedpolicy.Stack, env *sharedpolicy.Env,
+	r sharedpolicy.Resolver, f *sharedpolicy.Final) []uint16 {
+	if f.Target != sharedpolicy.TargetAuto && f.Target != sharedpolicy.TargetRandom {
+		return nil
+	}
+	if everyUp(stack.PairLocs, env.Locs) {
+		return f.Effective
+	}
+	e := *env
+	e.Locs = allUp{}
+	up := sharedpolicy.Decide(ctx, in, stack, &e, r)
+	return up.Effective
 }
 
 func outcomeOf(f *sharedpolicy.Final) grant.Outcome {
@@ -230,6 +263,8 @@ type putCall struct {
 	in     *sharedpolicy.Input
 	stack  *sharedpolicy.Stack
 	env    *sharedpolicy.Env
+	real   sharedpolicy.LocationView // the node's health as it is (routed.real)
+	look   sharedpolicy.Resolver     // the decision's own (routed.look)
 	final  *sharedpolicy.Final
 	params sharedpolicy.ResolveParams
 	sv     *Serving
@@ -261,11 +296,22 @@ func (g *Grants) put(ctx context.Context, c *putCall) grant.PutResult {
 	}
 	st := c.id.st
 	h := holderFor(st, f, claim, c.id.stackClient(), [16]byte{})
+	h.Set = g.ruleSet(ctx, c.in, c.stack, c.env, c.look, f)
 	req := &grant.PutReq{
 		Name: c.qn.Wire(), Source: src, ASN: g.asn(src), Out: out, Holder: h, Validated: c.req.Validated,
 		EndpointCap: int(st.rec.GrantCap), Privileged: c.id.claim != nil || inAny(st.authorized, src),
-		Joins: g.joins(c.in, c.stack, c.env),
+		Joins: g.joinsHere(c.in, c.stack, c.env, c.look),
+		// The env of a down decision calls every location up, so only a decision that has a healthy
+		// location of its own ever moves an entry.
+		Dead: func(loc uint16) bool { return down(c.env, loc) },
 	}
+	// The answer may name a usable peer alone for a location that is down here, and for any location
+	// while our own proxy does not listen: only then is the peer's copy worth asking about.
+	onPeer := func(loc uint16) bool {
+		s := &c.env.Self
+		return s.PeerProxyUsable && (s.ProxyDown || c.real == nil || !c.real.Healthy(loc))
+	}
+	req.Confirm = onPeer
 	res := g.table.Put(req)
 	if res.Verdict != grant.Ok {
 		return res
@@ -276,7 +322,14 @@ func (g *Grants) put(ctx context.Context, c *putCall) grant.PutResult {
 	if res.Offer {
 		// The stored outcome, not this query's own decision: a holder that joined a live
 		// outcome must not hand the peer another one (4.2).
-		g.offer(c.sv, st, src, &c.qn, res.Out, &res.Holder)
+		done := g.offer(c.sv, st, src, &c.qn, &res)
+		// Only where the answer turns on it: the holder was accepted once, the acceptance is too
+		// old to be believed, and our own address could show a page instead.
+		self := &c.env.Self
+		if done != nil && out.Kind == grant.KindRedirect && res.Out.Kind == grant.KindRedirect && onPeer(res.Out.Location) &&
+			!self.ProxyDown && !self.ProxyBlocked && !res.Alone && res.Holder.SentAt != 0 && !g.table.PeerHolds(&res.Holder) {
+			g.awaitPeer(ctx, done, c.qn.Wire(), src, &res)
+		}
 	}
 	return res
 }
@@ -300,12 +353,31 @@ func dialOrName(qn names.Name, o grant.Outcome) names.Name {
 	return qn
 }
 
+// down says a location has no usable exit in the view a decision was made with.
+func down(env *sharedpolicy.Env, loc uint16) bool { return env.Locs == nil || !env.Locs.Healthy(loc) }
+
+// joinsHere is joins for a query of this node. A live location that is down here is judged as if
+// every location were up (p4b-proxy 6.5 item 3): a holder whose own rule has it joins, and its
+// connections get the page. With the real health the Put is refused and the query is answered with
+// the true address, so that one holder's rule for a dead location would send every device behind
+// the same address to the site directly. The receiver of a forward keeps the real health (joins).
+func (g *Grants) joinsHere(in *sharedpolicy.Input, stack *sharedpolicy.Stack, env *sharedpolicy.Env,
+	r sharedpolicy.Resolver) func(grant.Outcome) bool {
+	return func(live grant.Outcome) bool {
+		e := *env
+		if live.Kind == grant.KindRedirect && down(env, live.Location) {
+			e.Locs = allUp{}
+		}
+		return g.joins(in, stack, &e, r)(live)
+	}
+}
+
 // joins is the test of SC 10.3 with the live outcome as the offer: the holder's own
 // decision, run again, must allow it.
-func (g *Grants) joins(in *sharedpolicy.Input, stack *sharedpolicy.Stack, env *sharedpolicy.Env) func(grant.Outcome) bool {
+func (g *Grants) joins(in *sharedpolicy.Input, stack *sharedpolicy.Stack, env *sharedpolicy.Env, r sharedpolicy.Resolver) func(grant.Outcome) bool {
 	return func(live grant.Outcome) bool {
 		offer := sharedpolicy.GrantOffer{Kind: live.Kind, Location: live.Location, DialHost: dialName(live)}
-		f, ok := sharedpolicy.AcceptGrant(in, stack, env, g.h.cfg.Resolver, offer)
+		f, ok := sharedpolicy.AcceptGrant(in, stack, env, r, offer)
 		if ok && live.Kind == grant.KindBlockPage {
 			ok = f.PageHash == live.Page // a Branded block joins only the same page
 		}
@@ -350,6 +422,10 @@ const (
 	aWaitsEp  = 64
 	maxNoA    = 8192
 	maxTarget = sock.MaxTargets
+
+	// confirmWait is the same order as putWait: the pair nodes are a few ms apart, and the
+	// forward leaves with the next tick of Run.
+	confirmWait = 200 * time.Millisecond // 6.5 item 4
 )
 
 // Source is the pool question of 5.4: does the source have a live entry.
@@ -367,6 +443,7 @@ func (g *Grants) Lookup(ctx context.Context, id uint64, src netip.Addr, wire []b
 	// the new session's open list built (grant.Conns.AdmitAt).
 	gen := g.conns.Gen()
 	width := g.facts().Width
+	g.conns.SetWidth(width, g.asn)
 	asn := g.asn(src)
 	probe := func() (hit grant.Hit, y grant.Tally, ok bool) { return g.table.Probe(src, asn, wire, width) }
 	hit, y, ok := probe()
@@ -413,6 +490,27 @@ func (g *Grants) blockVerdict(gen, id uint64, src netip.Addr, hit grant.Hit) *so
 	return v
 }
 
+// downVerdict gives a connection whose location has no usable exit to ctrlz-block for our own
+// page (p4b-proxy 6.5 item 5). Its Grant stays an ordinary kind 1 Grant, so the next connection
+// after the location returns goes to an exit with no new query. The connection itself is a kind 2
+// one to the table and to a restart of dns: it counts under the caps of 12 for block pages and
+// never in an exit's pool, and over them it gets no verdict. No SOCKS address is in the answer,
+// so nothing leaves the node for it.
+func (g *Grants) downVerdict(gen, id uint64, src netip.Addr, hit grant.Hit) *sock.LinkVerdict {
+	g.table.Count("no_location")
+	page := hit
+	page.Out.Kind, page.Out.Page, page.Down = grant.KindBlockPage, [32]byte{}, true
+	cn, _, why := g.conns.AdmitAt(gen, id, src, page, nil, "")
+	if why != "" {
+		return none()
+	}
+	g.table.Count("down_page")
+	// The newest holder's account signs the leaf: a device of another account on a shared entry
+	// gets a certificate warning, and no page of any tenant is named.
+	nh := hit.Holders[0]
+	return &sock.LinkVerdict{Kind: sock.VerdictBlock, Tag: cn.Tag(sock.MaxTag), Endpoint: nh.Endpoint[:], Account: nh.Account[:], Down: true}
+}
+
 type target struct{ socks, host, exit string }
 
 func (g *Grants) proxyVerdict(ctx context.Context, gen, id uint64, src netip.Addr, wire []byte, port uint16, hit grant.Hit) *sock.LinkVerdict {
@@ -431,11 +529,9 @@ func (g *Grants) proxyVerdict(ctx context.Context, gen, id uint64, src netip.Add
 		g.table.Count("unsafe")
 		return none()
 	}
+	// The checks of the name and its address come before the location is looked at, so that a name
+	// that must not be dialled gets no verdict whether the location is up or down.
 	lv := g.locs.Load()
-	if !lv.usable() {
-		g.table.Count("no_location")
-		return none()
-	}
 	nh := hit.Holders[0]
 	addrs, answered, gated, busy := g.dialAddrs(ctx, dial, nh.Endpoint)
 	if ctx.Err() != nil {
@@ -459,21 +555,22 @@ func (g *Grants) proxyVerdict(ctx context.Context, gen, id uint64, src netip.Add
 		return none()
 	}
 	var cands []target
+	iranian := false
 	if answered && g.h.cfg.Geo != nil {
 		for _, a := range addrs {
 			if g.h.cfg.Geo.Country(a) == [2]byte{'I', 'R'} {
 				// The only target is the direct inbound with this numeric address, so the
-				// address that was checked is the address that is dialled. Not refused.
-				if lv.direct == "" {
-					g.table.Count("no_location")
-					return none()
+				// address that was checked is the address that is dialled. Not refused, whatever
+				// the health of the location; with no usable direct inbound it gets the page.
+				iranian = true
+				if lv.usable() && lv.direct != "" {
+					cands = []target{{lv.direct, a.String(), grant.DirectExit}}
 				}
-				cands = []target{{lv.direct, a.String(), grant.DirectExit}}
 				break
 			}
 		}
 	}
-	if cands == nil {
+	if !iranian {
 		host := dial.String()
 		if !hostRE.MatchString(host) {
 			g.table.Count("bad_host")
@@ -484,13 +581,15 @@ func (g *Grants) proxyVerdict(ctx context.Context, gen, id uint64, src netip.Add
 		}
 	}
 	if len(cands) == 0 {
-		g.table.Count("no_location")
-		return none()
+		// No list yet, the guard off, or no healthy config: the location is down, not full.
+		// A lack of room, judged below, stays no verdict.
+		return g.downVerdict(gen, id, src, hit)
 	}
 	exits := make([]string, len(cands))
 	for i := range cands {
 		exits[i] = cands[i].exit
 	}
+	hit.Cleartext = port == 80
 	cn, rooms, why := g.conns.AdmitAt(gen, id, src, hit, exits, cands[0].socks)
 	if why != "" {
 		return none()
@@ -503,9 +602,20 @@ func (g *Grants) proxyVerdict(ctx context.Context, gen, id uint64, src netip.Add
 		// no verdict.
 		return none()
 	}
+	// The list is read again now that the connection is charged (T-404-proxy-grant-3): the wait
+	// for the A record may have let a newer list remove the exit after that list had looked at the
+	// open connections. OnLocations stores the list and then looks, so one of the two sees the other.
+	now := g.locs.Load()
+	if !now.serves(first, hit.Out.Location) {
+		g.conns.Drop(gen, id)
+		g.table.Count("exit_gone")
+		return none()
+	}
 	v := &sock.LinkVerdict{Kind: sock.VerdictProxy, Tag: cn.Tag(sock.MaxTag)}
 	for _, i := range rooms {
-		v.Targets = append(v.Targets, sock.Target{Socks: cands[i].socks, Host: cands[i].host, Port: port})
+		if now.serves(cands[i].socks, hit.Out.Location) {
+			v.Targets = append(v.Targets, sock.Target{Socks: cands[i].socks, Host: cands[i].host, Port: port})
+		}
 	}
 	return v
 }
@@ -669,11 +779,11 @@ func (g *Grants) ProxyConfig() (sock.ProxyConfig, bool) {
 // it, so a connection whose Grants ended while the link was down, or before a
 // restart of dns, lives no longer (4.6). The proxy gets `end` before `config`.
 func (g *Grants) LinkUp(_ uint64, items []grant.OpenItem) {
+	g.conns.SetWidth(g.facts().Width, g.asn)
 	g.conns.Rebuild(items)
 	g.linkUp.Store(true)
 	g.listening.Store(false)
 	g.pass()
-	g.endStale()
 }
 
 // LinkDown: the proxy listens on nothing while there is no link, and the answers
@@ -722,7 +832,8 @@ func (g *Grants) OnLocations(l *sock.Locations) {
 
 // endStale sends `end` for every SOCKS address that a connection uses and the last
 // list does not hold (4.6): a deleted or disabled config closes its connections at
-// once, a replaced generation after its drain.
+// once, a replaced generation after its drain. It sends their ids too, because a
+// connection whose verdict is still on its way has no address in proxy yet.
 func (g *Grants) endStale() {
 	v := g.locs.Load()
 	if v == nil || !g.linkUp.Load() {
@@ -738,7 +849,7 @@ func (g *Grants) endStale() {
 		g.end(ids, nil)
 	}
 	if len(gone) > 0 {
-		g.end(nil, gone)
+		g.end(g.conns.On(gone), gone)
 	}
 }
 
@@ -788,7 +899,10 @@ func (g *Grants) Run(ctx context.Context) {
 		}
 		g.sendForwards()
 		if n++; n%50 == 0 { // once a second
-			g.conns.Tick()
+			// The end times of 5.7 rule 3 that have come.
+			if due := g.conns.Tick(); len(due) > 0 {
+				g.end(due, nil)
+			}
 			g.table.SweepStep()
 			g.expireForwards()
 			g.reportState()
@@ -810,15 +924,24 @@ func (g *Grants) passDue() bool {
 // pass is "every served image, at most once in 5 s": it removes the holders that
 // have ended, then the connections whose every holder has.
 func (g *Grants) pass() {
+	g.judgeTable()
+	g.redecide() // outside passMu: LinkUp waits on it
+}
+
+func (g *Grants) judgeTable() {
 	g.passMu.Lock()
 	defer g.passMu.Unlock()
 	g.lastPass.Store(int64(g.h.steady().Sub(g.start)))
 	j := g.judger()
 	g.table.Sweep(j)
+	if sv := g.h.srv.Load(); sv != nil {
+		g.conns.ForgetMarks(func(ep [16]byte) bool { _, ok := sv.img.ByEndpointID(ep); return ok })
+	}
 	if ids := g.conns.JudgeConns(j, g.table.Live); len(ids) > 0 {
 		g.end(ids, nil)
 	}
-	g.redecide()
+	// A `moved` may have put a connection onto an address that an earlier list removed.
+	g.endStale()
 }
 
 type epJudge struct {
