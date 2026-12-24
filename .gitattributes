@@ -3,3 +3,5 @@
 *.png binary
 *.woff2 binary
 *.ico binary
+# The record of the previous release (internal/skew): bytes as N-1 wrote them.
+internal/skew/testdata/previous/state.rec binary
