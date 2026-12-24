@@ -1,0 +1,45 @@
+# The root one-shot behind ctrlz-upgrade.path (p7-admin-ops 10.3): it takes the agent's request,
+# runs the existing upgrade (root-owned verifier and copies, only an offline-signed bundle passes),
+# watches the new build for 60 s and takes the previous one back when DNS does not serve.
+#
+# It is root because installing a node is root's work. Two things start it: the path unit, when the
+# agent has written a request, and the boot, when a previous run was cut (power loss, a stop, a kill)
+# and left its note in /var/lib/ctrlz-upgrade/inflight (the path unit watches the note too, so this is at once and not only at boot): the unit then finishes the watch or the rollback
+# that nobody else would. The two conditions below are the only reasons to start it; with neither, a
+# start is skipped.
+#
+# At most 10 starts an hour are acted on: the unit counts them itself (starts under
+# /var/lib/ctrlz-upgrade) and answers the others REFUSED, because systemd's start limit, once hit, leaves
+# the path unit failed and the node unable to upgrade until someone restarts it.
+[Unit]
+Description=Ctrl Z node upgrade (root one-shot)
+StartLimitIntervalSec=0
+ConditionPathExists=|/var/lib/ctrlz/upgrade/request
+ConditionPathExists=|/var/lib/ctrlz-upgrade/inflight
+# Ordering only, no dependency: a resumed watch looks at these units, and they should have been started.
+After=ctrlz-agent.service ctrlz-dns.service ctrlz-unbound.service
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/bin/ctrlz-node upgrade-unit
+# The upgrade copies a bundle, installs it, and then watches; apply.sh can run for minutes.
+TimeoutStartSec=30min
+# A stop (an operator's, or the one systemd makes of a hung start) turns into a rollback that runs on its
+# own clock, and apply.sh rollback stops the node's units before it starts them again: a SIGKILL after the
+# default 90 s would leave them stopped with nothing to start them. The note brings the run back at once,
+# and this gives a rollback the time it needs to finish before that.
+TimeoutStopSec=15min
+# A stop of this unit must reach apply.sh as a TERM (its exit trap starts the units it stopped) and
+# nothing else of the node: the units it restarts are not its children.
+KillMode=mixed
+LimitCORE=0
+# A crash prints the panic value and no goroutine: the argument words of a frame would put a
+# client address or the start of a queried name into the journal (SC 5.2a).
+Environment=GOTRACEBACK=none
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+# Only for the resume at boot. Nothing else is wanted by this target through it.
+WantedBy=multi-user.target
