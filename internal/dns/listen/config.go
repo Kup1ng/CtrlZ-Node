@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/cookie"
@@ -113,6 +114,11 @@ type Config struct {
 	// is for tests of the Retry path; production leaves it false and Retry
 	// happens only over limits.RetryUnderLoad handshakes.
 	ForceRetry bool
+
+	// askBuffer and grantedBuffer stand in for the socket option of a Plain DNS
+	// socket in tests; nil is the real one.
+	askBuffer     func(*net.UDPConn, int) error
+	grantedBuffer func(*net.UDPConn) (int, bool)
 }
 
 var (

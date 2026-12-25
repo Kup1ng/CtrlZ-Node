@@ -188,4 +188,10 @@ type Observer struct {
 	// Dropped: a UDP datagram was dropped by a rule of step 1, or by the
 	// in-flight cap.
 	Dropped func(t Transport)
+	// Overload: a drop, reported to Dropped as well, that the in-flight cap made.
+	// It is the one kind that says the node is not keeping up.
+	Overload func(t Transport)
+	// ShortBuffer: a Plain DNS UDP socket was bound with a smaller receive buffer
+	// than the one asked for, both in the bytes of SO_RCVBUF. Once per bind.
+	ShortBuffer func(t Transport, granted, asked int)
 }

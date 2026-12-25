@@ -84,7 +84,10 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("dnsrole: no address to bind: %w", err)
 	}
-	lcfg := listen.Config{Ports: cfg.Ports, Observer: cfg.Observer}
+	// Stopped last of all, so the line it writes then covers the servers' last queries.
+	unanswered := &drops{}
+	defer unanswered.start(dropReport)()
+	lcfg := listen.Config{Ports: cfg.Ports, Observer: unanswered.observer(cfg.Observer)}
 	// The role-check hold starts from the record on disk and the config dns serves, the
 	// same two things the agent decides it from, so no query is answered in the gap before
 	// the agent's first message (SC 5.2b, S-r2-4). A record that does not read holds.

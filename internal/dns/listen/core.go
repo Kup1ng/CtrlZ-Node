@@ -170,6 +170,14 @@ func (c *core) refused() {
 	}
 }
 
+// overloaded is a datagram dropped because the query path is full.
+func (c *core) overloaded() {
+	c.dropped()
+	if c.cfg.Observer.Overload != nil {
+		c.cfg.Observer.Overload(c.t)
+	}
+}
+
 func (c *core) dropped() {
 	if c.cfg.Observer.Dropped != nil {
 		c.cfg.Observer.Dropped(c.t)

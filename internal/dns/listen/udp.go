@@ -130,7 +130,7 @@ func (s *udpServer) packet(b []byte, from netip.AddrPort) {
 		return
 	}
 	if !s.enter(exempt) {
-		s.dropped()
+		s.overloaded()
 		return
 	}
 	go func() {

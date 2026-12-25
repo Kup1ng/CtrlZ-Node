@@ -63,6 +63,7 @@ func (s *Server) start(ctx context.Context, cfg *Config) error {
 			if err != nil {
 				return fmt.Errorf("listen: %s: %w", t, err)
 			}
+			c.askReadBuffer(conn)
 			srv := newUDP(c, conn)
 			s.add(t, conn.LocalAddr(), srv.close, srv.start, &starters)
 		case TCP:

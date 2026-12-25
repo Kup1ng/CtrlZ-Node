@@ -654,6 +654,94 @@ mutants:
       - pkg: ./internal/dns/limits
         tests: [TestDefaultRegistryNumbers]
 
+  - id: n5-udp-socket-keeps-the-default-buffer
+    rule: N5
+    why: A Plain DNS socket holds about 212 KB, so the kernel drops a burst of every tenant's queries before the node reads them.
+    edits:
+      - file: internal/dns/listen/server.go
+        old: "\t\t\tc.askReadBuffer(conn)\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestPlainUDPAsksForItsReadBuffer]
+
+  - id: n5-udp-buffer-above-rmem-max
+    rule: N5
+    why: The node asks for more than the shipped sysctl allows and gets less than it says it has.
+    edits:
+      - file: internal/dns/listen/sockbuf.go
+        old: 'const UDPReadBuffer = 2 << 20'
+        new: 'const UDPReadBuffer = 8 << 20'
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestTheUDPBufferFitsTheShippedSysctl]
+
+  - id: n5-udp-buffer-holds-seconds-of-queries
+    rule: N5
+    why: A flood keeps the queue full, and on a two-core node every client's answer comes after its stub gave up.
+    edits:
+      - file: internal/dns/listen/sockbuf.go
+        old: 'const UDPReadBuffer = 2 << 20'
+        new: 'const UDPReadBuffer = 7 << 20'
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestAFullUDPBufferIsReadWithinHalfASecond]
+
+  - id: n5-short-udp-buffer-not-said
+    rule: N5
+    why: A host that cuts the receive buffer loses queries in a burst and nothing says why.
+    edits:
+      - file: internal/dns/listen/sockbuf.go
+        old: 'got < UDPReadBuffer &&'
+        new: 'got < 0 &&'
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestAShortReadBufferIsSaidAndServes]
+
+  - id: n5-short-udp-buffer-said-per-bind
+    rule: N5
+    why: A free bind that is retried every minute writes the same warning every time.
+    edits:
+      - file: internal/dnsrole/drops.go
+        old: 'd.short.Do(func() {'
+        new: 'new(sync.Once).Do(func() {'
+    must_fail:
+      - pkg: ./internal/dnsrole
+        tests: [TestDropCountsAreOneLineAndAShortBufferIsSaidOnce]
+
+  - id: n5-full-query-path-not-counted
+    rule: N5
+    why: Queries turned away because the query path is full look like dropped junk, so an overloaded node says nothing about it.
+    edits:
+      - file: internal/dns/listen/udp.go
+        old: 's.overloaded()'
+        new: 's.dropped()'
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestOnlyTheFullQueryPathIsOverload]
+
+  - id: n5-role-drops-counted-nowhere
+    rule: N5
+    why: A query the node drops shows in no log, so a flood or an overload is invisible.
+    edits:
+      - file: internal/dnsrole/role.go
+        old: 'Observer: unanswered.observer(cfg.Observer)}'
+        new: 'Observer: cfg.Observer}'
+    must_fail:
+      - pkg: ./internal/dnsrole
+        tests: [TestADroppedDatagramIsInTheRolesLog]
+
+  - id: n5-drop-report-repeats
+    rule: N5
+    why: The same drops are written again every minute, so one burst reads as a flood that never ends.
+    edits:
+      - file: internal/dnsrole/drops.go
+        old: "\td.seenAll, d.seenFull = all, d.seenFull+overload\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/dnsrole
+        tests: [TestDropCountsAreOneLineAndAShortBufferIsSaidOnce]
+
   - id: n5-doq-limit-counts-initials
     rule: N5
     why: The DoQ connection limit counts packets whose address is not proven, so spoofed Initials use up a victim's share.
