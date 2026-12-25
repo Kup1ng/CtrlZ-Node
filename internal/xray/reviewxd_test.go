@@ -42,7 +42,7 @@ func TestRefusalOfTheGoodFragmentIsNotStampedOnAnUnjudgedEdit(t *testing.T) {
 	r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
 	owedWithSilentCtl(t, r)
 	r.config(xc(1, 7, 1, vless("198.51.100.9")))
-	r.waitState(1, kPending)
+	r.waitOwed(1, vless("198.51.100.9"))
 	// The binary refuses the good fragment (.7) and accepts the edit (.9).
 	r.ctl.mu.Lock()
 	r.ctl.onCall = func(c sock.CtlRun) error {
@@ -65,7 +65,7 @@ func TestTableRefusalOfTheGoodFragmentIsNotStampedOnAnUnjudgedEdit(t *testing.T)
 	r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
 	owedWithSilentCtl(t, r)
 	r.config(xc(1, 7, 1, vless("198.51.100.9")))
-	r.waitState(1, kPending)
+	r.waitOwed(1, vless("198.51.100.9"))
 	// A good file whose accepted list names a key the table refuses: restoreGood says no.
 	g, _ := r.good(hexID(1))
 	g.Frag = []byte(bogusFrag())
@@ -105,7 +105,7 @@ func legacyDebt(t *testing.T, r *rig) {
 	if err := os.WriteFile(p, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 }
 
@@ -121,7 +121,10 @@ func TestLegacyDebtDoesNotFreezeAnEditMadeAfterTheUpgrade(t *testing.T) {
 		return r.persisted().RestoreFailed[hexID(1)] != "" && r.persisted().Restore[hexID(1)] == good.Hash
 	})
 	r.config(xc(1, 7, 1, vless("198.51.100.9")))
-	r.waitState(1, kPending)
+	r.eventually("the edit says that it waits", func() bool {
+		k, text := r.stateOf(1)
+		return k == kRefused && text == owedText
+	})
 	r.setTestAnswer(nil)
 	r.eventually("the edit runs and the debt is gone", func() bool {
 		x := r.runningRec(hexID(1))
@@ -153,8 +156,9 @@ func TestLegacyDebtTakesTheFailedHashFromTheCrashMark(t *testing.T) {
 	}
 }
 
-// XD r1-4: a rebuild does not render the fragment that a restore debt holds out, so it cannot
-// put that fragment in ahead of the good one; a config that runs is rendered as always.
+// XD r1-4: a rebuild does not render anything for a config whose good fragment is owed, so it
+// cannot put another one in ahead of it. The one exception is the very fragment that the search
+// took out, which comes back as a first add.
 func TestRebuildDoesNotRenderTheFragmentAHeldDebtKeepsOut(t *testing.T) {
 	r := newRig(t, nil)
 	m := r.m
@@ -164,18 +168,25 @@ func TestRebuildDoesNotRenderTheFragmentAHeldDebtKeepsOut(t *testing.T) {
 	m.wanted[c.hex] = c
 	m.owe(c.hex, "good", "failed", c.acc)
 	rb := &rebuildReq{reason: rbBase}
-	_, ok, fatal := m.renderForRebuild(context.Background(), rb, "v26.11.9", tbl, "b", c, FirstPort)
-	if ok || fatal {
+	render := func(c *cfgRec) (ok, fatal bool) {
+		_, ok, fatal = m.renderForRebuild(context.Background(), rb, "v26.11.9", tbl, "b", c, FirstPort)
+		return ok, fatal
+	}
+	if ok, fatal := render(c); ok || fatal {
 		t.Fatalf("the held fragment was rendered by a rebuild: ok=%v fatal=%v", ok, fatal)
 	}
-	if n := len(r.ctl.calls); n != 0 {
-		t.Errorf("%d control calls for a fragment that stays out", n)
-	}
-	// An edit made while the debt is owed is not held, so a rebuild renders it.
 	e := &cfgRec{hex: hexID(1), hash: "edit", Fragment: []byte(vless("198.51.100.9"))}
 	m.wanted[e.hex] = e
-	if _, ok, _ := m.renderForRebuild(context.Background(), rb, "v26.11.9", tbl, "b", e, FirstPort); !ok {
-		t.Error("an edit that the debt does not hold was kept out of the rebuild")
+	if ok, _ := render(e); ok {
+		t.Error("an edit was rendered ahead of the good fragment")
+	}
+	if n := len(r.ctl.calls); n != 0 {
+		t.Errorf("%d control calls for fragments that stay out", n)
+	}
+	m.wanted[c.hex] = c
+	m.st.RestoreSearch[c.hex] = true
+	if ok, _ := render(c); !ok {
+		t.Error("what the search took out was kept out of the rebuild")
 	}
 }
 
@@ -578,7 +589,10 @@ func TestLegacyDebtWithNoMarkLeavesThePendingEditToBeTried(t *testing.T) {
 	good := owedWithSilentCtl(t, r)
 	legacyDebt(t, r)
 	r.config(xc(1, 7, 1, vless("198.51.100.8")))
-	r.waitState(1, kPending)
+	r.eventually("the fragment says that it waits", func() bool {
+		k, text := r.stateOf(1)
+		return k == kRefused && text == owedText
+	})
 	r.setTestAnswer(nil)
 	r.eventually("the edit runs and the debt is gone", func() bool {
 		x := r.runningRec(hexID(1))
@@ -614,13 +628,14 @@ func TestReconcileKeepsPendingOfACrashMarkedDebt(t *testing.T) {
 		time.Sleep(60 * time.Millisecond)
 		r.units.crashSeen("a", "signal", 0)
 	}
-	r.eventually("owed a test and pending", func() bool {
-		k, _ := r.stateOf(1)
-		return len(r.persisted().Restore) == 1 && k == kPending
+	// The panel reads why on refused (waiting); a restamp would show the crash instead.
+	r.eventually("owed a test, and saying so", func() bool {
+		k, e := r.stateOf(1)
+		return len(r.persisted().Restore) == 1 && k == kRefused && e == owedText
 	})
 	time.Sleep(300 * time.Millisecond) // several reconcile wakes
-	if k, _ := r.stateOf(1); k != kPending {
-		t.Errorf("status %v after reconcile, want pending", k)
+	if k, e := r.stateOf(1); k != kRefused || e != owedText {
+		t.Errorf("status %v %q after reconcile, want the owed text", k, e)
 	}
 }
 

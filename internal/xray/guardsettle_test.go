@@ -48,7 +48,7 @@ func TestManagerWaitsForTheGuardsFirstApplyAndAdoptsTheSlots(t *testing.T) {
 
 	g := newLateGuard()
 	r.opts.Guard = g
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 	time.Sleep(150 * time.Millisecond) // the agent has not applied its table yet
 	if a := r.units.get("a"); !a.active || a.stops != 0 {
@@ -76,7 +76,7 @@ func TestManagerStopsTheSlotsWhenTheGuardNeverSettles(t *testing.T) {
 	_ = r.units.Start(t.Context(), "b")
 	g := newLateGuard()
 	r.opts.Guard = g
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 	r.eventually("both slots stopped after the bound", func() bool {
 		return !r.units.get("a").active && !r.units.get("b").active
@@ -108,7 +108,7 @@ func TestTrialCutByAnAgentRestartIsStillMarkedCrashedWithTheRealGuardFlow(t *tes
 
 	g := newLateGuard()
 	r.opts.Guard = g
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 	time.Sleep(100 * time.Millisecond)
 	g.apply(true)

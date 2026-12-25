@@ -416,6 +416,33 @@ mask_distribution_unbound() {
 }
 
 # --- packages ---------------------------------------------------------------------
+# dry_run FILE...: apt's own answer, changing nothing (-s): do the packages resolve, and
+# would it remove anything besides systemd-timesyncd? SIM holds apt's words and REMOVED
+# the packages it would take away.
+SIM=
+REMOVED=
+dry_run() {
+	REMOVED=
+	# shellcheck disable=SC2086
+	SIM=$(LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -s -y --no-install-recommends \
+		$APT_OPTS -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=300 install "$@" 2>&1) || return 1
+	# Remv and Purg both: a host that purges still prints what it would take away.
+	REMOVED=$(printf '%s\n' "$SIM" | sed -n -e 's/^Remv \([^ ]*\).*/\1/p' -e 's/^Purg \([^ ]*\).*/\1/p' | grep -vx 'systemd-timesyncd' || true)
+	[ -z "$REMOVED" ]
+}
+
+# of_the_node FILE: the package is one the node runs, or is built from the same source as
+# one (libunbound8, libnftables1), so the two move together. dpkg leaves Source out when
+# it is the package's own name, and adds a version in brackets when that differs.
+of_the_node() {
+	src=$(dpkg-deb --field "$1" Source) || die 'a package of the bundle cannot be read'
+	[ -n "$src" ] || src=$(dpkg-deb --field "$1" Package)
+	case ${src%% *} in
+	unbound | dns-root-data | chrony | nftables | policykit-1 | polkitd) return 0 ;;
+	esac
+	return 1
+}
+
 # Only what the bundle holds, with apt's network sources off: no index, no mirror,
 # no download (T-359). apt resolves the bundle's packages against each other and
 # what is installed.
@@ -457,12 +484,37 @@ apply_packages() {
 		# it remove? Only systemd-timesyncd may go. Everything that can fail on the
 		# bundle itself (a gap in the closure, a held package, a package that depends on
 		# timesyncd) fails here, before anything on the host has changed.
-		# shellcheck disable=SC2086
-		sim=$(DEBIAN_FRONTEND=noninteractive apt-get -s -y --no-install-recommends \
-			$APT_OPTS -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=300 install "$@" 2>/dev/null) || die 'the packages of the bundle do not resolve; nothing was changed'
-		# Remv and Purg both: a host that purges still prints what it would take away.
-		removed=$(printf '%s\n' "$sim" | sed -n -e 's/^Remv \([^ ]*\).*/\1/p' -e 's/^Purg \([^ ]*\).*/\1/p' | grep -vx 'systemd-timesyncd' || true)
-		[ -z "$removed" ] || die 'the packages of the bundle would remove other packages; nothing was changed'
+		if ! dry_run "$@"; then
+			# Ubuntu locks the packages of one source to each other: unbound needs
+			# libpython3.12t64, that needs exactly its own libpython3.12-stdlib, and so does the
+			# host's python3.12, which is in no closure of ours. On a host whose Python is one
+			# update behind the bundle, moving the library alone resolves nowhere, although the
+			# library the host holds serves unbound as well. So the second question leaves out
+			# every installed package that is not the node's own; a missing one still goes in.
+			n=$#
+			kept=
+			while [ "$n" -gt 0 ]; do
+				f=$1
+				shift
+				n=$((n - 1))
+				if [ "$f" != systemd-timesyncd- ] && ! of_the_node "$f"; then
+					pkg=$(dpkg-deb --field "$f" Package)
+					if [ "$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null)" = installed ]; then
+						kept="$kept $pkg"
+						continue
+					fi
+				fi
+				set -- "$@" "$f"
+			done
+			if ! dry_run "$@"; then
+				# Without apt's reason the operator cannot tell what to install or update first.
+				printf '%s\n' "$SIM" | awk '/unmet dependencies/ {u = 1} (u || /^(E:|Remv |Purg )/) && n++ < 20 {print "ctrlz-install: apt: " $0}' >&2
+				[ -z "$REMOVED" ] || die 'the packages of the bundle would remove other packages; nothing was changed'
+				die "the packages of the bundle do not resolve; nothing was changed. Install or update the packages apt names above from Ubuntu's own archive, then run this again"
+			fi
+			# `ctrlz-node upgrade os` is what updates these; until then they stay as they are.
+			printf 'ctrlz-install: the bundle holds other versions of these packages, and they stay as this host has them:%s\n' "$kept"
+		fi
 	fi
 
 	# No service may start while the packages install, and the distribution's own

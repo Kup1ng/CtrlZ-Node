@@ -127,6 +127,7 @@ func TestNoAllowListKeepsTheGoodFiles(t *testing.T) {
 	}
 	r.m.writeGood(rec)
 	r.m.version = "v1.2.3" // a release the agent has no table for
+	r.m.st.Slot = "a"      // as loadState leaves it: a removal is written down against a slot
 	r.m.st.Running = []runRec{rec}
 	r.m.recheckRunning(context.Background())
 	if r.m.running(rec.ID) != nil {
@@ -205,8 +206,9 @@ func TestOwedGoodFragmentIsNotOvertakenByTheEdit(t *testing.T) {
 }
 
 // O11N r4-3: the debt is against the fragment that failed. An admin who pastes another
-// fragment while the good one is owed a verdict gets that fragment judged and run; it is not
-// held out, and it is not reported against the good fragment's later verdict.
+// fragment while the good one is owed a verdict gets that fragment judged and run once the good
+// one is back, against it: it says that it waits meanwhile, and it is not reported against the
+// good fragment's later verdict.
 func TestEditWhileARestoreIsOwedIsJudgedItself(t *testing.T) {
 	r := newRig(t, func(tm *Timing) { tm.QuietHour = editQuiet })
 	editedConfigRunning(t, r)
@@ -228,13 +230,20 @@ func TestEditWhileARestoreIsOwedIsJudgedItself(t *testing.T) {
 		return r.runningRec(hexID(1)) == nil && r.persisted().Restore[hexID(1)] == good.Hash
 	})
 	r.config(xc(1, 7, 1, vless("198.51.100.9")))
+	r.eventually("the edit says that it waits", func() bool {
+		k, text := r.stateOf(1)
+		return k == kRefused && text == owedText
+	})
+	if x := r.runningRec(hexID(1)); x != nil {
+		t.Fatalf("the edit went in over nothing: %+v", x)
+	}
+	r.setTestAnswer(nil)
 	r.waitState(1, kApplied)
 	r.eventually("the third fragment runs and the debt is gone", func() bool {
 		x := r.runningRec(hexID(1))
 		return x != nil && x.Hash != good.Hash && len(r.persisted().Restore) == 0
 	})
-	// A ctl that answers for everything now must not bring the old good fragment back.
-	r.setTestAnswer(nil)
+	// Nothing brings the old good fragment back after that.
 	time.Sleep(400 * time.Millisecond)
 	if x := r.runningRec(hexID(1)); x == nil || x.Hash == good.Hash {
 		t.Error("the good fragment replaced the admin's edit")
@@ -260,8 +269,11 @@ func TestRefusedEditWhileARestoreIsOwedStillRestoresTheGoodFragment(t *testing.T
 		return r.runningRec(hexID(1)) == nil && r.persisted().Restore[hexID(1)] == good.Hash
 	})
 	// The schema refuses this one without asking the ctl, as a typo in a pasted edit would be.
-	r.config(xc(1, 7, 1, `{"outbounds":[{"protocol":"loopback","settings":{"inboundTag":"x"}}]}`))
-	r.waitState(1, kRefused)
+	// It waits behind the owed fragment like any edit, and the loop has to have read it before
+	// the ctl answers, or the earlier edit is tried after the restore.
+	bad := `{"outbounds":[{"protocol":"loopback","settings":{"inboundTag":"x"}}]}`
+	r.config(xc(1, 7, 1, bad))
+	r.waitOwed(1, bad)
 	if r.persisted().Restore[hexID(1)] != good.Hash {
 		t.Fatal("the edit ended the debt of the good fragment")
 	}
@@ -289,7 +301,7 @@ func TestValidEditWhileARestoreIsOwedIsTriedAfterTheRestore(t *testing.T) {
 		return r.runningRec(hexID(1)) == nil && r.persisted().Restore[hexID(1)] == good.Hash
 	})
 	r.config(xc(1, 7, 1, vless("198.51.100.9")))
-	r.waitState(1, kPending)
+	r.waitOwed(1, vless("198.51.100.9"))
 	r.setTestAnswer(nil)
 	r.eventually("the edit runs and the debt is gone", func() bool {
 		x := r.runningRec(hexID(1))

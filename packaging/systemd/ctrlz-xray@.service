@@ -15,10 +15,17 @@ Group=ctrlz-xray
 ExecStart=/usr/local/bin/ctrlz-node xray-run %i
 Restart=always
 RestartSec=2
+# A hung Xray does not exit at SIGTERM and is killed after this time. It is well under the 30 s
+# that the agent waits for `systemctl stop`: at systemd's 90 s the agent gave up first, and the
+# location stayed dark for as long.
+TimeoutStopSec=10
 LimitCORE=0
 # The node's connection cap of 12 times 100 KB, and the socket memory of 12.
 LimitNOFILE=262144
 MemoryMax=5G
+# The limit counts memory only: without this the slot is swapped out first, its end comes late, and the exits' credentials are
+# written to the disk.
+MemorySwapMax=0
 CPUWeight=50
 OOMScoreAdjust=500
 Environment=GODEBUG=multipathtcp=0

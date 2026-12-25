@@ -202,7 +202,7 @@ func TestAgentStartedWithTheGuardOffStopsTheSlotsThatOutlivedIt(t *testing.T) {
 			r.guard.on.Store(false)
 			if nilGuard {
 				r.opts.Guard = nil
-				r.m = New(r.opts)
+				r.m = r.newManager()
 			}
 			r.start()
 			r.eventually("both slots stopped", func() bool { return !r.units.get("a").active && !r.units.get("b").active })
@@ -277,7 +277,7 @@ func TestBaseChangeDuringARestartOfTheAgentRebuilds(t *testing.T) {
 	var addrs atomic.Value
 	addrs.Store([]netip.Addr{})
 	r.opts.NodeAddrs = func() []netip.Addr { return addrs.Load().([]netip.Addr) }
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 	r.config(xc(1, 7, 1, vless("198.51.100.7")))
 	r.waitState(1, kApplied)
@@ -319,7 +319,7 @@ func TestResolverRunsBesideTheLoop(t *testing.T) {
 		calls.Add(1)
 		return []netip.Addr{netip.MustParseAddr("198.51.100.50")}, nil
 	}
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 	r.config(xc(1, 7, 1, vless("exit.example.org")))
 	r.waitState(1, kApplied)
@@ -369,7 +369,7 @@ func TestGuardOffDeletesTheDrainingSlotsFile(t *testing.T) {
 func TestMissingSocketCountIsReported(t *testing.T) {
 	r := newRig(t, nil)
 	r.opts.Sockets = nil
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 	r.eventually("the alert", func() bool { return r.alertSeen("xray_sockets_unbounded") })
 }
@@ -486,7 +486,7 @@ func TestFailedLookupKeepsTheLastGoodAnswer(t *testing.T) {
 		}
 		return nil, errors.New("timeout")
 	}
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 	r.config(xc(1, 7, 1, vless("exit.example.org")))
 	r.waitState(1, kApplied)

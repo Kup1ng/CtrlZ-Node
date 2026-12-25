@@ -64,7 +64,7 @@ func TestTrialCutByTheRestartIsNotCrashedWhenTheFirstCountFails(t *testing.T) {
 	r.start()
 	cutTrial(t, r)
 	r.opts.Sockets = &failFirst{left: 1}
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 	r.eventually("recover ran", func() bool { return r.persisted().Trial == nil })
 	r.eventually("the count works and the config is healthy", func() bool { return r.healthyConfigs() == 1 })
@@ -78,7 +78,7 @@ func TestTrialCutByTheRestartIsNotCrashedWhenRunStopsTheSlots(t *testing.T) {
 	r.start()
 	cutTrial(t, r)
 	r.opts.Sockets = nil
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 	r.eventually("the slot is stopped", func() bool { return !r.units.get("a").active && !r.units.get("b").active })
 	r.eventually("recover ran", func() bool { return r.persisted().Trial == nil })
@@ -103,7 +103,7 @@ func TestOneFailedFirstCountKeepsTheSlotsThatOutlivedTheAgent(t *testing.T) {
 	r.pub.mu.Unlock()
 
 	r.opts.Sockets = &failFirst{left: 2}
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 	r.config(xc(1, 7, 1, vless("198.51.100.7")))
 	r.eventually("healthy again", func() bool { return r.healthyConfigs() == 1 })
@@ -119,7 +119,7 @@ func TestSlotsStopAfterTheFailureLimitAtStart(t *testing.T) {
 	r.waitState(1, kApplied)
 	r.stop()
 	r.opts.Sockets = &failFirst{left: 1000}
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 	r.eventually("the slot is stopped", func() bool { return !r.units.get("a").active && !r.units.get("b").active })
 }

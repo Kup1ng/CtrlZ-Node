@@ -231,7 +231,17 @@ func runDownloads(t *testing.T, sh string, withSnap bool, failing []string, dirs
 	log := filepath.ToSlash(filepath.Join(bin, "calls.log"))
 	fail := strings.Join(failing, " ")
 	// systemctl mask --now UNIT: the unit is the third argument.
-	sysctl := "#!/bin/sh\nprintf 'systemctl %s\\n' \"$*\" >>\"" + log + "\"\nfor f in " + fail + "; do [ \"$f\" = \"${3:-}\" ] && exit 1; done\nexit 0\n"
+	// What it says of snapd.service: enabled and running, unless failing holds "snapd:<word>", or "snapd:<word>+active".
+	word, active := "enabled", "0"
+	for _, f := range failing {
+		if w, ok := strings.CutPrefix(f, "snapd:"); ok {
+			word, active = w, "3"
+			if w, ok := strings.CutSuffix(w, "+active"); ok {
+				word, active = w, "0"
+			}
+		}
+	}
+	sysctl := "#!/bin/sh\nprintf 'systemctl %s\\n' \"$*\" >>\"" + log + "\"\ncase ${1:-} in is-enabled) echo " + word + "; [ " + word + " = enabled ]; exit ;; is-active) exit " + active + " ;; esac\nfor f in " + fail + "; do [ \"$f\" = \"${3:-}\" ] && exit 1; done\nexit 0\n"
 	if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte(sysctl), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -315,6 +325,23 @@ func TestNodeShDownloadsStepTouchesNothingOfAHostThatHasNoneOfThem(t *testing.T)
 		}
 		if strings.Contains(calls, "systemctl") {
 			t.Errorf("%s: systemctl ran on a host with no download unit:\n%s", filepath.Base(sh), calls)
+		}
+	}
+}
+
+// A host whose administrator masked snapd holds nothing and downloads nothing: the install ends well there. A daemon that is only
+// disabled is started again at the next boot (snapd.seeded.service requires its socket), and a masked one that still runs refreshes until
+// it stops, so the failed hold is reported for both.
+func TestNodeShPassesAHostWhoseSnapDaemonIsMasked(t *testing.T) {
+	for _, sh := range hostShells(t) {
+		name := filepath.Base(sh)
+		if _, out, rc := runDownloads(t, sh, true, []string{"snap", "snapd:masked"}, t.TempDir()); rc != 0 || !strings.Contains(out, "done") {
+			t.Errorf("%s: a host without a snap daemon was failed: exit %d\n%s", name, rc, out)
+		}
+		for _, state := range []string{"snapd:disabled", "snapd:masked-runtime", "snapd:masked+active"} {
+			if _, out, rc := runDownloads(t, sh, true, []string{"snap", state}, t.TempDir()); rc != 3 || !strings.Contains(out, "snap-refresh-hold") {
+				t.Errorf("%s: %s, and the failed hold was not reported: exit %d\n%s", name, state, rc, out)
+			}
 		}
 	}
 }

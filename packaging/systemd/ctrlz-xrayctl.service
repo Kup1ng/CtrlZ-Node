@@ -17,6 +17,8 @@ Restart=always
 RestartSec=2s
 LimitCORE=0
 MemoryMax=512M
+# As in ctrlz-xray@: what it checks holds credentials.
+MemorySwapMax=0
 TasksMax=64
 OOMScoreAdjust=500
 Environment=GODEBUG=multipathtcp=0

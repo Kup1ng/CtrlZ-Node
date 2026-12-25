@@ -89,6 +89,8 @@ mkhub() {
 Conflicts: time-daemon'
 	mkdeb nftables 1.0.9-1
 	mkdeb polkitd 124-2
+	# EXTRA_DEBS, when set, is a function that adds packages to the bundle or replaces some.
+	[ -z "${EXTRA_DEBS:-}" ] || "$EXTRA_DEBS"
 	printf '#!/bin/sh\necho node-%s\n' "$v" >"/tmp/fake-node-$v"
 	# NODE_REFUSES, when set, is what this build prints for check-policy before it exits 3.
 	[ -z "${NODE_REFUSES:-}" ] || printf '#!/bin/sh\nif [ "$1" = check-policy ]; then echo "%s"; exit 3; fi\necho node-%s\n' "$NODE_REFUSES" "$v" >"/tmp/fake-node-$v"
@@ -1131,6 +1133,58 @@ sc_apt_purge() {
 	echo "PASS $SCEN"
 }
 
+# locked_debs VERSION: the shape of Ubuntu's Python. The language and the embedded library each
+# need exactly their own version of the common part, and unbound needs any embedded library.
+locked_debs() {
+	mkdeb lang-lib "$1" 'Source: lang'
+	mkdeb lang-embed "$1" "Source: lang\nDepends: lang-lib (= $1)"
+}
+locked_bundle() {
+	mkdeb unbound 1.19.2-1ubuntu3.1 'Depends: lang-embed (>= 1)'
+	mkdeb resolver-lib 2 'Source: unbound (1.19.2-1ubuntu3.1)'
+	locked_debs 2
+}
+
+# The host's language is one update behind the bundle's library (a stock Ubuntu server with the
+# Python of its image and a bundle built after a Python update). Its library serves unbound as it
+# is, so the install leaves all of the language alone, says so, and still brings a library built
+# with unbound up to the bundle's version. A host that lacks the library cannot take
+# the newer one either: it is refused with apt's reason, and nothing changes.
+sc_locked_library() {
+	setup_host
+	rm -rf /tmp/debs
+	mkdir -p /tmp/debs
+	mkdeb lang 1 'Depends: lang-lib (= 1)'
+	locked_debs 1
+	mkdeb resolver-lib 1 'Source: unbound'
+	dpkg -i /tmp/debs/lang-lib_1_all.deb /tmp/debs/lang_1_all.deb /tmp/debs/resolver-lib_1_all.deb >/dev/null 2>&1 || fail 'the stand-in language did not install'
+	cp /tmp/debs/lang-embed_1_all.deb /tmp/lang-embed.deb
+	EXTRA_DEBS=locked_bundle mkhub 3
+	if run_install >/tmp/out 2>&1; then
+		cat /tmp/out
+		fail 'the install passed on a host without the library, whose language locks an older common part'
+	fi
+	grep -q 'do not resolve; nothing was changed' /tmp/out || fail "no message: $(cat /tmp/out)"
+	grep -q '^ctrlz-install: apt: .*lang-embed .*lang-lib (= 2)' /tmp/out || fail "apt's reason is not named: $(cat /tmp/out)"
+	eq "$(dpkg-query -W -f='${db:Status-Status}' unbound 2>/dev/null)" '' 'unbound after the refusal'
+	eq "$(dpkg-query -W -f='${Version}' lang-lib)" 1 'the common part after the refusal'
+	eq "$(dpkg-query -W -f='${Version}' resolver-lib)" 1 'the library of unbound after the refusal'
+	[ ! -e /etc/chrony/chrony.conf ] || fail 'the chrony.conf was written before the packages resolved'
+
+	dpkg -i /tmp/lang-embed.deb >/dev/null 2>&1 || fail 'the stand-in library did not install'
+	run_install >/tmp/out 2>&1 || {
+		cat /tmp/out
+		fail 'the install on a host one update behind the library'
+	}
+	eq "$(dpkg-query -W -f='${db:Status-Status}' unbound)" installed 'unbound'
+	eq "$(dpkg-query -W -f='${Version}' resolver-lib)" 2 'the library of unbound'
+	grep -q '^ctrlz-install: .*stay as this host has them:.* lang-lib' /tmp/out || fail "the packages left alone are not named: $(cat /tmp/out)"
+	for p in lang lang-lib lang-embed; do
+		eq "$(dpkg-query -W -f='${db:Status-Status} ${Version}' "$p")" 'installed 1' "$p of the host"
+	done
+	echo "PASS $SCEN"
+}
+
 # apt does its work and still ends in an error: unbound is configured, and only the mask
 # keeps its unit off. The failure must not undo the masks or the node's chrony.conf; the
 # run can be repeated (p4n-W5c-r6-5).
@@ -1744,6 +1798,7 @@ oversized) sc_oversized ;;
 host-quirks) sc_host_quirks ;;
 upgrade-failure) sc_upgrade_failure ;;
 newer-package) sc_newer_package ;;
+locked-library) sc_locked_library ;;
 resolver) sc_resolver ;;
 host-downloads) sc_host_downloads ;;
 unit-upgrade) sc_unit_upgrade ;;

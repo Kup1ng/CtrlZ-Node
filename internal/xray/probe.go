@@ -2,13 +2,13 @@ package xray
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/url"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -151,12 +151,28 @@ func (p SocksProber) one(ctx context.Context, socks, raw string) (time.Duration,
 		return 0, false
 	}
 	lat := time.Since(start)
-	line, err := br.ReadString('\n')
-	if err != nil && line == "" {
+	ok, got := status204(br)
+	if !got {
 		return 0, false
 	}
-	f := strings.Fields(line)
-	return lat, len(f) >= 2 && f[1] == "204"
+	return lat, ok
+}
+
+// status204 reads the status line of the answer; got is false when there is none to take. What
+// writes it is the exit, or anyone on the path behind it, so the line is held to the reader's own
+// buffer (4 KiB): a line with no end would otherwise be kept, and split, until the deadline, and
+// fill the memory of the agent, which the kernel kills last. Only the first two fields are read.
+func status204(br *bufio.Reader) (ok, got bool) {
+	line, err := br.ReadSlice('\n')
+	if errors.Is(err, bufio.ErrBufferFull) || err != nil && len(line) == 0 {
+		return false, false
+	}
+	_, rest, _ := bytes.Cut(line, []byte(" "))
+	code := bytes.TrimLeft(rest, " ")
+	if i := bytes.IndexAny(code, " \r\n"); i >= 0 {
+		code = code[:i]
+	}
+	return string(code) == "204", true
 }
 
 func readN(br *bufio.Reader, b []byte) (int, error) {
@@ -183,7 +199,9 @@ var errNoProbe = errors.New("xray: no probe")
 type health struct {
 	healthy   bool
 	seenPass  bool
-	against   int // results in a row that disagree with `healthy`
+	answered  bool // a probe has passed, ever, for this generation: a reset keeps it
+	against   int  // results in a row that disagree with `healthy`
+	misses    int  // failed results in a row, also while it was never healthy
 	smooth    float64
 	published uint32
 	pubSet    bool
@@ -195,6 +213,11 @@ const (
 )
 
 func (h *health) observe(ok bool, lat time.Duration) {
+	if ok {
+		h.misses, h.answered = 0, true
+	} else {
+		h.misses++
+	}
 	if ok && !h.seenPass {
 		h.seenPass = true
 		h.healthy, h.against = true, 0
@@ -228,4 +251,4 @@ func (h *health) observe(ok bool, lat time.Duration) {
 }
 
 // reset makes the state that of a config just applied: unhealthy, first pass pending.
-func (h *health) reset() { *h = health{} }
+func (h *health) reset() { *h = health{answered: h.answered} }

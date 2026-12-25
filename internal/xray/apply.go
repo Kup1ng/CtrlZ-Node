@@ -2,12 +2,13 @@ package xray
 
 import (
 	"context"
-	"os"
+	"slices"
 	"sort"
 	"time"
 
 	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
 
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/alert"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
 )
 
@@ -27,6 +28,10 @@ func (m *Manager) poll() time.Duration {
 
 // sleep waits d or until ctx ends, and reports whether the wait ran to its end.
 func (m *Manager) sleep(ctx context.Context, d time.Duration) bool {
+	if m.nap != nil {
+		m.nap(d)
+		return ctx.Err() == nil && !m.guardLost()
+	}
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
@@ -39,16 +44,32 @@ func (m *Manager) sleep(ctx context.Context, d time.Duration) bool {
 
 // reconcile brings the running set to the wanted one, one config at a time (7.5).
 func (m *Manager) reconcile(ctx context.Context) {
-	if !m.guardOn {
-		return // both slots are down; syncGuard starts them again and reconciles
-	}
-	if m.socketsMissing() {
-		m.refuseNoSockets()
-		return
+	if !m.guardOn || m.socketsMissing() {
+		// No slot may run, so nothing goes in. What is no longer wanted leaves all the same: its
+		// credential must not wait on disk for the guard or the count, and the slot that starts
+		// again then must not hold it.
+		m.dropUnwanted(ctx)
+		if m.guardOn {
+			m.refuseNoSockets()
+			return
+		}
+		for _, id := range m.order {
+			// A wanted config shows a state, and one of another fragment is over: a change that
+			// was taken back must not go on showing what was said of it.
+			c := m.wanted[id]
+			if s := m.status[id]; s != nil && s.hash == c.hash && s.acc == c.acc {
+				continue
+			}
+			kind := kPending
+			if r := m.running(id); r != nil && r.Hash == c.hash && accKey(r.Accepted) == c.acc {
+				kind = kApplied // it is what the slot holds, or starts with again
+			}
+			m.setStatus(id, kind, "", c.hash)
+		}
+		return // syncGuard starts the slot again
 	}
 	m.ensureActive(ctx)
 	m.fillLegacyDebts()
-	m.retestRestored(ctx)
 	// st.BaseSig is the base the running process was rendered from, kept in state.json
 	// because the slots outlive the agent: a node address that changed while the agent
 	// was down is a change of the base like any other (7.5 step 5). A signature is asked
@@ -61,104 +82,45 @@ func (m *Manager) reconcile(ctx context.Context) {
 		m.baseTried = cur
 		m.queueRebuild(rbBase, "")
 	}
-	// Removed or disabled.
-	for _, r := range append([]runRec(nil), m.st.Running...) {
-		if _, ok := m.wanted[r.ID]; !ok {
-			m.removeConfig(ctx, r.ID)
-		}
+	m.becomeRemovals()
+	// Removed or disabled, all of them in one go (removeConfigs).
+	m.removeConfigs(ctx, m.unwanted(), false)
+	// After the removals: a restore is a test by the ctl and a restart of the slot, and no
+	// removed exit waits in the list behind either.
+	if m.endDue {
+		// The third end that gave way to a removal. It only puts good fragments back: the removal may
+		// have taken the exit that ends the process, and a search with no new end would take out one that
+		// works, which the quiet hour then names. If the cause is still there, the next ends search.
+		m.endDue = false
+		m.replaceSet(ctx, func() bool { return m.putBack(ctx) })
+		m.endDue = m.gaveUp
 	}
-	// A config that only an older generation or the draining slot still carries (a rebuild
-	// that left it out, a search that took it out) goes from there too (7.5, removed or
-	// disabled): its credential must not stay for the rest of a drain.
-	for _, id := range m.onlyInOldSlots() {
-		if _, ok := m.wanted[id]; !ok && m.running(id) == nil {
-			m.removeFromOld(ctx, id)
-		}
-	}
-	for id := range m.status {
-		if _, ok := m.wanted[id]; !ok && m.running(id) == nil {
-			delete(m.status, id)
-			delete(m.st.Crashed, id)
-			m.forgive(id)
-			m.deleteGood(id)
-		}
-	}
-	for id := range m.st.Crashed {
-		if _, ok := m.wanted[id]; !ok {
-			delete(m.st.Crashed, id)
-		}
-	}
+	m.retestRestored(ctx)
+	m.forgetUnwanted()
+	m.freeOrphanHolds()
+	// Before any change is looked at: one that is held or refused must not hold the move back.
+	m.followPlaces()
 	for _, id := range m.order {
 		c := m.wanted[id]
-		if mark := m.st.Crashed[id]; mark != "" {
-			if mark == c.hash {
-				// Nothing renders a marked hash (7.5 step 4); the admin sees why.
-				// Restamped unless the status already is a verdict for this fragment under this
-				// list: the mark is by hash alone, so an edit of the list only (never tried, since
-				// nothing renders a marked hash) must not keep showing an earlier applied (XD r1-1).
-				// A pending status is the verdict owed by the binary (putBack stamps it while the good
-				// fragment waits); restamping it refused would show an edit as refused before anything
-				// judged it (XD r2-1). It is kept only while a restore verdict is owed for this
-				// config: nothing renders a marked hash, so once the debt is gone (forgiven by
-				// retestRestored, or a rebuild stamped pending on a marked hash) no path would turn
-				// it into a verdict and the admin would never be told it crashed (XD r3-1).
-				_, owed := m.st.Restore[id]
-				if s := m.status[id]; s == nil || s.hash != c.hash || s.acc != c.acc || (s.kind != kRefused && s.kind != kLastGood && !(s.kind == kPending && owed)) {
-					kind := kRefused
-					if m.running(id) != nil {
-						kind = kLastGood
-					}
-					m.setStatus(id, kind, "crashed", c.hash)
-				}
-				continue
-			}
-			delete(m.st.Crashed, id) // another fragment ends the mark
-		}
-		if m.inSearch(id) {
+		if !m.toApply(c) {
 			continue
-		}
-		if m.running(id) == nil && m.debtHolds(id, c) {
-			// The config's good fragment waits for a verdict of the binary, and the pass that
-			// asked has just been told there is none. The wanted fragment is the one that
-			// stopped the start, so it does not go in ahead of the good one: with a ctl that
-			// comes back in the middle of this pass it would be tested and run first, and the
-			// next pass would drop the debt as "put back by another path". A pass that finds
-			// the ctl working restores the good fragment before this loop is reached
-			// (retestRestored). An edit is not held: nothing has judged it.
-			continue
-		}
-		if r := m.running(id); r != nil && r.Hash == c.hash {
-			if accKey(r.Accepted) != c.acc && !m.acceptNewList(r, c) {
-				// The admin changed the accepted list of the fragment that runs, and the
-				// list no longer makes it valid: it is judged like an edit, and the running
-				// generation stays as last_good (B5 r3-3).
-				if !m.waitsForAdmin(c) {
-					m.between(ctx)
-					m.applyOne(ctx, c)
-				}
-				continue
-			}
-			// The location and the priority are not part of the fragment, so an edit of either
-			// leaves the hash alone: the running record, the list dns reads, the heartbeat and
-			// the good file must follow the wanted config or the old location keeps serving it.
-			if r.Location != c.Location || r.Priority != c.Priority {
-				r.Location, r.Priority = c.Location, c.Priority
-				if g, ok := m.readGood(id); ok && g.Hash == r.Hash {
-					m.writeGood(*r)
-				}
-			}
-			if s := m.status[id]; s == nil || s.hash != c.hash || s.acc != c.acc || s.kind != kApplied {
-				m.setStatus(id, kApplied, "", c.hash)
-			}
-			continue
-		}
-		if m.waitsForAdmin(c) {
-			continue // refused for this very fragment: waits for the admin
 		}
 		if m.guardLost() {
 			return
 		}
+		// What the look below sees can change what is true of this very config: a third end
+		// puts its good fragment back or leaves it owed, a search takes it out. So the config
+		// is looked at again, and nothing is added on what held before: a held change would go
+		// in with no running exit to answer against, and stay.
 		m.between(ctx)
+		if m.removalWaits() {
+			// Config has put a token in wake, so the next step comes at once and does the
+			// removals first. What is in already is skipped there, so each pass gets further.
+			break
+		}
+		if !m.toApply(c) {
+			continue
+		}
 		m.applyOne(ctx, c)
 		if _, owed := m.st.Restore[id]; owed && m.running(id) != nil {
 			// An edit that runs takes the place of the good fragment the debt was for.
@@ -167,6 +129,137 @@ func (m *Manager) reconcile(ctx context.Context) {
 	}
 	_ = m.saveState()
 	m.runRebuild(ctx)
+}
+
+// toApply reports whether this pass has to apply the wanted fragment of a config. Where it has
+// not, it leaves the config showing what holds. The answer lasts only until the next look at the
+// process (between).
+func (m *Manager) toApply(c *cfgRec) bool {
+	id := c.hex
+	// Another fragment is wanted over an exit that may have no good file yet (added within the
+	// last quiet hour). It has answered, so it is written down before anything can take it out:
+	// a failed start and the search then find it also after a restart of the agent, when no
+	// probe has passed yet, and the edit still needs its answer (7.5).
+	if r := m.running(id); r != nil && r.Hash != c.hash && m.answered(id) {
+		if _, ok := m.readGood(id); !ok {
+			m.keepUntried(*r)
+		}
+	}
+	if mark := m.st.Crashed[id]; mark != "" {
+		if mark == c.hash {
+			// Nothing renders a marked hash (7.5 step 4); the admin sees why.
+			// Restamped unless the status already is a verdict for this fragment under this
+			// list: the mark is by hash alone, so an edit of the list only (never tried, since
+			// nothing renders a marked hash) must not keep showing an earlier applied (XD r1-1).
+			// A pending status is the verdict owed by the binary (putBack stamps it while the good
+			// fragment waits); restamping it refused would show an edit as refused before anything
+			// judged it (XD r2-1). It is kept only while a restore verdict is owed for this
+			// config: nothing renders a marked hash, so once the debt is gone (forgiven by
+			// retestRestored, or a rebuild stamped pending on a marked hash) no path would turn
+			// it into a verdict and the admin would never be told it crashed (XD r3-1).
+			_, owed := m.st.Restore[id]
+			if s := m.status[id]; s == nil || s.hash != c.hash || s.acc != c.acc || (s.kind != kRefused && s.kind != kLastGood && !(s.kind == kPending && owed)) {
+				kind := kRefused
+				if m.running(id) != nil {
+					kind = kLastGood
+				}
+				m.setStatus(id, kind, "crashed", c.hash)
+			}
+			return false
+		}
+		delete(m.st.Crashed, id) // another fragment ends the mark
+		// And the word about the marked one: were that one wanted again before this one could
+		// go in, the old refusal would hold it out as if it had never been lifted.
+		if s := m.status[id]; s != nil && s.hash != c.hash {
+			m.showStatus(id, kPending, "", c.hash)
+		}
+	}
+	if m.inSearch(id) {
+		// Also one that was disabled and enabled again while the search holds it: the disable
+		// took its status, and a wanted config always shows one (7.5).
+		if m.status[id] == nil {
+			m.showStatus(id, kRefused, "crash_suspect", c.hash)
+		}
+		return false
+	}
+	// A held change always says why it is not in: a path that took the exit from under it,
+	// or restored it, or took the status away, leaves nothing else that would.
+	m.showHeld(c)
+	if m.running(id) == nil && m.goodFirst(c) {
+		// The config's good fragment waits for a verdict of the binary, and the pass that
+		// asked has just been told there is none. Neither the fragment that stopped the
+		// start nor a held change goes in ahead of it: with a ctl that comes back in the
+		// middle of this pass it would be tested and run first, and the next pass would
+		// drop the debt as "put back by another path". A pass that finds the ctl working
+		// restores the good fragment before this is reached (retestRestored). Another
+		// edit does not wait for the ctl, since nothing has judged it, but it does wait
+		// while the slot's file cannot be written; until then it shows as pending.
+		if s := m.status[id]; s == nil || s.hash != c.hash || s.acc != c.acc {
+			m.setStatus(id, kPending, "", c.hash)
+		}
+		return false
+	}
+	if r := m.running(id); r != nil && r.Hash == c.hash {
+		if accKey(r.Accepted) != c.acc && !m.acceptNewList(r, c) {
+			// The admin changed the accepted list of the fragment that runs, and the
+			// list no longer makes it valid: it is judged like an edit, and the running
+			// generation stays as last_good (B5 r3-3).
+			return !m.waitsForAdmin(c)
+		}
+		if s := m.status[id]; s == nil || s.hash != c.hash || s.acc != c.acc || s.kind != kApplied {
+			m.setStatus(id, kApplied, "", c.hash)
+		}
+		return false
+	}
+	if m.waitsForAdmin(c) {
+		// Refused for this very fragment (waits for the admin), or held until its next try.
+		// retryAt is one timer: every pass names the later ones again.
+		if h := m.held(c); h != nil {
+			if !h.onDeath {
+				m.retryBy(h.until)
+			}
+		} else if s := m.status[id]; s != nil && !s.retryAt.IsZero() {
+			m.retryBy(s.retryAt)
+		}
+		return false
+	}
+	if m.hostFault() == "" {
+		return true
+	}
+	// Nothing goes in while the node is not well. The view says why (waiting); a config that is
+	// new here still needs an entry to say it on.
+	if m.status[id] == nil {
+		m.setStatus(id, kPending, "", c.hash)
+	}
+	return false
+}
+
+// followPlaces gives every running generation the location and the priority of its wanted
+// config, whatever fragment it runs. Neither is part of the fragment, so a change of either
+// takes effect also while an edit of the fragment is held, refused or waiting for a rebuild:
+// the running record, the list dns reads, the heartbeat and the good file follow, or the old
+// location keeps serving the exit and the new one stays empty.
+func (m *Manager) followPlaces() {
+	moved := false
+	for i := range m.st.Running {
+		r := &m.st.Running[i]
+		c := m.wanted[r.ID]
+		if c == nil || r.Location == c.Location && r.Priority == c.Priority {
+			continue
+		}
+		r.Location, r.Priority = c.Location, c.Priority
+		moved = true
+		// Also when the good file holds an older fragment than the one that runs: a restore of
+		// it must not put the exit back where it was.
+		if g, ok := m.readGood(r.ID); ok {
+			g.Location, g.Priority = c.Location, c.Priority
+			m.saveGood(r.ID, g)
+		}
+	}
+	if moved {
+		_ = m.saveState()
+		m.publish()
+	}
 }
 
 // ensureActive starts the active slot from its file when it is not up (7.5 end).
@@ -185,8 +278,12 @@ func (m *Manager) retryDelay() time.Duration { return 10 * m.t.Tick }
 
 // waitsForAdmin is a refusal that stays until the fragment changes: the config's
 // status is for this very fragment and says refused or last_good, unless it was
-// marked to be tried again (rbFail).
+// marked to be tried again (rbFail). A change that is held (an exit that did not
+// answer) waits for its next try only.
 func (m *Manager) waitsForAdmin(c *cfgRec) bool {
+	if h := m.held(c); h != nil {
+		return h.onDeath || m.opt.Now().Before(h.until)
+	}
 	s := m.status[c.hex]
 	if s == nil || s.hash != c.hash || s.acc != c.acc || (s.kind != kRefused && s.kind != kLastGood) {
 		return false
@@ -206,6 +303,7 @@ func (m *Manager) between(ctx context.Context) {
 	m.expireRetired(ctx, now)
 	m.superviseDrain(ctx, now)
 	m.hangCheck(ctx, now)
+	m.settleLeaving(ctx)
 }
 
 // ensureActive starts the active slot from its file when it is not up (7.5 end).
@@ -226,13 +324,26 @@ func (m *Manager) ensureActive(ctx context.Context) {
 	if m.st.Version != m.version {
 		m.st.Version = m.version
 	}
-	if err := m.writeSlotFiles(m.st.Slot, m.version, m.st.Running); err != nil {
+	if m.writeActive() != nil {
+		// An older file holds all of the running set and maybe more, which is on record and is
+		// called out again: better than a node with no exit at all.
 		m.retryIn(m.retryDelay())
-		return
+		if _, err := m.files.read(m.opt.Layout.SlotJSON(m.st.Slot)); err != nil {
+			return
+		}
 	}
+	before, berr := m.opt.Units.Status(ctx, m.st.Slot)
 	if m.opt.Units.Start(ctx, m.st.Slot) != nil {
 		m.retryIn(m.retryDelay())
 		return
+	}
+	// A start of a unit that is up does nothing, and the slot can be up with slotUp false (not
+	// adopted while the count failed, a refused stop). Only a new process has read the file
+	// written just now; for one that may be older, what was owed stays owed and the base it was
+	// rendered from stays on record.
+	fresh := berr == nil && (!before.Active || before.AutoRestart)
+	if fresh {
+		m.startedFresh()
 	}
 	if m.guardLost() {
 		// The guard went off between the check and the start: the watcher's stop came
@@ -240,7 +351,9 @@ func (m *Manager) ensureActive(ctx context.Context) {
 		m.stopSlots(ctx)
 		return
 	}
-	m.st.BaseSig = m.baseSignature()
+	if fresh && !m.st.Stale {
+		m.st.BaseSig = m.baseSignature()
+	}
 	m.rewatch(ctx)
 	m.afterRestart()
 	m.slotUp = m.waitUp(ctx, m.st.Slot, m.t.StartWait)
@@ -251,13 +364,52 @@ func (m *Manager) writeSlotFiles(slot, version string, running []runRec) error {
 	if err != nil {
 		return err
 	}
-	if err := writeFile(m.opt.Layout.SlotJSON(slot), cfg, 0o640); err != nil {
+	// The configuration last: its rename is what commits a change of the set.
+	if err := m.files.write(m.opt.Layout.SlotVersion(slot), []byte(version+"\n"), 0o644); err != nil {
 		return err
 	}
-	return writeFile(m.opt.Layout.SlotVersion(slot), []byte(version+"\n"), 0o644)
+	return m.files.write(m.opt.Layout.SlotJSON(slot), cfg, 0o640)
 }
 
-func (m *Manager) writeActive() error { return m.writeSlotFiles(m.st.Slot, m.version, m.st.Running) }
+// slotFileText is the detail of xray_slot_file_failed.
+const slotFileText = "the file of the active Xray slot could not be written; the older file may still name a removed exit, so it is written again until that works"
+
+// writeActive writes the file the active slot starts from. A write that fails leaves an
+// older file there that may still name a removed exit, which a restart of Xray would bring
+// back, so it is remembered (persisted.Stale) until a write works.
+func (m *Manager) writeActive() error {
+	err := m.writeSlotFiles(m.st.Slot, m.version, m.st.Running)
+	switch {
+	case err != nil:
+		if !m.st.Stale {
+			m.opt.Alert.Alert(alert.Alert{Code: "xray_slot_file_failed", Detail: slotFileText})
+		}
+		m.st.Stale, m.gated = true, true
+	case m.st.Stale:
+		m.st.Stale = false
+		m.takeOutAgain()
+	}
+	return err
+}
+
+// rewriteStale writes what a failed write left behind (the active slot's file, state.json and
+// wanted.json) and takes up what waited for the node once it is well again.
+func (m *Manager) rewriteStale() {
+	m.gated = m.gated || m.hostFault() != "" // also a fault that state.json brought from before
+	if m.st.Stale && m.version != "" {
+		_ = m.writeActive()
+	}
+	if m.stateBad {
+		_ = m.saveState()
+	}
+	if m.wantedBad && m.cur != nil {
+		m.saveWanted(m.cur.configs)
+	}
+	if m.gated && m.hostFault() == "" {
+		m.gated = false
+		m.queueReconcile()
+	}
+}
 
 // waitUp waits until the slot answers a SOCKS greeting on `direct`.
 func (m *Manager) waitUp(ctx context.Context, slot string, d time.Duration) bool {
@@ -284,6 +436,7 @@ func (m *Manager) rewatch(ctx context.Context) {
 // afterRestart: a process that comes up from its file holds the running set and
 // nothing else, with no health yet. Every config is probed at once (6.4).
 func (m *Manager) afterRestart() {
+	m.silentAdds = 0
 	now := m.opt.Now()
 	for _, r := range m.st.Running {
 		h := m.hl[r.ID]
@@ -310,11 +463,20 @@ func (m *Manager) applyOne(ctx context.Context, c *cfgRec) {
 		return
 	}
 	stateful := tbl.Stateful(c.Fragment)
-	if old != nil && (stateful || old.Stateful) || m.rb != nil {
+	if old != nil && (stateful || old.Stateful) || m.rb != nil || m.leavingStateful(c.hex) {
 		// The change of a stateful config, and any change while a rebuild is queued,
-		// goes through the idle slot (step 5).
-		m.setStatus(c.hex, kPending, "", c.hash)
+		// goes through the idle slot (step 5). So does a config whose removed stateful
+		// generation is still in the process: a second device with its key must not join it.
+		// A change that is tried again keeps the reason it shows until there is a verdict.
+		retry := m.held(c) != nil
+		if !retry && !m.saysAPISilent(c) {
+			m.setStatus(c.hex, kPending, "", c.hash)
+		}
+		// A held change needs an answer of its own, so it is tried alone first also while
+		// the generation in use is down.
+		probeFirst := retry && (m.rb == nil || m.rb.probeFirst)
 		m.queueRebuild(rbAdd, "")
+		m.rb.probeFirst = probeFirst
 		return
 	}
 	port := m.freePort()
@@ -342,6 +504,29 @@ func (m *Manager) applyOne(ctx context.Context, c *cfgRec) {
 	m.liveAdd(ctx, c, rec, old)
 }
 
+// apiSilentText is what a config shows while the node replaces a process whose API is dead.
+const apiSilentText = "not applied yet: the API of the running Xray does not answer; the node starts a new process and tries again"
+
+func (m *Manager) saysAPISilent(c *cfgRec) bool {
+	s := m.status[c.hex]
+	return s != nil && s.kind == kPending && s.err == apiSilentText && s.hash == c.hash && s.acc == c.acc
+}
+
+// apiDidNotAnswer counts the adds in a row that the active slot's API did not answer. One says
+// nothing, but a process whose API stays dead while its SOCKS side still answers passes every
+// greeting and takes no change at all, so after a few a fresh process is asked for, with no
+// refusal: nothing has judged the fragment (7.5 step 5).
+func (m *Manager) apiDidNotAnswer(c *cfgRec) {
+	if m.silentAdds++; m.silentAdds < stallsToVerdict {
+		return
+	}
+	m.queueRebuild(rbAPI, "")
+	// A held change keeps its status: a new one would end the hold.
+	if m.held(c) == nil {
+		m.setStatus(c.hex, kPending, apiSilentText, c.hash)
+	}
+}
+
 // pendingAgain leaves a config that has no state yet pending and asks the loop to
 // try it again soon.
 func (m *Manager) pendingAgain(c *cfgRec) {
@@ -361,6 +546,13 @@ func (m *Manager) refuse(c *cfgRec, old *runRec, text string) {
 
 func (m *Manager) freePort() int {
 	used := map[int]bool{}
+	// Xray sets SO_REUSEPORT on every listener: a port whose old inbound may still be open would
+	// bind a second time and the kernel would share the new exit's users with the old one.
+	for _, l := range m.st.Leaving {
+		if l.Slot == m.st.Slot {
+			used[l.Port] = true
+		}
+	}
 	for _, r := range m.st.Running {
 		used[r.Port] = true
 	}
@@ -388,6 +580,7 @@ func processEnded(before, after UnitStatus) bool {
 // require that the same process runs on after TrialWait.
 func (m *Manager) liveAdd(ctx context.Context, c *cfgRec, rec runRec, old *runRec) {
 	slot, ver := m.st.Slot, m.version
+	held := m.held(c) != nil
 	st, err := m.opt.Units.Status(ctx, slot)
 	if err != nil {
 		m.pendingAgain(c)
@@ -397,12 +590,17 @@ func (m *Manager) liveAdd(ctx context.Context, c *cfgRec, rec runRec, old *runRe
 	// lives: a start that finds the slot in auto-restart, or a new pid that supervise has
 	// not taken in yet, would take that end as this config's own and lose the real one
 	// (7.5 step 4; B5 r2-4). The config stays pending and supervise attributes the end.
-	if !st.Active || st.AutoRestart || st.PID == 0 || !m.watch.known || st.PID != m.watch.pid || st.Restarts != m.watch.restarts || m.death != nil || !m.slotUp {
+	if !st.Active || st.Stopping || st.AutoRestart || st.PID == 0 || !m.watch.known || st.PID != m.watch.pid || st.Restarts != m.watch.restarts || m.death != nil || !m.slotUp {
 		m.pendingAgain(c)
 		return
 	}
 	m.st.Trial = &trialRec{Rec: rec, Boot: m.opt.BootID(), PID: st.PID}
-	_ = m.saveState()
+	if m.saveState() != nil {
+		// A trial on no record could not be told from an end of its own after a restart.
+		m.st.Trial = nil
+		m.pendingAgain(c)
+		return
+	}
 	ado, adr, adi, err := addCalls(m.base(slot), rec)
 	if err == nil {
 		err = m.ctlDo(ctx, ver, slot, sock.OpAddOut, nil, ado)
@@ -431,12 +629,15 @@ func (m *Manager) liveAdd(ctx context.Context, c *cfgRec, rec runRec, old *runRe
 		}
 		// An API error while the process runs: undo what went in, keep the config out
 		// until it changes, and rebuild (step 5).
-		m.removeHandlers(ctx, slot, ver, rec)
+		m.discard(ctx, slot, ver, rec)
 		m.st.Trial = nil
-		if !binaryRefused(err) {
-			// ctl.sock did not answer: that says nothing about this fragment.
+		if !binaryRefused(err) || apiUnanswered(err) {
+			// ctl.sock or the slot's API did not answer: that says nothing about this fragment.
 			_ = m.saveState()
 			m.pendingAgain(c)
+			if apiUnanswered(err) {
+				m.apiDidNotAnswer(c)
+			}
 			return
 		}
 		m.refuse(c, old, errText(err, c.Fragment))
@@ -444,6 +645,7 @@ func (m *Manager) liveAdd(ctx context.Context, c *cfgRec, rec runRec, old *runRe
 		_ = m.saveState()
 		return
 	}
+	m.silentAdds = 0
 	lat, ok := m.opt.Prober.Probe(ctx, socksAddr(slot, rec.Port), m.probeURLs())
 	if !m.sleep(ctx, m.t.TrialWait) {
 		if ctx.Err() == nil {
@@ -457,7 +659,7 @@ func (m *Manager) liveAdd(ctx context.Context, c *cfgRec, rec runRec, old *runRe
 		return
 	}
 	if serr != nil {
-		m.removeHandlers(ctx, slot, ver, rec)
+		m.discard(ctx, slot, ver, rec)
 		m.st.Trial = nil
 		_ = m.saveState()
 		m.pendingAgain(c)
@@ -467,16 +669,48 @@ func (m *Manager) liveAdd(ctx context.Context, c *cfgRec, rec runRec, old *runRe
 		m.trialCrashed(ctx, c, rec, old)
 		return
 	}
+	// A generation that is not known to be down is only replaced by one that answers, and a
+	// held change only by its own answer in any case (mustAnswer).
+	protect := old != nil && old.Hash != rec.Hash && (held || !m.knownDown(c.hex))
+	if protect && !ok {
+		// Once more, after the trial's wait: one lost probe must not cost the change its turn.
+		lat, ok = m.opt.Prober.Probe(ctx, socksAddr(slot, rec.Port), m.probeURLs())
+		after, serr = m.opt.Units.Status(ctx, slot)
+		if m.guardLost() {
+			m.endTrial()
+			return
+		}
+		if serr == nil && processEnded(st, after) {
+			m.trialCrashed(ctx, c, rec, old) // still the trial: it ended under this probe
+			return
+		}
+	}
+	if protect && !ok {
+		m.discard(ctx, slot, ver, rec)
+		m.st.Trial = nil
+		m.hold(c, kLastGood, notAnsweringText)
+		_ = m.saveState()
+		return
+	}
 	// Passed: the slot's file is rewritten with the running set, so that a restart of
-	// Xray comes up with it (step 3).
+	// Xray comes up with it (step 3), and only then does the new generation count as running.
+	runs, retired := slices.Clone(m.st.Running), slices.Clone(m.st.Retired)
 	if old != nil {
 		m.st.Retired = append(m.st.Retired, retiredRec{Rec: *old, Until: m.opt.Now().Add(m.t.Drain).UnixNano()})
 		m.dropRunning(c.hex)
 	}
 	m.st.Running = append(m.st.Running, rec)
+	if m.writeActive() != nil {
+		// The new generation goes out again, the old one stays and the change waits.
+		m.st.Running, m.st.Retired = runs, retired
+		m.discard(ctx, slot, ver, rec)
+		m.st.Trial = nil
+		_ = m.saveState()
+		m.pendingAgain(c)
+		return
+	}
 	m.st.Gens[c.hex] = rec.Gen
 	m.st.Trial = nil
-	_ = m.writeActive()
 	h := &health{}
 	h.observe(ok, lat)
 	m.hl[c.hex] = h
@@ -484,6 +718,24 @@ func (m *Manager) liveAdd(ctx context.Context, c *cfgRec, rec runRec, old *runRe
 	m.setStatus(c.hex, kApplied, "", c.hash)
 	_ = m.saveState()
 	m.publish()
+}
+
+// discard takes out a generation that was added and is not kept, as for any failed add.
+// Of a stateful one only the rule and the inbound can go: `rmo` would drop the only handle
+// on its device or session, which stays up with its key. Its record stays, so that the next
+// try goes through the idle slot and a removal of the config replaces the process. While its
+// record stays, its tags and port stay reserved, so the next try takes others.
+func (m *Manager) discard(ctx context.Context, slot, version string, rec runRec) {
+	m.noteUnused(slot, rec)
+	m.tieLeaving(ctx)
+	_ = m.saveState()
+	m.takeOut(ctx, slot, version, rec.ID, rec.Gen)
+	// While a record names these tags no generation may get them again: the calls for the
+	// record would take the next one out of Xray while it serves. It stays when a call did
+	// not get through, for a stateful one, and while the slot file cannot be written.
+	if m.findLeaving(slot, rec.ID, rec.Gen) >= 0 {
+		m.st.Gens[rec.ID] = rec.Gen
+	}
 }
 
 // endTrial drops a trial that a stopped slot cut short.
@@ -527,78 +779,221 @@ func (m *Manager) settleRestart(ctx context.Context) {
 }
 
 // removeHandlers takes one generation out of a slot, rule first so no new
-// connection is routed to it, then the inbound, then the outbounds. A refusal by the
-// binary is not an error here: the tag may already be gone, and `rmo` of an unknown tag
-// exits 0 while `rmi` exits 1 (B0 E05). A call that did not get through at all
-// (ctl.sock down, a timeout) is different: the handler, and the credential in it, may
-// still be live, so it is reported and a caller that is removing a config on purpose
-// asks for the rebuild that leaves it behind (7.5 step 5, "an API error").
-func (m *Manager) removeHandlers(ctx context.Context, slot, version string, r runRec) (notReached bool) {
+// connection is routed to it, then the inbound, then the outbounds. A tag that is not there
+// is done: `rmrules` and `rmo` of an unknown tag exit 0, and `rmi` exits 1 with its own words
+// (B0 E05). Every other failure (ctl.sock down, a timeout, the slot's API not answering,
+// which exits 1 too) leaves the handler, and the credential in it, possibly live, so it is
+// reported and a caller that is removing a config on purpose asks for the rebuild that
+// leaves it behind (7.5 step 5, "an API error"). silent is a call with no answer at all.
+func (m *Manager) removeHandlers(ctx context.Context, slot, version string, r runRec) (notReached, silent bool) {
 	rule, in, outs := removeTags(r)
-	note := func(err error) {
-		if err != nil && !binaryRefused(err) {
+	// A call with no answer ends them: each further one would hold the loop as long for nothing.
+	call := func(op string, tags []string) (answered bool) {
+		err := m.ctlDo(ctx, version, slot, op, tags, nil)
+		if !removalDone(op, err) {
 			notReached = true
+			silent = !binaryRefused(err) || apiUnanswered(err)
 		}
+		return !silent
 	}
-	note(m.ctlDo(ctx, version, slot, sock.OpRmRules, []string{rule}, nil))
-	note(m.ctlDo(ctx, version, slot, sock.OpRmIn, []string{in}, nil))
+	if !call(sock.OpRmRules, []string{rule}) || !call(sock.OpRmIn, []string{in}) {
+		return notReached, silent
+	}
 	for len(outs) > 0 {
 		n := min(len(outs), sock.MaxCtlTags)
-		note(m.ctlDo(ctx, version, slot, sock.OpRmOut, outs[:n], nil))
+		if !call(sock.OpRmOut, outs[:n]) {
+			break
+		}
 		outs = outs[n:]
 	}
-	return notReached
+	return notReached, silent
 }
 
-// removeConfig is "Removed or disabled" of 7.5: at once every file that holds it is
-// rewritten without it, its good file and mark are deleted, its address leaves the
-// list and its handlers are removed from the active slot and from a draining one.
-// A stateful config is removed by the rebuild instead.
-func (m *Manager) removeConfig(ctx context.Context, id string) { m.removeConfigKeeping(ctx, id, false) }
+// removeConfig is "Removed or disabled" of 7.5 for one config.
+func (m *Manager) removeConfig(ctx context.Context, id string) {
+	m.removeConfigs(ctx, []string{id}, false)
+}
 
-// removeConfigKeeping is removeConfig that can leave the good file, for a removal that
-// judged nothing about the fragment (an agent with no table for the release, B5 r2-7).
-func (m *Manager) removeConfigKeeping(ctx context.Context, id string, keepGood bool) {
+// removeConfigs is "Removed or disabled" of 7.5: at once every file that holds a config is
+// rewritten without it, its good file and mark are deleted, its address leaves the list and
+// its handlers are removed from the active slot and from a draining one. A stateful config is
+// removed by the rebuild instead. keepGood leaves the good files, for a removal that judged
+// nothing about the fragments (an agent with no table for the release, B5 r2-7).
+//
+// Everything that needs no call to Xray is done first, for all of them: a process that answers
+// nothing holds each call for 5 s, and no removal may wait behind another's (a leaked set of
+// credentials disabled at once must be out of the list at once).
+func (m *Manager) removeConfigs(ctx context.Context, ids []string, keepGood bool) {
+	var active []runRec // the removed generations that run
+	var seen []string
+	var old oldHold
+	for _, id := range ids {
+		if slices.Contains(seen, id) {
+			continue
+		}
+		seen = append(seen, id)
+		if rec, ran := m.offRecord(id, keepGood); ran {
+			active = append(active, rec)
+		}
+	}
+	if len(seen) == 0 {
+		return
+	}
+	if len(active) > 0 {
+		_ = m.writeActive()
+	}
+	// The older generations and the draining slot leave state first, so draining[] does not name
+	// them either.
+	for _, id := range seen {
+		m.takeOutOfOld(id, &old)
+	}
+	for _, rec := range active {
+		m.noteLeaving(m.st.Slot, rec)
+	}
+	_ = m.saveState()
+	// The address leaves the list before the handlers go (7.5): until dns has the new list it
+	// would still route to a listener that is closing, and step() publishes only after the whole
+	// reconcile.
+	m.publish()
+	m.tieLeaving(ctx)
+	// The rule and inbound of a stateful one go too, so that its route and its port are gone even
+	// while the rebuild that ends its device has not come through. The first call with no answer
+	// ends the calls for the slot; settleLeaving and the rebuild finish the rest.
+	mute, stateful, undone := false, false, false
+	for _, rec := range active {
+		done := false
+		if !mute {
+			done, mute = m.takeOut(ctx, m.st.Slot, m.version, rec.ID, rec.Gen)
+		}
+		if rec.Stateful {
+			stateful = true
+		} else if !done {
+			undone = true
+		}
+	}
+	if stateful {
+		m.queueRebuild(rbRemove, "")
+	}
+	if undone {
+		// The handler may still be live with its credential: a rebuild leaves it behind.
+		m.queueRebuild(rbAPI, "")
+	}
+	m.finishOld(ctx, old, mute)
+	for _, id := range seen {
+		m.forgetGen(id)
+	}
+	_ = m.saveState()
+}
+
+// offRecord takes a removed config out of the running set and out of everything that is kept
+// about a running one, and reports the generation that ran.
+func (m *Manager) offRecord(id string, keepGood bool) (runRec, bool) {
 	r := m.running(id)
 	if r == nil {
-		return
+		return runRec{}, false
 	}
 	rec := *r
 	m.dropRunning(id)
-	delete(m.st.Gens, id)
 	delete(m.st.Crashed, id)
 	delete(m.status, id)
+	delete(m.holds, id)
 	delete(m.hl, id)
 	delete(m.nextPr, id)
 	m.forgive(id)
 	if !keepGood {
 		m.deleteGood(id)
 	}
-	if rec.Stateful {
-		// `rmo` would leave its device or session up (finding 4); the rebuild leaves it
-		// behind with the old slot. A wireguard device must not outlive the switch.
-		if hasWireguard(rec.Frag) {
-			m.hadWG = true
+	// `rmo` would leave a stateful one's device or session up (finding 4); the rebuild
+	// leaves it behind with the old slot. A wireguard device must not outlive the switch.
+	if rec.Stateful && hasWireguard(rec.Frag) {
+		m.hadWG = true
+	}
+	return rec, true
+}
+
+// unwanted are the configs that are to be removed: what runs and is not wanted, and what only
+// an older generation or the draining slot still carries (a rebuild that left it out, a search
+// that took it out), whose credential must not stay for the rest of a drain (7.5, removed or
+// disabled).
+func (m *Manager) unwanted() []string {
+	var ids []string
+	for _, r := range m.st.Running {
+		if _, ok := m.wanted[r.ID]; !ok {
+			ids = append(ids, r.ID)
 		}
-		_ = m.writeActive()
-		_ = m.saveState()
-		m.publish()
-		m.queueRebuild(rbRemove, "")
-		return
 	}
-	_ = m.writeActive()
-	// The address leaves the list before the handlers go (7.5): the ctl calls below take time, and until dns
-	// has the new list it would still route to a listener that is closing. step() publishes only after the
-	// whole reconcile, so the list named the removed config for a while after its port was closed.
-	// The older generations and the draining slot leave state first, so draining[] does not name them either.
-	old := m.takeOutOfOld(id)
-	m.publish()
-	if m.removeHandlers(ctx, m.st.Slot, m.version, rec) {
-		// The handler may still be live with its credential: a rebuild leaves it behind.
-		m.queueRebuild(rbAPI, "")
+	for _, id := range m.onlyInOldSlots() {
+		if _, ok := m.wanted[id]; !ok && m.running(id) == nil {
+			ids = append(ids, id)
+		}
 	}
-	m.finishOld(ctx, old)
+	return ids
+}
+
+// dropUnwanted is "removed or disabled" while no slot may run (the guard is off, or the socket
+// count is missing): the record and the files, with no call to Xray. The next start is from a
+// file without them. A slot that could not be stopped, or that waits for its first count, may
+// still hold one, so each is noted as leaving and is called out when calls may be made again.
+func (m *Manager) dropUnwanted(ctx context.Context) {
+	if ids := m.unwanted(); len(ids) > 0 {
+		var active []runRec
+		for _, id := range ids {
+			if rec, ran := m.offRecord(id, false); ran {
+				active = append(active, rec)
+			}
+		}
+		if len(active) > 0 && m.version != "" {
+			_ = m.writeActive() // one that fails is written again (rewriteStale)
+		}
+		var old oldHold
+		for _, id := range ids {
+			m.takeOutOfOld(id, &old)
+		}
+		for _, rec := range active {
+			m.noteLeaving(m.st.Slot, rec)
+		}
+		m.tieLeaving(ctx)
+		if len(old.drain) > 0 || old.stateful {
+			m.endDrain(ctx) // a stop, and the file with the credential goes
+		}
+		for _, id := range ids {
+			m.forgetGen(id)
+		}
+		m.publish() // the addresses leave the list here, as for any removal
+	}
+	m.forgetUnwanted()
 	_ = m.saveState()
+}
+
+// forgetUnwanted drops what is kept about configs that are no longer wanted and do not run.
+func (m *Manager) forgetUnwanted() {
+	for id := range m.status {
+		if _, ok := m.wanted[id]; !ok && m.running(id) == nil {
+			delete(m.status, id)
+			delete(m.st.Crashed, id)
+			m.forgive(id)
+			m.deleteGood(id)
+		}
+	}
+	for id := range m.st.Crashed {
+		if _, ok := m.wanted[id]; !ok {
+			delete(m.st.Crashed, id)
+		}
+	}
+	m.sweepGood()
+	// A removal, or an edit of the fragment or of its list, ends the hold. An edit that goes
+	// back to the held fragment later is a new one, and tried at once.
+	for id, h := range m.holds {
+		if c := m.wanted[id]; c == nil || c.hash != h.hash || c.acc != h.acc {
+			delete(m.holds, id)
+			// What the hold said of its fragment is no verdict on it. Left standing, as when
+			// the new edit cannot be looked at yet, it would pass for one when the fragment is
+			// sent again, which then would wait for the admin and never be tried.
+			if s := m.status[id]; c != nil && s != nil && s.hash == h.hash && s.acc == h.acc {
+				m.showStatus(id, kPending, "", c.hash)
+			}
+		}
+	}
 }
 
 // onlyInOldSlots are the ids that an older generation or the draining slot carries.
@@ -631,14 +1026,16 @@ type oldHold struct {
 }
 
 // takeOutOfOld removes a config from the older generations and the draining slot in state
-// only, so that the next publish() no longer names its address in draining[]. The handlers
-// are removed afterwards by finishOld (7.5: the address leaves the list first, from every
-// slot, then the handlers go).
-func (m *Manager) takeOutOfOld(id string) (h oldHold) {
+// only, so that the next publish() no longer names its address in draining[], and adds what it
+// detached to h. The handlers are removed afterwards by finishOld (7.5: the address leaves the list first, from every
+// slot, then the handlers go). Each one is noted as leaving as it is taken off its list, so
+// that no save of the state names it nowhere while its handlers are still there.
+func (m *Manager) takeOutOfOld(id string, h *oldHold) {
 	keep := m.st.Retired[:0]
 	for _, rt := range m.st.Retired {
 		if rt.Rec.ID == id {
 			h.gens = append(h.gens, rt.Rec)
+			m.noteLeaving(m.st.Slot, rt.Rec)
 			continue
 		}
 		keep = append(keep, rt)
@@ -648,6 +1045,9 @@ func (m *Manager) takeOutOfOld(id string) (h oldHold) {
 		keepD := d.Running[:0]
 		for _, dr := range d.Running {
 			if dr.ID == id {
+				// Also the stateful copy, which no call takes out: were the stop of its slot to
+				// fail, the record is what says that the process still holds it.
+				m.noteLeaving(d.Slot, dr)
 				if dr.Stateful {
 					h.stateful = true
 				} else {
@@ -659,39 +1059,30 @@ func (m *Manager) takeOutOfOld(id string) (h oldHold) {
 		}
 		d.Running = keepD
 	}
-	return h
 }
 
-// finishOld removes the handlers takeOutOfOld detached. A stateful config cannot be taken
-// out of a live process (`rmo` leaves its device or session up), so the draining slot that
-// holds it ends at once, as the removal of a stateful config does (7.5 step 5).
-func (m *Manager) finishOld(ctx context.Context, h oldHold) {
-	for _, rec := range h.gens {
-		m.removeHandlers(ctx, m.st.Slot, m.version, rec)
-	}
+// finishOld removes the handlers takeOutOfOld detached; mute says that the active slot's API
+// has just left a call unanswered, so its records wait for settleLeaving. A stateful config
+// cannot be taken out of a live process (`rmo` leaves its device or session up), so the
+// draining slot that holds it ends at once, as the removal of a stateful config does (7.5
+// step 5).
+func (m *Manager) finishOld(ctx context.Context, h oldHold, mute bool) {
 	d := m.st.Drain
-	if d == nil {
-		_ = m.saveState()
-		return
+	// The draining slot's file first, as every file is, before any call.
+	if d != nil && !h.stateful && m.writeSlotFiles(d.Slot, d.Version, d.Running) != nil {
+		// The older file still names the removed exit. A draining process that ends must
+		// not come back from it: with no file the start fails and the drain is over.
+		m.dropSlotFile(d.Slot)
 	}
-	for _, dr := range h.drain {
-		m.removeHandlers(ctx, d.Slot, d.Version, dr)
+	if !mute {
+		m.takeOutNoted(ctx, m.st.Slot, m.version, h.gens)
 	}
-	if h.stateful {
-		m.endDrain(ctx)
-		return
+	if d != nil {
+		m.takeOutNoted(ctx, d.Slot, d.Version, h.drain)
+		if h.stateful {
+			m.endDrain(ctx)
+		}
 	}
-	_ = m.writeSlotFiles(d.Slot, d.Version, d.Running)
-	_ = m.saveState()
-}
-
-// removeFromOld takes a config out of the older generations and the draining slot. The list is
-// published between the two halves, as removeConfigKeeping does (7.5): until dns has the list without
-// the copy's address, it would still route draining traffic to a listener whose handlers are closing.
-func (m *Manager) removeFromOld(ctx context.Context, id string) {
-	old := m.takeOutOfOld(id)
-	m.publish()
-	m.finishOld(ctx, old)
 }
 
 // ---- supervision, 7.5 step 4 ---------------------------------------------------
@@ -720,6 +1111,8 @@ func (m *Manager) tick(ctx context.Context) {
 	}
 	m.expireRetired(ctx, now)
 	m.superviseDrain(ctx, now)
+	m.superviseIdle(ctx, now)
+	m.rewriteStale()
 	if m.guardOn && m.slotUp {
 		m.launchProbes(ctx, now)
 		m.hangCheck(ctx, now)
@@ -730,9 +1123,15 @@ func (m *Manager) tick(ctx context.Context) {
 		m.checkSockets(ctx, now)
 	}
 	m.pollCandidate(ctx, now)
-	if now.Sub(maxTime(m.lastEnd, m.lastQuiet)) >= m.t.QuietHour {
+	switch {
+	case !m.guardOn || m.socketsMissing() || !m.slotUp:
+		// No slot may run, or none does: such an hour is not a quiet one. It would call good what
+		// never ran, and name a cause that had no chance to be one.
+		m.lastQuiet = now
+	case now.Sub(maxTime(m.lastEnd, m.lastQuiet)) >= m.t.QuietHour:
 		m.quiet(ctx)
 	}
+	m.settleLeaving(ctx)
 	m.runRebuild(ctx)
 	m.tickAlerts()
 	m.refreshView()
@@ -752,109 +1151,271 @@ func maxTime(a, b time.Time) time.Time {
 	return b
 }
 
+// noteRead keeps whether the last look at the active unit got an answer. While none comes
+// nothing goes in (hostFault), and the operator is told once when it stops.
+func (m *Manager) noteRead(err error) {
+	if err != nil && !m.unread {
+		m.opt.Alert.Alert(alert.Alert{Code: "xray_slot_stop_failed", Detail: "the service manager does not answer about the active Xray slot"})
+	}
+	m.unread = err != nil
+	m.gated = m.gated || m.unread
+}
+
 // supervise reads the active slot's unit and tells an end (a death by a signal or
 // exit status 2) from a start that failed (7.5 step 4).
+//
+// That the process ended is read from NRestarts, which systemd keeps. How it ended shows
+// only in the wait before the restart (UnitStatus.AutoRestart): the next start clears
+// Result and ExecMainStatus. That wait is 2 s and a look comes each second, but the loop
+// is not always looking (a live add waits TrialWait, a rebuild takes longer, systemctl
+// can be slow), so a look can find the new process and nothing of how the old one ended.
 func (m *Manager) supervise(ctx context.Context) {
 	st, err := m.opt.Units.Status(ctx, m.st.Slot)
+	m.noteRead(err)
 	if err != nil {
+		// Unknown is not down: a slot that answers its greeting serves.
+		if !m.slotUp && m.opt.Prober.Greet(ctx, socksAddr(m.st.Slot, DirectPort)) {
+			m.slotUp = true
+		}
 		return
 	}
+	was := m.slotUp
 	m.slotUp = st.Active
+	if !st.Active && !st.AutoRestart {
+		// The active slot is to run, and systemd is not about to start it: a stop job that was
+		// given up on has landed, or it was stopped by hand. Nothing else would start it again
+		// before the next change (ensureActive), so it is tried at once and then every ten ticks.
+		if was {
+			m.queueReconcile()
+		}
+		m.retryIn(m.retryDelay())
+	}
+	switch {
+	case m.hungPID == 0:
+	case st.Stopping:
+		return // the process that hung is still being ended: its end is counted when it is gone
+	case st.AutoRestart || st.Active && st.PID == m.hungPID:
+		// systemd's own restart tells this end as any other, or the stop was given up and the
+		// process runs on: the next three greetings it misses ask for it again.
+		m.hungPID = 0
+	default:
+		// The process that hung is gone, by the stop of the agent: the end its hang was to be
+		// (7.5 step 4), counted before the slot is started again.
+		m.hungPID, m.death, m.restartStopFailed = 0, nil, false
+		m.watch = watchState{pid: st.PID, restarts: st.Restarts, known: true}
+		if !m.onEnd(ctx) && !st.Active {
+			m.startActive(ctx)
+		}
+		return
+	}
 	if !m.watch.known {
 		m.watch = watchState{pid: st.PID, restarts: st.Restarts, known: true}
 		return
 	}
-	if st.AutoRestart {
-		// The only moment systemd still says how the process ended: once it starts the
-		// unit again, Result is success and ExecMainStatus is 0 (UnitStatus.AutoRestart).
-		// RestartSec is 2 s and a tick is 1 s, so a tick lands in it.
+	// restarted: systemd itself started the unit again since the last look. A stop and a
+	// start by hand or by the agent moves the pid and not this count.
+	restarted := st.Restarts > m.watch.restarts
+	if st.AutoRestart && !restarted {
 		if m.death == nil {
 			m.death = &deathRec{result: st.Result, exit: st.ExitStatus}
 		}
 		return
 	}
-	if st.Restarts > m.watch.restarts || (st.PID != 0 && m.watch.pid != 0 && st.PID != m.watch.pid) {
-		ended := IsEnd(st.Result, st.ExitStatus)
-		if m.death != nil {
-			ended = IsEnd(m.death.result, m.death.exit)
-		}
-		m.death = nil
-		m.watch = watchState{pid: st.PID, restarts: st.Restarts, known: true}
-		m.afterRestart()
-		if ended {
-			m.onEnd(ctx)
-		} else {
-			m.onStartFail(ctx)
+	changed := st.PID != 0 && m.watch.pid != 0 && st.PID != m.watch.pid
+	if !restarted && !changed {
+		if st.PID != 0 {
+			// A process runs and nothing is left to count. The count falls when the unit was
+			// started by hand.
+			m.watch.pid, m.watch.restarts, m.death = st.PID, st.Restarts, nil
 		}
 		return
 	}
-	if st.PID != 0 {
-		m.watch.pid = st.PID
+	var ended bool
+	switch {
+	case m.death != nil:
+		ended = IsEnd(m.death.result, m.death.exit)
+	case restarted && st.Result == "success":
+		// Nobody read how it ended. It counts as an end: taken for a failed start, a crash
+		// would mark no config, and one that kills Xray over and over would never be put
+		// back. A failed start that goes unread costs one count, and the next one is read.
+		ended = true
+	default:
+		ended = IsEnd(st.Result, st.ExitStatus)
+	}
+	m.death = nil
+	m.watch = watchState{pid: st.PID, restarts: st.Restarts, known: true}
+	m.restartStopFailed = false // another process: a stop that was refused was of the one before
+	if st.AutoRestart {
+		// The process after the counted one has ended too. A unit that fails at every start
+		// is almost never seen running, so this is where most of its failures are read.
+		m.death = &deathRec{result: st.Result, exit: st.ExitStatus}
+	}
+	m.afterRestart()
+	if ended {
+		m.onEnd(ctx)
+	} else {
+		m.onStartFail(ctx)
 	}
 }
 
+// endUnread reports an end of the active process that supervise has not counted yet: one that it
+// read in systemd's wait, one that the unit shows since the last look, or the hang of a process
+// that is still being stopped. A start that failed is none, so a slot that does not start never
+// holds a rebuild back: the other slot may be the cure.
+func (m *Manager) endUnread(st UnitStatus) bool {
+	if m.hungPID != 0 || m.death != nil && IsEnd(m.death.result, m.death.exit) || st.AutoRestart && IsEnd(st.Result, st.ExitStatus) {
+		return true
+	}
+	// Restarted and nobody read how it ended: success is what a new process shows, as in supervise.
+	return m.watch.known && m.death == nil && st.Restarts > m.watch.restarts && (st.Result == "success" || IsEnd(st.Result, st.ExitStatus))
+}
+
+// hangCheck greets the active slot. A rebuild that only waits (for a drain, for its next
+// try) is no reason to skip it: a rebuild that runs holds the loop, so this is not reached.
 func (m *Manager) hangCheck(ctx context.Context, now time.Time) {
-	if m.rb != nil || now.Sub(m.lastHang) < m.t.HangEvery {
+	if now.Sub(m.lastHang) < m.t.HangEvery {
 		return
 	}
 	m.lastHang = now
 	if m.opt.Prober.Greet(ctx, socksAddr(m.st.Slot, DirectPort)) {
 		m.hangFails = 0
+		m.restartStopFailed = false // what answers again is no longer the stretch that was alerted
 		m.setStartDown(false)
 		return
+	}
+	// It is the process that does not answer: the probes that fail meanwhile say nothing about an
+	// exit, and none may count as down for it (knownDown).
+	for _, h := range m.hl {
+		h.misses = 0
+	}
+	// Only a process that is there can hang. A unit that waits to be started again has none and
+	// still reads as active: that is an end or a start that failed, and supervise tells which
+	// (7.5 step 4). Counted here, three failed starts would pass for three hangs, and an exit that
+	// never ran would be named the cause.
+	st, err := m.opt.Units.Status(ctx, m.st.Slot)
+	if err != nil {
+		// Which process missed is unknown, so none is counted; it may hang all the same, and then
+		// the quiet that follows is no proof against what the search took out last.
+		m.searchBlind = m.searching()
+		return
+	}
+	if !st.Active || st.AutoRestart || st.PID == 0 || st.PID == m.hungPID {
+		m.hangFails = 0 // nothing to count, or the process is being ended already
+		return
+	}
+	if st.PID != m.hangPID {
+		m.hangPID, m.hangFails = st.PID, 0
 	}
 	if m.hangFails++; m.hangFails < 3 {
 		return
 	}
-	// A hang is an end: the agent restarts the slot (3 greetings missed, 10 s apart).
+	// A hang is an end (3 greetings missed, 10 s apart), once the agent has ended the process.
 	m.hangFails = 0
-	m.restartSlot(ctx)
-	m.onEnd(ctx)
-}
-
-func (m *Manager) restartSlot(ctx context.Context) {
-	_ = m.opt.Units.Stop(ctx, m.st.Slot)
-	if !m.guardLost() && !m.socketsMissing() {
-		_ = m.opt.Units.Start(ctx, m.st.Slot)
-		if m.guardLost() {
-			m.stopSlots(ctx)
+	if !m.stopActive(ctx) {
+		// The runner gives up on `systemctl stop` before systemd does: a process that does not
+		// leave at SIGTERM may still be ending then, and is killed at TimeoutStopSec. That end
+		// is counted once it is gone (supervise); counted now, the set would be changed under a
+		// process that may serve on.
+		if now, err := m.opt.Units.Status(ctx, m.st.Slot); err != nil || !now.Active || now.Stopping {
+			m.hungPID = st.PID
 		}
+		// Until an end is counted the search must not take the quiet that follows for proof
+		// against the config it took out last: the process hung without it.
+		m.searchBlind = m.searching()
+		return
 	}
-	m.rewatch(ctx)
-	m.afterRestart()
+	if !m.onEnd(ctx) {
+		m.startActive(ctx)
+	}
 }
 
-// onEnd counts an end outside a trial (a trial's end is handled by liveAdd).
-func (m *Manager) onEnd(ctx context.Context) {
+// restartSlot stops the active slot and starts it from its file, and reports whether it did. A
+// process that could not be ended keeps running with what it held (stopActive).
+func (m *Manager) restartSlot(ctx context.Context) bool {
+	if !m.stopActive(ctx) {
+		return false
+	}
+	m.startActive(ctx)
+	return true
+}
+
+// superviseIdle stops the slot that is neither active nor draining when it runs. Nothing
+// should: every path that leaves such a slot stops it, but a stop can fail (a refused stop
+// job, a D-Bus timeout, a missing polkit rule), and then it runs on with everything it
+// held, removed exits and their keys included. A rebuild runs inside one step of the loop,
+// so none has its new slot up here.
+func (m *Manager) superviseIdle(ctx context.Context, now time.Time) {
+	if !m.guardOn || m.guardLost() || m.socketsMissing() || m.st.Drain != nil || now.Sub(m.lastIdle) < m.retryDelay() {
+		return
+	}
+	m.lastIdle = now
+	idle := otherSlot(m.st.Slot)
+	st, err := m.opt.Units.Status(ctx, idle)
+	// A unit that cannot be read is stopped anyway, as stopUnits does: stop is idempotent.
+	if err == nil && !st.Active && !st.AutoRestart {
+		m.idleStopFailed = false
+		return
+	}
+	failed := m.opt.Units.Stop(ctx, idle) != nil
+	if !failed {
+		m.dropSlotFile(idle)
+	} else if !m.idleStopFailed {
+		m.opt.Alert.Alert(alert.Alert{Code: "xray_slot_stop_failed", Detail: "an Xray slot that should not run could not be stopped"})
+	}
+	m.idleStopFailed = failed
+}
+
+// onEnd counts an end outside a trial (a trial's end is handled by liveAdd). It reports whether
+// the set was replaced, which started a new process.
+func (m *Manager) onEnd(ctx context.Context) bool {
 	m.lastEnd = m.opt.Now()
 	if m.searching() {
-		m.searchStep(ctx)
-		return
+		made := m.replaceSet(ctx, func() bool { return m.searchStep(ctx) })
+		// An end after which no step could be taken is not explained by the last one: the quiet
+		// hour then names nobody for it (quiet).
+		m.searchBlind = !made && m.searching()
+		return made
 	}
 	if m.ends++; m.ends < 3 {
-		return
+		return false
 	}
 	m.ends = 0
 	m.setEndsDown(true)
-	if m.putBack(ctx) {
-		return
-	}
-	m.searchStep(ctx)
+	return m.thirdEnd(ctx)
+}
+
+// thirdEnd changes the set at the third end: the good set comes back first, and the search starts
+// only when nothing that runs differs. A removal that arrives while the good fragments are tested
+// goes first: nothing is changed, and reconcile puts the good set back right after it (endDue).
+func (m *Manager) thirdEnd(ctx context.Context) bool {
+	made := m.replaceSet(ctx, func() bool { return m.putBack(ctx) || !m.gaveUp && m.searchStep(ctx) })
+	m.endDue = m.gaveUp
+	return made
 }
 
 // putBack is the third end: every config whose running fragment is not its good one
-// is marked and runs its good fragment, or nothing. It reports whether any changed.
+// is marked and runs its good fragment, or nothing. It only decides (replaceSet), and reports
+// whether the set changed.
 func (m *Manager) putBack(ctx context.Context) bool {
-	changed := false
+	changed, silent := false, false
 	var next []runRec
+	var drop []string // files that are no good settings, deleted once the change is decided
 	for _, r := range m.st.Running {
 		g, ok := m.readGood(r.ID)
+		if ok && g.Unproven {
+			// No quiet hour has called it good, so there is nothing to restore. It holds what ran
+			// through these ends, or an older exit that was only kept for a later edit and may be
+			// the one whose draining generation ends the process: restored, it would come back in
+			// place of the edit and end Xray again.
+			drop = append(drop, r.ID)
+			ok = false
+		}
 		if ok && g.Hash == r.Hash {
 			next = append(next, r)
 			continue
 		}
 		changed = true
-		m.st.Crashed[r.ID] = r.Hash
+		m.markCrashed(r.ID, r.Hash)
 		// What comes out of the restore is stamped only on a judged wanted fragment: the one
 		// that ran and failed, or an edit that was already refused. An edit nothing has
 		// judged (it was pending when the end came) gets no status, or reconcile would take
@@ -874,7 +1435,18 @@ func (m *Manager) putBack(ctx context.Context) bool {
 			if refusal == "" {
 				// The restored fragment is tested by the binary that will run it: a good file
 				// can be older than the release now installed (B5 r1-2).
-				switch m.testRestored(ctx, rr, wantedHash) {
+				if m.removalWaits() {
+					m.gaveUp = true
+					return false
+				}
+				// After one test with no verdict the others would get the same answer, each
+				// after the ctl's whole time limit: they are owed without it.
+				verdict := restoreNoVerdict
+				if !silent {
+					verdict = m.testRestored(ctx, rr, wantedHash)
+					silent = verdict == restoreNoVerdict
+				}
+				switch verdict {
 				case restoreOK:
 					next = append(next, rr)
 					if wantedHash != "" {
@@ -910,26 +1482,21 @@ func (m *Manager) putBack(ctx context.Context) bool {
 			m.setStatus(r.ID, kRefused, m.refusedWith(r.ID, wantedHash, why), wantedHash)
 		}
 	}
-	if !changed {
-		return false
+	if changed {
+		m.st.Running = next
 	}
-	m.st.Running = next
-	m.st.Retired = nil
-	m.rewriteAndRestart(ctx)
-	// A wanted fragment that got no status (nothing judged it) is tried by the next reconcile.
-	m.queueReconcile()
-	return true
+	for _, id := range drop {
+		m.deleteGood(id)
+	}
+	return changed
 }
 
-func (m *Manager) rewriteAndRestart(ctx context.Context) {
-	_ = m.writeActive()
-	_ = m.saveState()
-	m.restartSlot(ctx)
-}
-
+// searchRec is one config the search took out: the fragment that ran and the accepted list it
+// ran under.
 type searchRec struct {
 	id   string
 	hash string
+	acc  string
 }
 
 func (m *Manager) searching() bool { return len(m.searchOut) > 0 }
@@ -946,29 +1513,35 @@ func (m *Manager) inSearch(id string) bool {
 // searchStep takes one more config out: those with accepted_unknown first, then the
 // rest, each time the newest good file (7.5 step 4). With none left the cause is
 // none of the configs: all come back, none is marked, and no search starts for 24 h.
-func (m *Manager) searchStep(ctx context.Context) {
+//
+// A config that is taken out owes its good fragment from that moment, in state.json: the
+// search itself is in memory, and what was wanted may be a held change, which gets in only
+// with its own answer and so must find the exit it would replace running again, also after a
+// restart of the agent. Where what is wanted is still what was taken out, the debt is dropped
+// and the config comes back as a first add (retestRestored). It only decides (replaceSet), and
+// reports whether the set changed.
+func (m *Manager) searchStep(ctx context.Context) bool {
 	now := m.opt.Now()
 	if now.Before(m.noSearchTil) {
-		return
+		return false
 	}
 	cands := append([]runRec(nil), m.st.Running...)
 	if len(cands) == 0 {
 		if m.searching() {
+			// A held change of one of them is tried again with the others. One that waits for
+			// the running generation to die stays: that one comes back, and a try beside it
+			// would take its wireguard session.
 			for _, s := range m.searchOut {
-				delete(m.status, s.id) // so that reconcile adds them again
+				if h := m.holds[s.id]; h != nil && !h.onDeath {
+					h.until = now
+				}
 			}
-			m.searchOut = nil
+			m.bringBack(m.searchOut)
 			m.noSearchTil = now.Add(m.t.NoSearch)
-			m.queueReconcile()
 		}
-		return
+		return false
 	}
-	mt := func(id string) time.Time {
-		if fi, err := os.Stat(m.goodPath(id)); err == nil {
-			return fi.ModTime()
-		}
-		return time.Time{}
-	}
+	mt := func(id string) time.Time { return m.files.modTime(m.goodPath(id)) }
 	unk := func(id string) bool { c := m.wanted[id]; return c != nil && len(c.Accepted) > 0 }
 	sort.SliceStable(cands, func(i, j int) bool {
 		if ui, uj := unk(cands[i].ID), unk(cands[j].ID); ui != uj {
@@ -977,10 +1550,34 @@ func (m *Manager) searchStep(ctx context.Context) {
 		return mt(cands[i].ID).After(mt(cands[j].ID))
 	})
 	pick := cands[0]
-	m.searchOut = append(m.searchOut, searchRec{id: pick.ID, hash: pick.Hash})
+	out := searchRec{id: pick.ID, hash: pick.Hash, acc: accKey(pick.Accepted)}
+	m.searchOut = append(m.searchOut, out)
+	g, ok := m.readGood(out.id)
+	if !ok && m.answered(out.id) {
+		// Also one that is wanted as it runs: an edit may arrive while the search holds it.
+		g, ok = m.keepUntried(pick), true
+	}
+	if ok {
+		m.oweForSearch(out, g.Hash)
+	}
 	m.dropRunning(pick.ID)
 	m.setStatus(pick.ID, kRefused, "crash_suspect", pick.Hash)
-	m.rewriteAndRestart(ctx)
+	return true
+}
+
+// bringBack ends the search: the configs in back are wanted again, and the next reconcile
+// puts them in (retestRestored for one whose good fragment goes back first, else a first add).
+// Until then each shows a state, the hold's own for a held change.
+func (m *Manager) bringBack(back []searchRec) {
+	m.searchOut, m.searchBlind = nil, false
+	for _, s := range back {
+		delete(m.status, s.id)
+		if c := m.wanted[s.id]; c != nil {
+			m.showStatus(s.id, kPending, "", c.hash)
+			m.showHeld(c)
+		}
+	}
+	m.queueReconcile()
 }
 
 func (m *Manager) queueReconcile() {
@@ -992,6 +1589,10 @@ func (m *Manager) queueReconcile() {
 
 func (m *Manager) onStartFail(ctx context.Context) {
 	now := m.opt.Now()
+	// An hour in which the slot did not start is no quiet one: nothing ran that it could prove. The
+	// hour starts again, and no more: a failed start is no end (7.5 step 4), so the search names
+	// its cause at the end of the next clean one.
+	m.lastQuiet = now
 	m.startFails = append(m.startFails, now)
 	keep := m.startFails[:0]
 	for _, t := range m.startFails {
@@ -1010,11 +1611,48 @@ func (m *Manager) onStartFail(ctx context.Context) {
 	if m.rewrites >= 3 {
 		m.setStartDown(true)
 	}
+	m.replaceSet(ctx, func() bool { return m.goodSet(ctx) })
+	if m.gaveUp {
+		m.rewrites-- // the round was not made; the failed starts that follow ask for it again
+	}
+}
+
+// answered reports whether the exit that runs for a config has passed a probe. Only such a one is
+// worth keeping when no quiet hour has called it good: it works, or it did.
+func (m *Manager) answered(id string) bool {
+	h := m.hl[id]
+	return h != nil && h.answered
+}
+
+// goodSet is the running set after a start that failed twice: the good fragment of every config
+// that has one. It only decides (replaceSet), and reports whether that is another set.
+func (m *Manager) goodSet(ctx context.Context) bool {
 	var next []runRec
+	same, silent := true, false
 	for _, r := range m.st.Running {
 		g, ok := m.readGood(r.ID)
-		if !ok {
-			continue
+		if !ok || g.Unproven {
+			// A config with no good settings leaves the set, and reconcile adds it again. One
+			// whose exit has answered is written down first: an edit that comes before it is
+			// back would otherwise be added in its place, with no answer required (7.5: an
+			// edit that does not answer never replaces a working exit).
+			c := m.wanted[r.ID]
+			// A file that only keeps this generation was written because another fragment was
+			// wanted over it, or by the search. It counts also after a restart of the agent,
+			// when no probe has passed yet and the panel may not have been heard. While it is not
+			// heard, nothing is wanted or removed, and an exit that answered is written too.
+			kept := ok && g.Hash == r.Hash
+			if !kept && (!m.answered(r.ID) || c == nil && m.cur != nil) {
+				continue
+			}
+			g = m.keepUntried(r)
+			if c != nil && c.hash == r.Hash {
+				// What runs is what is wanted: it leaves the set and comes back as a first
+				// add, as one that the search took out does. The debt stands until it runs, so
+				// that an edit made before then finds it put back first.
+				m.oweForSearch(searchRec{id: r.ID, hash: r.Hash, acc: accKey(r.Accepted)}, g.Hash)
+				continue
+			}
 		}
 		// A failed start ends the process for the whole slot and marks no config (7.5), so it
 		// judged no fragment: neither the one that ran nor an edit wanted since. The good
@@ -1033,7 +1671,16 @@ func (m *Manager) onStartFail(ctx context.Context) {
 			}
 			continue
 		}
-		switch m.testRestored(ctx, rr, stamp) {
+		if m.removalWaits() {
+			m.gaveUp = true
+			return false
+		}
+		verdict := restoreNoVerdict // as in putBack: one silent test speaks for the rest
+		if !silent {
+			verdict = m.testRestored(ctx, rr, stamp)
+			silent = verdict == restoreNoVerdict
+		}
+		switch verdict {
 		case restoreRefused:
 			continue
 		case restoreNoVerdict:
@@ -1047,13 +1694,14 @@ func (m *Manager) onStartFail(ctx context.Context) {
 			}
 			continue
 		}
+		same = same && rr.Hash == r.Hash
 		next = append(next, rr)
 	}
+	if same && len(next) == len(m.st.Running) {
+		return false
+	}
 	m.st.Running = next
-	m.rewriteAndRestart(ctx)
-	// A config left out with no status (a failed start judges none) is tried by the next
-	// reconcile; nothing else would wake the loop for it (XD r1-2, r1-5).
-	m.queueReconcile()
+	return true
 }
 
 // restoreVerdict is what the -test of a restored fragment said.
@@ -1122,6 +1770,7 @@ func (m *Manager) owe(id, good, failed, failedAcc string) {
 	// A debt judges its failed fragment unless oweAfterStart says otherwise; a mark left by an
 	// earlier failed-start debt must not turn a third end's debt into an unjudged one (XD r2-2).
 	delete(m.st.RestoreStart, id)
+	delete(m.st.RestoreSearch, id)
 }
 
 // forgive drops the debt of a config, with the hash it was against.
@@ -1130,6 +1779,36 @@ func (m *Manager) forgive(id string) {
 	delete(m.st.RestoreFailed, id)
 	delete(m.st.RestoreFailedAcc, id)
 	delete(m.st.RestoreStart, id)
+	delete(m.st.RestoreSearch, id)
+}
+
+// oweForSearch is the debt of a config the crash search took out. The search judged no
+// fragment, and only a fragment that differs from the one taken out needs the good one first.
+func (m *Manager) oweForSearch(s searchRec, good string) {
+	m.oweAfterStart(s.id, good, s.hash, s.acc)
+	if m.st.RestoreSearch == nil {
+		m.st.RestoreSearch = map[string]bool{}
+	}
+	m.st.RestoreSearch[s.id] = true
+}
+
+// goodFirst reports that a config waits for its good fragment, which is owed: nothing else goes
+// in for it, live or by a rebuild, whatever is wanted of it by then, since it would need no
+// answer and take the good one's place for good. The one exception is the very fragment that the
+// search took out, which comes back as a first add.
+func (m *Manager) goodFirst(c *cfgRec) bool {
+	_, owed := m.st.Restore[c.hex]
+	return owed && !m.comesBack(c.hex, c)
+}
+
+// comesBack reports that the search took out exactly what is wanted.
+func (m *Manager) comesBack(id string, c *cfgRec) bool {
+	// Not one that has a verdict by now, as a first add that ended its trial or that the binary
+	// refuses: it does not come back, so the good fragment does (promise 4). Unless the debt is
+	// for that very fragment: then there is nothing else to put back, and a marked one is never
+	// rendered.
+	return m.st.RestoreSearch[id] && m.debtHolds(id, c) &&
+		(m.st.Restore[id] == c.hash || m.st.Crashed[id] != c.hash && m.verdictOn(id, c) == nil)
 }
 
 // oweAfterStart is owe for a debt that a failed start wrote. Such a debt holds the fragment
@@ -1198,7 +1877,9 @@ func (m *Manager) judgedWanted(id string, c *cfgRec, failed, failedAcc string, f
 // (XD r3-2).
 func (m *Manager) verdictOn(id string, c *cfgRec) *cfgStatus {
 	s := m.status[id]
-	if s == nil || s.hash != c.hash || s.acc != c.acc || (s.kind != kRefused && s.kind != kLastGood) || !s.retryAt.IsZero() {
+	// A held change shows last_good and is no verdict of the binary: a restore must not write
+	// over its status, which would end the hold and leave it never tried.
+	if s == nil || m.held(c) != nil || s.hash != c.hash || s.acc != c.acc || (s.kind != kRefused && s.kind != kLastGood) || !s.retryAt.IsZero() {
 		return nil
 	}
 	return s
@@ -1287,41 +1968,38 @@ func (m *Manager) fillLegacyAcc(id string) {
 }
 
 // retestRestored asks again for the good fragments that wait for a verdict of the binary
-// (st.Restore). One that the binary accepts goes back into the slot file and the slot is
-// started again; one that it refuses is dropped with the text; a ctl that still gives no
-// verdict stops the pass, since the other fragments would get the same answer and each would
-// hold the loop for the ctl's whole timeout (B5 r1-6).
+// (st.Restore). One that the binary accepts goes back with a changed set (replaceSet); one that
+// it refuses is dropped with the text; a ctl that still gives no verdict stops the pass, since
+// the other fragments would get the same answer and each would hold the loop for the ctl's whole
+// timeout (B5 r1-6).
 func (m *Manager) retestRestored(ctx context.Context) {
 	ids := make([]string, 0, len(m.st.Restore))
 	for id := range m.st.Restore {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	for i, id := range ids {
-		hash, owed := m.st.Restore[id]
-		if !owed {
-			continue
+	// Every debt that needs no test ends first: the good file of a removed exit holds its
+	// credential, and must not stay behind another's test that gets no verdict.
+	var due []string
+	for _, id := range ids {
+		if _, _, ok := m.owedTest(id); ok {
+			due = append(due, id)
+		}
+	}
+	for i, id := range due {
+		if m.hostFault() != "" {
+			return // nothing goes in
 		}
 		if i > 0 {
 			// A pass that did tests takes long: an end, a hang or a drain must not wait for
 			// all of it, the same as between two configs of a reconcile.
 			m.between(ctx)
 		}
-		if m.guardLost() {
+		if m.guardLost() || m.removalWaits() {
 			return
 		}
-		g, ok := m.readGood(id)
-		c := m.wanted[id]
-		if c == nil || !ok || g.Hash != hash || m.running(id) != nil {
-			// Removed, the good file changed or gone, or already put back by another path
-			// (an edit that runs counts): nothing is owed any more.
-			if c == nil {
-				// Removed: the good file holds the credentials, and after a restart no status
-				// or running entry reaches it any more (B5 r2-1).
-				m.deleteGood(id)
-			}
-			m.forgive(id)
-			_ = m.saveState()
+		g, c, ok := m.owedTest(id) // asked again: the look above can have changed it
+		if !ok {
 			continue
 		}
 		// An edit made since does not end the debt: the good fragment is put back first and
@@ -1357,20 +2035,52 @@ func (m *Manager) retestRestored(ctx context.Context) {
 		case restoreOK:
 			// The status of the wanted fragment becomes last_good only when it is judged: the
 			// fragment that failed, or an edit that was already refused (judgedWanted, O11N r6-1).
-			m.forgive(id)
-			why := m.restoreWhy(id, c.hash)
-			m.st.Running = append(m.st.Running, rr)
-			m.st.Gens[id] = rr.Gen
-			if m.hl[id] == nil {
-				m.hl[id] = &health{}
+			if !m.replaceSet(ctx, func() bool {
+				m.st.Running = append(m.st.Running, rr)
+				m.forgive(id)
+				m.st.Gens[id] = rr.Gen
+				if judged {
+					m.setStatus(id, kLastGood, m.restoreWhy(id, c.hash), c.hash)
+				}
+				return true
+			}) {
+				m.retryIn(m.retryDelay())
+				return
 			}
-			m.nextPr[id] = m.opt.Now().Add(m.spread(id))
-			if judged {
-				m.setStatus(id, kLastGood, why, c.hash)
-			}
-			m.rewriteAndRestart(ctx)
 		}
 	}
+}
+
+// owedTest reports whether the good fragment of id still waits for its test, and drops a debt
+// on which nothing is owed any more. It asks nothing of the ctl.
+func (m *Manager) owedTest(id string) (goodRec, *cfgRec, bool) {
+	hash, owed := m.st.Restore[id]
+	if !owed {
+		return goodRec{}, nil, false
+	}
+	g, ok := m.readGood(id)
+	c := m.wanted[id]
+	if c != nil && m.inSearch(id) {
+		return goodRec{}, nil, false // taken out on purpose; the debt is for when the search ends
+	}
+	if c != nil && ok && g.Hash == hash && m.running(id) == nil && m.comesBack(id, c) {
+		// What the search took out is what is wanted: it comes back as a first add. The debt
+		// stands until something runs, for an edit made before that.
+		return goodRec{}, nil, false
+	}
+	if c == nil || !ok || g.Hash != hash || m.running(id) != nil {
+		// Removed, the good file changed or gone, or already put back by another path (an edit
+		// that runs counts).
+		if c == nil {
+			// Removed: the good file holds the credentials, and after a restart no status or
+			// running entry reaches it any more (B5 r2-1).
+			m.deleteGood(id)
+		}
+		m.forgive(id)
+		_ = m.saveState()
+		return goodRec{}, nil, false
+	}
+	return g, c, true
 }
 
 // noTableRefusal is the refusal of a release the agent has no allow list for. It is a fact
@@ -1401,46 +2111,84 @@ func (m *Manager) setDown(flag *bool, on bool) {
 // quiet is an hour with no end: the count becomes 0 and the running set is the last
 // good set, each fragment written to its good file where it differs (7.5 step 4).
 func (m *Manager) quiet(ctx context.Context) {
+	if m.unread || m.hungPID != 0 {
+		// An end may be unseen, and the next look that works says. Or a process that hangs is
+		// still being stopped: what it holds has not run through this hour.
+		return
+	}
 	m.lastQuiet = m.opt.Now()
-	m.ends = 0
+	m.ends, m.endDue = 0, false
 	m.setEndsDown(false)
 	if n := len(m.searchOut); n > 0 {
-		// The config taken out last is the cause: it is marked, and the others come back
-		// as first adds, one at a time.
-		last := m.searchOut[n-1]
-		m.st.Crashed[last.id] = last.hash
-		m.setStatus(last.id, kRefused, "crash_suspect", last.hash)
-		for _, s := range m.searchOut[:n-1] {
-			delete(m.status, s.id)
+		back := m.searchOut
+		if !m.searchBlind {
+			// The config taken out last is the cause: it is marked, and the others come back
+			// as first adds, one at a time. Not after an end that came while no further step
+			// could be taken: that one happened without it.
+			last := m.searchOut[n-1]
+			m.markCrashed(last.id, last.hash)
+			m.setStatus(last.id, kRefused, "crash_suspect", last.hash)
+			m.forgive(last.id) // the cause is not put back
+			if g, ok := m.readGood(last.id); ok && g.Unproven && g.Hash == last.hash {
+				m.deleteGood(last.id) // nothing else may restore it either
+			}
+			back = m.searchOut[:n-1]
 		}
-		m.searchOut = nil
-		m.queueReconcile()
+		m.bringBack(back)
 	}
 	for _, r := range m.st.Running {
-		if g, ok := m.readGood(r.ID); !ok || g.Hash != r.Hash || accKey(g.Accepted) != accKey(r.Accepted) {
+		if g, ok := m.readGood(r.ID); !ok || g.Unproven || g.Hash != r.Hash || accKey(g.Accepted) != accKey(r.Accepted) {
 			m.writeGood(r)
 		}
 	}
 	_ = m.saveState()
 }
 
+// markCrashed marks a fragment that an end of the slot is held against. A config has one mark,
+// and one that stands on a wanted fragment that is not the good one stays: that is an edit which
+// ended Xray in its own trial, and without the mark it would be tried again with no word from the
+// admin. The callers keep the other fragment out by their own means (put back, or taken out of
+// good/). A mark on the good fragment gives way: that one ran through a quiet hour, and an end
+// inside its trial was another's.
+func (m *Manager) markCrashed(id, hash string) {
+	if c := m.wanted[id]; c != nil && m.st.Crashed[id] == c.hash {
+		if g, ok := m.readGood(id); !ok || g.Unproven || g.Hash != c.hash {
+			return
+		}
+	}
+	m.st.Crashed[id] = hash
+}
+
 // expireRetired ends the drain of an older generation of a config (10 min).
 func (m *Manager) expireRetired(ctx context.Context, now time.Time) {
-	if len(m.st.Retired) == 0 {
+	// state.json may still name an older generation as the one that runs while it cannot be
+	// saved, and an agent that starts again would take it for that.
+	if len(m.st.Retired) == 0 || m.stateBad {
 		return
 	}
-	keep := m.st.Retired[:0]
+	var keep []retiredRec
+	var gone []runRec
 	for _, rt := range m.st.Retired {
 		if now.UnixNano() >= rt.Until {
-			m.removeHandlers(ctx, m.st.Slot, m.version, rt.Rec)
+			gone = append(gone, rt.Rec)
 			continue
 		}
 		keep = append(keep, rt)
 	}
-	if len(keep) != len(m.st.Retired) {
-		m.st.Retired = keep
-		_ = m.saveState()
+	if len(gone) == 0 {
+		return
 	}
+	// Noted before it leaves Retired, so that no save of the state names it in neither.
+	for _, r := range gone {
+		m.noteLeaving(m.st.Slot, r)
+	}
+	m.st.Retired = keep
+	m.tieLeaving(ctx)
+	_ = m.saveState()
+	// The list without these addresses goes out before their ports are free: the next add of this
+	// pass may take one, and dns ends the old connections only when an address has left the list.
+	m.publish()
+	m.takeOutNoted(ctx, m.st.Slot, m.version, gone)
 }
 
 // ---- probes, 6.4 ----------------------------------------------------------------
@@ -1476,14 +2224,14 @@ func (m *Manager) launchProbes(ctx context.Context, now time.Time) {
 		m.probing[r.ID] = true
 		m.nextPr[r.ID] = now.Add(m.t.ProbeEvery)
 		rec, urls, slot := r, m.probeURLs(), m.st.Slot
-		go func() {
+		m.spawn(func() {
 			lat, ok := m.opt.Prober.Probe(ctx, socksAddr(slot, rec.Port), urls)
 			<-m.probeSm
 			select {
 			case m.probeCh <- probeResult{id: rec.ID, gen: rec.Gen, ok: ok, lat: lat}:
 			case <-ctx.Done():
 			}
-		}()
+		})
 	}
 }
 
@@ -1498,7 +2246,24 @@ func (m *Manager) onProbe(r probeResult) {
 		h = &health{}
 		m.hl[r.id] = h
 	}
+	was := m.knownDown(r.id)
 	h.observe(r.ok, r.lat)
+	c := m.wanted[r.id]
+	if c == nil {
+		return
+	}
+	hd := m.held(c)
+	switch {
+	case hd == nil:
+	case !was && m.knownDown(r.id):
+		// The settings in use have just been seen to be down: the provider may have switched
+		// them off for the new ones, so a held change is tried now and not at the end of its wait.
+		hd.until, hd.onDeath = m.opt.Now(), false
+		m.queueReconcile()
+	case r.ok && hd.silent && !hd.onDeath && m.sharesWireguardKey(c):
+		// They answer again, after a try that was made while they did not.
+		m.waitForDeath(r.id, hd)
+	}
 }
 
 // acceptNewList takes the admin's new accepted list for the fragment that runs, when the

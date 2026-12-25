@@ -21,15 +21,21 @@ import (
 // hookUnits lets a test fail a start or a stop, or act at the moment a unit is read.
 type hookUnits struct {
 	*fakeUnits
-	startFail  atomic.Bool // the start of slot b fails
-	stopFail   atomic.Bool // every stop fails
-	statusFail atomic.Bool // every read of a unit fails
-	startsB    atomic.Int64
-	mu         sync.Mutex
-	onStatus   func(slot string)
+	startFail   atomic.Bool  // the start of slot b fails
+	startAFail  atomic.Int32 // this many starts of slot a fail
+	stopFail    atomic.Bool  // every stop fails
+	statusFail  atomic.Bool  // every read of a unit fails
+	statusFails atomic.Int32 // this many reads fail
+	startsB     atomic.Int64
+	mu          sync.Mutex
+	onStatus    func(slot string)
 }
 
 func (u *hookUnits) Start(ctx context.Context, slot string) error {
+	if slot == "a" && u.startAFail.Load() > 0 {
+		u.startAFail.Add(-1)
+		return errors.New("unit failed to start")
+	}
 	if slot == "b" {
 		u.startsB.Add(1)
 		if u.startFail.Load() {
@@ -47,7 +53,7 @@ func (u *hookUnits) Stop(ctx context.Context, slot string) error {
 }
 
 func (u *hookUnits) Status(ctx context.Context, slot string) (UnitStatus, error) {
-	if u.statusFail.Load() {
+	if u.statusFail.Load() || u.statusFails.Load() > 0 && u.statusFails.Add(-1) >= 0 {
 		return UnitStatus{}, errors.New("systemd did not answer")
 	}
 	u.mu.Lock()
@@ -65,7 +71,7 @@ func (u *hookUnits) setOnStatus(f func(slot string)) { u.mu.Lock(); u.onStatus =
 func (r *rig) hooked() *hookUnits {
 	u := &hookUnits{fakeUnits: r.units}
 	r.opts.Units = u
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	return u
 }
 
@@ -248,7 +254,7 @@ func TestAgentStartTakesOutARunningFragmentTheTableRefuses(t *testing.T) {
 	if err := r.m.saveState(); err != nil {
 		t.Fatal(err)
 	}
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 	r.eventually("the refused fragment is out of the running set", func() bool {
 		rec := r.runningRec(hexID(1))

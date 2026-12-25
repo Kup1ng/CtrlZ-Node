@@ -321,6 +321,13 @@ check_resolver /run/systemd/resolve/resolv.conf /etc/resolv.conf
 # >>> host downloads
 DOWNLOAD_UNITS="apt-daily.timer apt-daily.service apt-daily-upgrade.timer apt-daily-upgrade.service motd-news.timer motd-news.service esm-cache.service apt-news.service update-notifier-motd.timer update-notifier-motd.service fwupd-refresh.timer fwupd-refresh.service update-notifier-download.timer update-notifier-download.service"
 
+# snapd_off: an administrator masked the snap daemon, so nothing starts it, and it does not run. It then refreshes nothing, and its
+# client finds nobody to ask for a hold. One that is only disabled comes back: snapd.seeded.service starts its socket at the next boot.
+snapd_off() {
+	[ "$(systemctl is-enabled snapd.service 2>/dev/null </dev/null)" = masked ] || return 1
+	! systemctl is-active --quiet snapd.service >/dev/null 2>&1 </dev/null
+}
+
 stop_host_downloads() {
 	_failed=
 	for _u in $DOWNLOAD_UNITS; do
@@ -332,7 +339,7 @@ stop_host_downloads() {
 		systemctl mask --now "$_u" >/dev/null 2>&1 </dev/null || _failed="$_failed $_u"
 	done
 	if command -v snap >/dev/null 2>&1; then
-		snap refresh --hold >/dev/null 2>&1 </dev/null || _failed="$_failed snap-refresh-hold"
+		snap refresh --hold >/dev/null 2>&1 </dev/null || snapd_off || _failed="$_failed snap-refresh-hold"
 	fi
 	[ -z "$_failed" ] || die "the node is installed, but the host's own downloads could not be turned off:$_failed"
 }

@@ -91,7 +91,7 @@ func TestUpgradeToAHangingBinaryIsBlockedSoonAndRefusesNothing(t *testing.T) {
 	}
 }
 
-// INTN5: the two lanes' changes meet in removeConfigKeeping. XD's debt (a good file and an owed
+// INTN5: the two lanes' changes meet in the removal of a config. XD's debt (a good file and an owed
 // restore verdict) and XLAB's order (the address leaves the list, from every slot, before any handler
 // goes) must both hold when a config that runs with an old generation and an owed debt is removed:
 // the list never names it at a removal call, and nothing of it, debt or good file, comes back.
@@ -147,9 +147,9 @@ func TestRemovalWithAnOwedDebtAndAnOldGenerationLeavesTheListFirstAndForgetsTheD
 	}
 }
 
-// INTN5-r1-1: removeFromOld, the other caller of takeOutOfOld and finishOld, is the path of a config that
-// is not wanted and does not run but is still held by an older generation. Its copy's address leaves
-// draining[] before the handlers go, as on the active path (7.5).
+// INTN5-r1-1: a config that is not wanted and does not run but is still held by an older generation
+// takes the other path through removeConfigs. Its copy's address leaves draining[] before the
+// handlers go, as on the active path (7.5).
 func TestRemovalFromOldGenerationsLeavesDrainingBeforeTheHandlersGo(t *testing.T) {
 	r := newRig(t, func(tm *Timing) { tm.Drain = time.Hour }) // the old generation stays retired
 	r.start()
@@ -181,7 +181,7 @@ func TestRemovalFromOldGenerationsLeavesDrainingBeforeTheHandlersGo(t *testing.T
 	}
 	r.ctl.mu.Unlock()
 
-	r.m.removeFromOld(t.Context(), hexID(1))
+	r.m.removeConfigs(t.Context(), []string{hexID(1)}, false)
 
 	if removals.Load() < 3 {
 		t.Errorf("%d handler removals, want the old generation's rule, inbound and outbound", removals.Load())

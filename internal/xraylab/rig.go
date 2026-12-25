@@ -67,15 +67,43 @@ type Lab struct {
 func New(t testing.TB, mod func(*xray.Timing)) *Lab {
 	t.Helper()
 	bin := Binary(t)
-	// Not t.TempDir: the unix sockets under the root must fit the 108 bytes of sun_path, and the name of a
-	// test is part of that path there.
+	root := tempRoot(t)
+	layout := xrayrun.Layout{Etc: filepath.Join(root, "etc"), Lib: filepath.Join(root, "lib"), Run: filepath.Join(root, "run")}
+	sup := NewSupervisor(t, layout, filepath.Join(root, "work"))
+	l := build(t, bin, root, layout, sup, mod)
+	l.Sup = sup
+	return l
+}
+
+// NewHost builds a lab over the host's own paths (xrayrun.DefaultLayout) and units that the caller gives,
+// for the test against the real systemd. It writes under /etc/ctrlz and /usr/local/lib/ctrlz, so only a
+// throwaway host may run it: scripts/xray-systemd-lab.sh prepares one and refuses a host that looks like a
+// node. Lab.Sup is nil, and timing starts from the production values, not the lab's short ones.
+func NewHost(t testing.TB, units xray.Units, mod func(*xray.Timing)) *Lab {
+	t.Helper()
+	return build(t, Binary(t), tempRoot(t), xrayrun.DefaultLayout(), units, func(tm *xray.Timing) {
+		*tm = xray.DefaultTiming()
+		if mod != nil {
+			mod(tm)
+		}
+	})
+}
+
+// tempRoot is the lab's own directory. Not t.TempDir: the unix sockets under it must fit the 108 bytes of
+// sun_path, and the name of a test is part of that path there.
+func tempRoot(t testing.TB) string {
+	t.Helper()
 	root, err := os.MkdirTemp("", "xl")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
-	l := &Lab{T: t, Root: root, Bin: bin, Pub: &Pub{}, Alerts: &alert.Memory{}}
-	l.Layout = xrayrun.Layout{Etc: filepath.Join(root, "etc"), Lib: filepath.Join(root, "lib"), Run: filepath.Join(root, "run")}
+	return root
+}
+
+func build(t testing.TB, bin, root string, layout xrayrun.Layout, units xray.Units, mod func(*xray.Timing)) *Lab {
+	t.Helper()
+	l := &Lab{T: t, Root: root, Layout: layout, Bin: bin, Pub: &Pub{}, Alerts: &alert.Memory{}}
 	l.StateDir = filepath.Join(root, "state")
 	// What tmpfiles makes on a node: the slots' run directories, which the manager never creates.
 	for _, d := range []string{filepath.Join(l.Layout.Etc, "versions"), l.Layout.APIDir("a"), l.Layout.APIDir("b"),
@@ -96,14 +124,13 @@ func New(t testing.TB, mod func(*xray.Timing)) *Lab {
 	t.Cleanup(cancel)
 	go func() { _ = srv.Serve(ctx, ln) }()
 	l.Ctl = &xray.SockCtl{Path: filepath.Join(root, "ctl.sock")}
-	l.Sup = NewSupervisor(t, l.Layout, filepath.Join(root, "work"))
 
 	tm := LabTiming()
 	if mod != nil {
 		mod(&tm)
 	}
 	l.Opts = xray.Options{
-		Layout: l.Layout, StateDir: l.StateDir, Ctl: l.Ctl, Units: l.Sup, Prober: xray.SocksProber{Timeout: 4 * time.Second},
+		Layout: l.Layout, StateDir: l.StateDir, Ctl: l.Ctl, Units: units, Prober: xray.SocksProber{Timeout: 4 * time.Second},
 		Guard: newGuard(), Faults: agent.NewFaults(), Publish: l.Pub.Publish, Alert: l.Alerts,
 		Sockets: zeroSockets{}, AllowNoSockets: true,
 		BootID: func() string { return "lab-boot" },
@@ -225,6 +252,9 @@ func (l *Lab) Diag() string {
 	}
 	if u := hb.GetXrayUpgrade(); u != nil {
 		fmt.Fprintf(&b, "upgrade version %q ok %v blocked %v fetched %q\n", u.GetVersion(), u.GetOk(), u.GetBlocked(), u.GetFetched())
+	}
+	if l.Sup == nil {
+		return b.String() // the units are the host's: the test prints what systemd says of them
 	}
 	for _, s := range []string{"a", "b"} {
 		fmt.Fprintf(&b, "slot %s: active %v pid %d starts %d restarts %d output %q\n", s, l.Sup.Active(s), l.Sup.PID(s),

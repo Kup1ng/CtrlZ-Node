@@ -28,9 +28,16 @@ type UnitStatus struct {
 	// RestartSec before it starts it again. It is the one moment where Result and
 	// ExecMainStatus still tell how the process ended: starting the unit again resets
 	// Result to success and the new process clears ExecMainStatus (service_start and
-	// exec_status_start in systemd), and NRestarts moves only when the restart job is
-	// queued, at the end of that wait.
+	// exec_status_start in systemd). Only NRestarts outlives it, and it moves when the
+	// restart job is queued, at the end of that wait. systemd 254 and later names the
+	// time from there to the start auto-restart-queued, which is not this wait: the
+	// count already holds the end.
 	AutoRestart bool
+	// Stopping is ActiveState deactivating: the unit is being stopped and its process is still
+	// there, up to TimeoutStopSec (10 s, ctrlz-xray@.service) for one that ignores SIGTERM. The
+	// runner can give up on `systemctl stop` before that on a node in trouble. It is Active: what
+	// it holds has not left (7.5).
+	Stopping bool
 }
 
 // IsEnd reports whether the last end of the process is an *end* in the sense of 7.5
@@ -82,7 +89,8 @@ func (u SystemdUnits) Status(ctx context.Context, slot string) (UnitStatus, erro
 		n, _ := strconv.Atoi(v)
 		switch k {
 		case "ActiveState":
-			st.Active = v == "active" || v == "activating"
+			st.Active = v == "active" || v == "activating" || v == "deactivating"
+			st.Stopping = v == "deactivating"
 		case "SubState":
 			st.AutoRestart = v == "auto-restart"
 		case "MainPID":

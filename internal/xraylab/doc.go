@@ -21,7 +21,10 @@
 //     where the identified Unbound does.
 //
 // What it does not cover is named by the tests that need it: the uid of the process, nftables and the
-// guard, MemoryMax, the socket count of the kernel, and a host reboot. Those stay for the test servers.
+// guard, MemoryMax, the socket count of the kernel, and a host reboot. The first and the third, with the
+// unit itself and what systemd says of an end, are the business of the second lab on NewHost, which runs the
+// packaged ctrlz-xray@ unit under the runner's own systemd (scripts/xray-systemd-lab.sh). The rest stay for
+// the test servers.
 //
 // Where the rig differs from the host and the unit (a pass here does not prove these):
 //

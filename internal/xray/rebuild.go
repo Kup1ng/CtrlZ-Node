@@ -4,7 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
-	"os"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -65,7 +66,27 @@ type rebuildReq struct {
 	// fragment passed is in the slot, and a block by a crash or a start failure is not its doing
 	// (XU-r1-4). Nil while a pass has not finished its render.
 	inSlot map[string]bool
+	// leftOut is the changes this request renders no more (config id in hex to the wanted hash
+	// and list): their exit did not answer, or they stood in the way of a removal. The configs
+	// keep their running fragment in the next pass.
+	leftOut map[string]string
+	// due is the held changes that this request was a try of (config id in hex).
+	due map[string]bool
+	// probeFirst: the request is only the next try of held changes. They are probed alone
+	// first, so that a try that fails doubles no other exit's device or session.
+	probeFirst bool
 }
+
+// leaveOut takes a change out of this request.
+func (r *rebuildReq) leaveOut(c *cfgRec) {
+	if r.leftOut == nil {
+		r.leftOut = map[string]string{}
+	}
+	r.leftOut[c.hex] = c.hash + c.acc
+}
+
+// leftOutFor is false once the admin has edited the change again.
+func (r *rebuildReq) leftOutFor(c *cfgRec) bool { return r.leftOut[c.hex] == c.hash+c.acc }
 
 // candidateRefusal records the verdict of the release this request builds for a config, when that
 // release is not the running one, and says so. For the running release it records nothing, and the
@@ -95,6 +116,10 @@ func (m *Manager) queueRebuild(reason rbReason, version string) {
 	if m.rb == nil {
 		m.rb = &rebuildReq{reason: reason, version: version}
 	} else {
+		m.rb.probeFirst = false // something else was asked for too
+		if reason == rbRemove {
+			m.rb.retryAt = time.Time{} // a removal does not wait out another request's long wait
+		}
 		if !reason.waitsForDrain() && m.rb.reason.waitsForDrain() {
 			m.rb.reason = reason
 		}
@@ -151,7 +176,7 @@ func (m *Manager) upgradeView() *hubv1.XrayUpgradeState {
 }
 
 func (m *Manager) allowed() []string {
-	b, err := os.ReadFile(m.opt.Layout.Allow())
+	b, err := m.files.read(m.opt.Layout.Allow())
 	if err != nil {
 		return nil
 	}
@@ -192,7 +217,7 @@ func (m *Manager) pollCandidate(ctx context.Context, now time.Time) {
 		return
 	}
 	m.lastCand = now
-	if b, err := os.ReadFile(m.opt.Layout.Failed()); err == nil {
+	if b, err := m.files.read(m.opt.Layout.Failed()); err == nil {
 		lines := strings.Fields(string(b))
 		if len(lines) > 0 && xrayrun.ValidVersion(lines[0]) {
 			var ids [][]byte
@@ -218,7 +243,7 @@ func (m *Manager) pollCandidate(ctx context.Context, now time.Time) {
 			m.upgrade = upgradeState{version: lines[0], failed: ids, blocked: true, refusals: refusals}
 		}
 	}
-	b, err := os.ReadFile(m.opt.Layout.Candidate())
+	b, err := m.files.read(m.opt.Layout.Candidate())
 	if err != nil {
 		return
 	}
@@ -248,7 +273,13 @@ func (m *Manager) runRebuild(ctx context.Context) {
 	if rb == nil || !m.guardOn || m.cur == nil || ctx.Err() != nil || m.guardLost() {
 		return
 	}
-	if m.opt.Now().Before(rb.retryAt) {
+	// While the node is not well the rebuild waits and costs no try.
+	if m.opt.Now().Before(rb.retryAt) || m.hostFault() != "" {
+		return
+	}
+	// An end that was read and is not counted yet is counted first: the switch would take the new
+	// slot's process for the one that is watched and forget it (7.5 step 4).
+	if m.death != nil && IsEnd(m.death.result, m.death.exit) {
 		return
 	}
 	if m.socketsMissing() {
@@ -260,19 +291,30 @@ func (m *Manager) runRebuild(ctx context.Context) {
 	if m.st.Drain != nil {
 		if rb.reason.waitsForDrain() {
 			for _, id := range m.order {
-				if m.status[id] == nil || m.status[id].kind == kApplied && m.running(id) == nil {
+				if m.status[id] == nil {
 					m.setStatus(id, kPending, "", m.wanted[id].hash)
 				}
 			}
 			return
 		}
 		m.endDrain(ctx)
+		m.publish() // without its addresses, before the new slot listens on them
 	}
 	version := rb.version
 	if version == "" {
 		version = m.version
 	}
 	rb.refused, rb.inSlot = nil, nil // each pass judges again
+	// Noted before anything can end the request: whatever does, these have had their turn. One
+	// that the pass keeps out had none, and its time stands.
+	for _, c := range m.wanted {
+		if m.held(c) != nil && !m.waitsForAdmin(c) && !m.keptOut(c) {
+			if rb.due == nil {
+				rb.due = map[string]bool{}
+			}
+			rb.due[c.hex] = true
+		}
+	}
 	tbl, known := m.tableFor(version)
 	if !known {
 		// A release this build has no allow list for is judged by no other release's
@@ -288,18 +330,21 @@ func (m *Manager) runRebuild(ctx context.Context) {
 	port := FirstPort
 	for _, id := range m.order {
 		c := m.wanted[id]
-		if m.inSearch(id) {
+		if m.inSearch(id) || rb.probeFirst && m.held(c) == nil {
 			continue
 		}
 		if m.guardLost() {
 			return // the per-config tests take long: the watcher may have cut the slots meanwhile
+		}
+		if m.removalWaits() {
+			return // the request stays and costs no try; the removal goes first (removalWaits)
 		}
 		rec, ok, fatal := m.renderForRebuild(ctx, rb, version, tbl, idle, c, port)
 		if fatal {
 			m.rbFail(rb, m.fatalWhy())
 			return
 		}
-		if !ok {
+		if !ok && !rb.probeFirst {
 			// The wanted fragment is out (marked, refused, or waiting for the admin), but a
 			// generation of it runs: its last good fragment goes on (7.5 step 1,
 			// last_good), or the rebuild would take its exit away.
@@ -320,6 +365,13 @@ func (m *Manager) runRebuild(ctx context.Context) {
 	for _, r := range recs {
 		rb.inSlot[r.ID] = true
 	}
+	// Everything this request was for has been left out: no new slot is needed, and none is
+	// started that would double the other exits for nothing.
+	if rb.probeFirst && len(recs) == 0 || len(rb.leftOut) > 0 && rb.reason == rbAdd && !rb.isUpgrade() && !rb.stuck && !rb.allSilent &&
+		!m.removalIn(m.st.Slot) && sig == m.st.BaseSig && m.sameAsRunning(recs) {
+		m.rbDone(rb, false)
+		return
+	}
 	// The new slot must hold at least as many healthy configs as the old one. A config
 	// that the new release refuses in both of its fragments is missing from it, and so
 	// blocks an upgrade (7.7 steps 3 and 5).
@@ -329,7 +381,10 @@ func (m *Manager) runRebuild(ctx context.Context) {
 			need++
 		}
 	}
-	if m.guardLost() {
+	if rb.probeFirst {
+		need = len(recs) // wait for all of the changes that are tried
+	}
+	if m.guardLost() || m.removalWaits() {
 		return // nothing is written: the slot file holds every credential
 	}
 	// The idle slot may still run an older rendering: a rebuild that an agent restart cut
@@ -342,6 +397,9 @@ func (m *Manager) runRebuild(ctx context.Context) {
 		return
 	}
 	if err := m.writeSlotFiles(idle, version, recs); err != nil {
+		if m.writeActive() != nil {
+			return // the disk and not the rebuild: it waits and costs no try (hostFault)
+		}
 		m.rbFail(rb, "files")
 		return
 	}
@@ -374,7 +432,13 @@ func (m *Manager) runRebuild(ctx context.Context) {
 		m.abandonIdle(ctx, idle)
 		return
 	}
-	if serr == nil && (aerr != nil || processEnded(started, after)) {
+	if serr == nil && aerr != nil {
+		// An unreadable unit proves no end: nothing is marked, and the request is tried again.
+		m.abandonIdle(ctx, idle)
+		m.rbFail(rb, "units")
+		return
+	}
+	if serr == nil && processEnded(started, after) {
 		// The new slot's process ended before the switch: whatever this rebuild adds or
 		// changes is marked as the cause, as a trial's end is (7.5 step 4), and the old
 		// slot stays.
@@ -384,14 +448,75 @@ func (m *Manager) runRebuild(ctx context.Context) {
 		m.rbDone(rb, false)
 		return
 	}
-	if healthy < need && rb.reason != rbAllSilent && !m.changesNoFragment(rb, recs) {
-		// The new slot is no better: it is stopped and the old one stays (7.7 step 5). Only a
-		// request that changes no fragment is exempt (see changesNoFragment): one flapping
-		// exit must not keep the new address list out of the slot (R9, B5 r2-7).
+	if m.removalWaits() {
+		// A removal does not wait for the probes, and the set they ran on holds the removed exit.
+		// Nothing is judged from them.
 		m.abandonIdle(ctx, idle)
+		return
+	}
+	if rb.probeFirst {
+		// Only the changes that are tried again ran.
+		m.abandonIdle(ctx, idle)
+		if anyAnswered(results) {
+			rb.probeFirst = false
+			return // the next pass puts them in beside the others
+		}
+		for _, r := range recs {
+			if c := m.wanted[r.ID]; c != nil && m.held(c) != nil {
+				m.hold(c, m.holdKind(c.hex), notAnsweringText)
+			}
+		}
+		m.rbDone(rb, false)
+		return
+	}
+	// A change that does not answer never takes the place of a generation that does, whatever
+	// the count of healthy configs says: a new exit beside it must not make up the number.
+	if bad := m.unanswered(recs, results); len(bad) > 0 {
+		m.abandonIdle(ctx, idle)
+		for _, c := range bad {
+			rb.leaveOut(c)
+			// A candidate release's pass stamps nothing on the running one (D106): rbDone has
+			// these judged again, by the release that then runs.
+			if !rb.isUpgrade() {
+				m.hold(c, kLastGood, notAnsweringText)
+			}
+		}
+		return // the next pass carries their running fragments
+	}
+	removal := m.removalIn(m.st.Slot) && !rb.isUpgrade()
+	if healthy < need && rb.reason != rbAllSilent && !m.changesNoFragment(rb, recs) && !(removal && m.sameAsRunning(recs)) {
+		// The new slot is no better: it is stopped and the old one stays (7.7 step 5). Only a
+		// request that changes no fragment is exempt (changesNoFragment, and a removal): one
+		// flapping exit must not keep the new address list out of the slot (R9, B5 r2-7), or a
+		// removed credential in the process.
+		m.abandonIdle(ctx, idle)
+		others := m.changed(recs)
+		if removal && len(others) > 0 {
+			// Another change does not keep a removed exit in the process: the next pass
+			// carries only what runs, and that one switches.
+			for _, c := range others {
+				rb.leaveOut(c)
+			}
+			return
+		}
+		if !rb.isUpgrade() {
+			// Without this the change would stay pending with no reason and nobody would ask again.
+			for _, c := range others {
+				m.hold(c, m.holdKind(c.hex), blockedText)
+			}
+		}
 		m.blockUpgrade(rb)
 		m.rbDone(rb, false)
 		return
+	}
+	// The last look at the old slot's process, which the switch gives up. An end of it that fell
+	// into this rebuild is left to supervise, or it would be counted by nobody: no step of a
+	// search, and a quiet hour that names a cause the process ended without.
+	old, oerr := m.opt.Units.Status(ctx, m.st.Slot)
+	m.noteRead(oerr)
+	if oerr != nil || m.endUnread(old) {
+		m.abandonIdle(ctx, idle)
+		return // the request stays and costs no try
 	}
 	m.switchTo(ctx, rb, idle, version, sig, recs, results)
 	m.rbDone(rb, true)
@@ -405,6 +530,12 @@ func (m *Manager) changesNoFragment(rb *rebuildReq, recs []runRec) bool {
 	if rb.reason != rbBase || rb.isUpgrade() || rb.stuck || rb.allSilent {
 		return false
 	}
+	return m.sameAsRunning(recs)
+}
+
+// sameAsRunning: every config goes in with the hash that runs now, and no config that is
+// still wanted is left out.
+func (m *Manager) sameAsRunning(recs []runRec) bool {
 	in := map[string]bool{}
 	for _, r := range recs {
 		old := m.running(r.ID)
@@ -422,6 +553,56 @@ func (m *Manager) changesNoFragment(rb *rebuildReq, recs []runRec) bool {
 	return true
 }
 
+// changed are the configs that the new slot would run otherwise than the old one does.
+func (m *Manager) changed(recs []runRec) []*cfgRec {
+	var out []*cfgRec
+	for _, r := range recs {
+		old := m.running(r.ID)
+		if c := m.wanted[r.ID]; c != nil && (old == nil || old.Hash != r.Hash) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// guarded are the changes that would take the place of a generation and have to answer
+// themselves for it (mustAnswer).
+func (m *Manager) guarded(recs []runRec) []*cfgRec {
+	var out []*cfgRec
+	for _, c := range m.changed(recs) {
+		if m.running(c.hex) != nil && m.mustAnswer(c) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// unanswered are the guarded changes that did not answer.
+func (m *Manager) unanswered(recs []runRec, results map[string]probeResult) []*cfgRec {
+	var out []*cfgRec
+	for _, c := range m.guarded(recs) {
+		if !results[c.hex].ok {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func anyAnswered(results map[string]probeResult) bool {
+	for _, p := range results {
+		if p.ok {
+			return true
+		}
+	}
+	return false
+}
+
+// keptOut reports that no pass may try the wanted fragment of a config now: the crash search
+// holds the config, or its good fragment has to be back first.
+func (m *Manager) keptOut(c *cfgRec) bool {
+	return m.inSearch(c.hex) || m.running(c.hex) == nil && m.goodFirst(c)
+}
+
 // renderForRebuild is the wanted fragment of a config as the new slot would run it.
 // ok is false when the config stays out of it for now; fatal when the control
 // socket did not answer, which says nothing about the fragment.
@@ -430,9 +611,12 @@ func (m *Manager) renderForRebuild(ctx context.Context, rb *rebuildReq, version 
 	if m.st.Crashed[c.hex] == c.hash {
 		return runRec{}, false, false // nothing renders a marked hash (7.5 step 4)
 	}
-	if old == nil && m.debtHolds(c.hex, c) {
-		// The fragment that stopped the start waits behind the config's good one (reconcile,
-		// debtHolds): a rebuild must not run it ahead of the restore (XD r1-4).
+	if rb.leftOutFor(c) {
+		return runRec{}, false, false
+	}
+	if m.keptOut(c) {
+		// The fragment that stopped the start, or a held change, waits behind the config's good
+		// one (reconcile, goodFirst): a rebuild must not run it ahead of the restore (XD r1-4).
 		return runRec{}, false, false
 	}
 	res := tbl.Check(c.Fragment, c.Accepted)
@@ -663,8 +847,8 @@ func (m *Manager) markRebuildCrash(recs []runRec) {
 }
 
 func (m *Manager) dropSlotFile(slot string) {
-	_ = os.Remove(m.opt.Layout.SlotJSON(slot))
-	_ = os.Remove(m.opt.Layout.SlotVersion(slot))
+	m.files.remove(m.opt.Layout.SlotJSON(slot))
+	m.files.remove(m.opt.Layout.SlotVersion(slot))
 }
 
 // maxLongWaits is how many long waits an upgrade survives when the node itself fails.
@@ -686,11 +870,15 @@ func (m *Manager) rbFail(rb *rebuildReq, why string) {
 			// is owed a verdict waits for retestRestored or the next reconcile, not for this
 			// rebuild. Refusing it with the node's text would hide the crash for the whole
 			// outage and, with the retryAt, make the later verdict unreadable (XD r3-2).
-			if c := m.wanted[id]; c != nil && (m.st.Crashed[id] == c.hash || (m.running(id) == nil && m.debtHolds(id, c))) {
+			if c := m.wanted[id]; c != nil && (m.st.Crashed[id] == c.hash || (m.running(id) == nil && m.goodFirst(c))) {
 				continue
 			}
 			// A config whose old generation runs stays last_good, not refused (7.5 step 1).
-			m.refuse(m.wanted[id], m.running(id), "the rebuild of the Xray slot failed: "+why)
+			kind := kRefused
+			if m.running(id) != nil {
+				kind = kLastGood
+			}
+			m.showStatus(id, kind, "the rebuild of the Xray slot failed: "+why, m.wanted[id].hash)
 			m.status[id].retryAt = m.opt.Now().Add(wait)
 		}
 	}
@@ -719,14 +907,36 @@ func (m *Manager) rbDone(rb *rebuildReq, ok bool) {
 	}
 	if !ok {
 		m.baseRetry()
+		// A change that had joined a blocked upgrade has had no verdict: the running release
+		// takes it up. reconcile leaves alone what is held, marked or refused.
+		if rb.isUpgrade() {
+			m.queueReconcile()
+		}
 	}
 	m.rbEnded(rb)
+	m.judgeLeftOut(rb)
+	m.rearmHolds(rb.due)
+	_ = m.saveState() // a hold that ended with the request leaves the record
 }
 
-// dropRebuild forgets the queued request (the guard went off).
+// judgeLeftOut has a change that was left out without a hold (a candidate release's pass,
+// or one that stood in the way of a removal) tried on its own: nothing has judged it.
+func (m *Manager) judgeLeftOut(rb *rebuildReq) {
+	for id := range rb.leftOut {
+		if c := m.wanted[id]; c != nil && rb.leftOutFor(c) && m.held(c) == nil {
+			m.setStatus(id, kPending, "", c.hash)
+			m.queueReconcile()
+		}
+	}
+}
+
+// dropRebuild forgets the queued request (the guard went off, or what it was for has happened).
+// A change of the base that it carried is asked for again: a process that could not be stopped
+// runs on with the old refused addresses, and nothing else would rebuild it.
 func (m *Manager) dropRebuild() {
 	if rb := m.rb; rb != nil {
 		m.rb = nil
+		m.baseRetry()
 		m.rbEnded(rb)
 	}
 }
@@ -739,9 +949,12 @@ func (m *Manager) rbEnded(rb *rebuildReq) {
 }
 
 // probeAll probes every config of the new slot at once, again and again until the
-// healthy count reaches need or SwitchWait is over. The results of the last round
-// are what the new slot starts with.
+// healthy count reaches need and every guarded change has answered, or SwitchWait is over.
+// The count alone is not enough: another exit can make it up, and a change would then be
+// judged by its first probe, one lost or slow answer (a first WireGuard handshake) holding
+// it. The results of the last round are what the new slot starts with.
 func (m *Manager) probeAll(ctx context.Context, slot string, recs []runRec, need int, force bool) (map[string]probeResult, int) {
+	must := m.guarded(recs)
 	deadline := m.opt.Now().Add(m.t.SwitchWait)
 	results := map[string]probeResult{}
 	for {
@@ -768,7 +981,8 @@ func (m *Manager) probeAll(ctx context.Context, slot string, recs []runRec, need
 				n++
 			}
 		}
-		if n >= need || ctx.Err() != nil || !m.opt.Now().Before(deadline) {
+		answered := !slices.ContainsFunc(must, func(c *cfgRec) bool { return !results[c.hex].ok })
+		if n >= need && answered || ctx.Err() != nil || !m.opt.Now().Before(deadline) || m.removalWaits() {
 			return results, n
 		}
 		if !m.sleep(ctx, m.poll()) {
@@ -799,26 +1013,52 @@ func (m *Manager) switchTo(ctx context.Context, rb *rebuildReq, idle, version, s
 			wg = true
 		}
 	}
+	// A removed wireguard exit that the old process still holds counts too: hadWG does not
+	// outlive a restart of the agent. What was left in the new slot's letter went with its
+	// old process.
+	leaving := m.st.Leaving[:0]
+	for _, l := range m.st.Leaving {
+		if l.Slot == idle {
+			continue
+		}
+		wg = wg || l.WG
+		leaving = append(leaving, l)
+	}
+	m.st.Leaving = leaving
 	m.hadWG = false
+	// The new slot's file was written for this start. An older one that could not be written
+	// since may name a removed exit, so a drain must not be restarted from it.
+	stale := m.st.Stale
+	m.st.Stale = false
 	m.st.Slot, m.version, m.st.Version = idle, version, version
+	// The other slot is another one now: what was said of a stop that failed was of the old one.
+	m.idleStopFailed, m.restartStopFailed = false, false
+	m.silentAdds = 0
 	m.st.BaseSig = sig
 	m.st.Running = recs
 	m.st.Retired = nil
 	for _, r := range recs {
 		m.st.Gens[r.ID] = r.Gen
 		h := &health{}
+		if old := m.hl[r.ID]; old != nil && old.answered {
+			h.answered = slices.ContainsFunc(oldRunning, func(o runRec) bool { return o.ID == r.ID && o.Hash == r.Hash })
+		}
 		if p, ok := res[r.ID]; ok {
 			h.observe(p.ok, p.lat)
 		}
 		m.hl[r.ID] = h
 		m.nextPr[r.ID] = m.opt.Now().Add(m.spread(r.ID))
 		if c := m.wanted[r.ID]; c != nil && c.hash != r.Hash {
-			// A last-good generation carried over: the wanted fragment stays refused.
-			text := ""
-			if s := m.status[r.ID]; s != nil {
-				text = s.err
+			// A last-good generation carried over: the wanted fragment stays refused. A held
+			// change already says why, and stamping it again would end its hold.
+			if m.held(c) == nil {
+				text, again := "", time.Time{}
+				if s := m.status[r.ID]; s != nil && s.hash == c.hash {
+					text, again = s.err, s.retryAt // a failure of the node is tried again (rbFail)
+				}
+				m.setStatus(r.ID, kLastGood, text, c.hash)
+				m.status[r.ID].retryAt = again
 			}
-			m.setStatus(r.ID, kLastGood, text, c.hash)
 		} else {
 			m.setStatus(r.ID, kApplied, "", r.Hash)
 		}
@@ -828,19 +1068,14 @@ func (m *Manager) switchTo(ctx context.Context, rb *rebuildReq, idle, version, s
 			delete(m.hl, id)
 		}
 	}
-	// A config that kept its last_good status because a generation ran, but whose last
-	// fragment the new release refused as well, has nothing running now: it shows refused
-	// with the text, not a last good fragment that is not in use (B5 r1-3).
-	for _, id := range m.order {
-		if s := m.status[id]; s != nil && s.kind == kLastGood && m.running(id) == nil && !m.inSearch(id) {
-			m.setStatus(id, kRefused, s.err, s.hash)
-		}
-	}
 	if wg || rb.reason == rbAllSilent {
 		_ = m.opt.Units.Stop(ctx, oldSlot)
 		m.dropSlotFile(oldSlot)
 		m.st.Drain = nil
 	} else {
+		if stale {
+			m.dropSlotFile(oldSlot)
+		}
 		m.st.Drain = &drainRec{Slot: oldSlot, Version: oldVersion, Running: oldRunning,
 			Until: m.opt.Now().Add(m.t.Drain).UnixNano()}
 	}
@@ -898,7 +1133,15 @@ func (m *Manager) recover(ctx context.Context) {
 	// The slots are read whatever the guard says: a trial's verdict must not depend on
 	// whether the guard happens to be off at this start.
 	live, livePID := false, 0
-	if st, err := m.opt.Units.Status(ctx, m.st.Slot); err == nil && st.Active {
+	st, err := m.opt.Units.Status(ctx, m.st.Slot)
+	m.noteRead(err)
+	// Unknown is not down: a slot that answers its greeting serves, and the first list says so.
+	if m.unread && m.guardOn && !m.socketsMissing() && m.opt.Prober.Greet(ctx, socksAddr(m.st.Slot, DirectPort)) {
+		m.slotUp = true
+	}
+	// An unreadable unit proves nothing: its process may run on with everything it held.
+	unread := err != nil
+	if !unread && st.Active {
 		live, livePID = true, st.PID
 		// With the count missing a live slot is one whose stop failed: it is not adopted as
 		// up, and the tick stops it again (enforceNoCount).
@@ -907,25 +1150,51 @@ func (m *Manager) recover(ctx context.Context) {
 			m.watch = watchState{pid: st.PID, restarts: st.Restarts, known: true}
 		}
 	}
+	trial := m.st.Trial != nil
 	if t := m.st.Trial; t != nil {
 		m.st.Trial = nil
 		boot := m.opt.BootID()
-		same := live && livePID == t.PID && t.Boot == boot
+		// same: the trial's process runs, or for all that is known it may.
+		same := (live && livePID == t.PID || unread) && t.Boot == boot
 		switch {
 		case t.Boot == boot && !same && m.guardOn && !m.stoppedAtStart:
 			// A trial of this boot with another process: the process ended in it. Not when
 			// Run stopped the slots itself for a missing count (NX2-r1-1).
 			m.st.Crashed[t.Rec.ID] = t.Rec.Hash
+			// The mark says more than a hold of the same change did, and reconcile stamps it.
+			if h := m.holds[t.Rec.ID]; h != nil && h.hash == t.Rec.Hash {
+				delete(m.holds, t.Rec.ID)
+				delete(m.status, t.Rec.ID)
+			}
 		case t.Rec.Stateful:
 			// `rmo` would leave its device or session beside a second `ado`: step 5.
+			// Its rule and inbound go at once and its port stays reserved until it does.
+			if same && m.guardOn {
+				m.noteUnused(m.st.Slot, t.Rec)
+				m.tieLeaving(ctx)
+				m.st.Gens[t.Rec.ID] = t.Rec.Gen
+				_ = m.saveState()
+				m.takeOut(ctx, m.st.Slot, m.version, t.Rec.ID, t.Rec.Gen)
+			}
 			m.queueRebuild(rbAdd, "")
 		case same && m.guardOn:
-			m.removeHandlers(ctx, m.st.Slot, m.version, t.Rec)
+			m.discard(ctx, m.st.Slot, m.version, t.Rec)
 		}
 	}
-	if m.slotUp {
+	// Also in a live slot that is not adopted (the count is not proven yet): it may be taken
+	// up as it is, older generations and their credentials included. Only a unit that was read
+	// and is not active holds nothing; otherwise each one goes on record, its port reserved,
+	// until a call or the end of the process takes it out (sweepLeaving).
+	if live || unread {
+		var old []runRec
 		for _, rt := range m.st.Retired {
-			m.removeHandlers(ctx, m.st.Slot, m.version, rt.Rec)
+			m.noteLeaving(m.st.Slot, rt.Rec)
+			old = append(old, rt.Rec)
+		}
+		m.tieLeaving(ctx)
+		_ = m.saveState()
+		if m.guardOn {
+			m.takeOutNoted(ctx, m.st.Slot, m.version, old)
 		}
 	}
 	m.st.Retired = nil
@@ -936,6 +1205,12 @@ func (m *Manager) recover(ctx context.Context) {
 	// agent cut short leaves its idle slot running with credentials, and the next rebuild
 	// must not meet it (B5 r1-1).
 	m.abandonIdle(ctx, otherSlot(m.st.Slot))
+	m.sweepSlotTemps()
+	// An agent that was stopped in a live add may have written the file with the generation that
+	// was on trial: it is written from the record again, which holds the running set whole.
+	if trial {
+		_ = m.writeActive()
+	}
 	m.recheckRunning(ctx)
 	if !m.guardOn {
 		// The units are not tied to the agent: slots that outlived it keep serving, and
@@ -949,6 +1224,19 @@ func (m *Manager) recover(ctx context.Context) {
 	m.afterRestart()
 	m.refreshView()
 	m.publish()
+}
+
+// sweepSlotTemps deletes what a write of a slot file left when the agent or the power stopped it
+// between its temporary file and the rename (writeFile): a whole file with every credential of
+// that moment, which no later write or removal reaches. The store's own sweep covers only the
+// agent's state directory.
+func (m *Manager) sweepSlotTemps() {
+	dir := filepath.Dir(m.opt.Layout.SlotJSON("a"))
+	for _, name := range m.files.list(dir) {
+		if strings.HasPrefix(name, ".tmp-") {
+			m.files.remove(filepath.Join(dir, name))
+		}
+	}
 }
 
 // baseRetry lets a base change that ended without a switch be asked for again: the
@@ -975,18 +1263,27 @@ func (m *Manager) recheckRunning(ctx context.Context) {
 		// Fail closed, as applyOne does: with no table nothing can be judged, so nothing
 		// stays up on trust. The good files stay, since the refusal is about this agent
 		// build and not about the fragments (B5 r2-7).
-		for _, r := range append([]runRec(nil), m.st.Running...) {
-			m.removeConfigKeeping(ctx, r.ID, true)
+		running := append([]runRec(nil), m.st.Running...)
+		var ids []string
+		for _, r := range running {
+			ids = append(ids, r.ID)
+		}
+		m.removeConfigs(ctx, ids, true)
+		for _, r := range running {
 			m.setStatus(r.ID, kRefused, noTableRefusal, r.Hash)
 		}
 		return
 	}
-	for _, r := range append([]runRec(nil), m.st.Running...) {
-		res := tbl.Check(r.Frag, r.Accepted)
-		if res.OK() {
-			continue
+	var refused []runRec
+	var ids, texts []string
+	for _, r := range m.st.Running {
+		if res := tbl.Check(r.Frag, r.Accepted); !res.OK() {
+			refused, ids = append(refused, r), append(ids, r.ID)
+			texts = append(texts, issueText(res))
 		}
-		m.removeConfig(ctx, r.ID)
-		m.setStatus(r.ID, kRefused, "the running fragment is refused by the allow list now: "+issueText(res), r.Hash)
+	}
+	m.removeConfigs(ctx, ids, false)
+	for i, r := range refused {
+		m.setStatus(r.ID, kRefused, "the running fragment is refused by the allow list now: "+texts[i], r.Hash)
 	}
 }

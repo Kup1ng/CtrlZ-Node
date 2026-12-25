@@ -277,7 +277,14 @@ func TestSchemaFindings(t *testing.T) {
 
 // newFields are the fields of the JSON state files (JSONTypes) that came after N-1, which ignores
 // them, each with why that is safe.
-var newFields = map[string]string{}
+var newFields = map[string]string{
+	"internal/xray.persisted.Held":          "the changes that wait for an exit to answer; N-1 has no waiting: it tries such a change at once, which is what it always did with an edit",
+	"internal/xray.persisted.Leaving":       "what was removed and may still be in the process, port included; a way back stops both slots (apply.sh quiesce) before N-1 runs, so that process is gone and N-1 starts one from a file it renders from Running",
+	"internal/xray.persisted.Stale":         "the slot's file could not be written last time; N-1 writes that file again at its next change and renders it from Running, which is right in the state",
+	"internal/xray.persisted.NodeAddrs":     "the node's own addresses for a file written before the panel is heard; N-1 writes that file from agent.conf, the hub and the member table until the NodeConfig comes, as it always did",
+	"internal/xray.persisted.RestoreSearch": "which owed good fragments the crash search wrote; N-1 writes no debt from its search and treats this one like that of a failed start: it tests the fragment and puts it back",
+	"internal/xray.goodRec.Unproven":        "a file kept for a later edit and not proved by a quiet hour; N-1 takes it for a good one and puts it back at a third end; when it ends the process again, N-1's search takes it out",
+}
 
 // structFindings compares the recorded fields with the ones of this tree.
 func structFindings(old, now map[string][]string) (broken, came []string) {

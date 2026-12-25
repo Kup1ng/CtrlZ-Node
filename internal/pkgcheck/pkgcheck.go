@@ -256,7 +256,7 @@ var (
 	}
 	// noSwapUnits hold client addresses, queried names or keys in memory, and none of it may
 	// be written to the disk.
-	noSwapUnits = []string{"ctrlz-agent", "ctrlz-block", "ctrlz-dns", "ctrlz-proxy"}
+	noSwapUnits = []string{"ctrlz-agent", "ctrlz-block", "ctrlz-dns", "ctrlz-proxy", "ctrlz-xrayctl", "ctrlz-xray@"}
 	// xrayUnits are the units left out of the traceback rule. Their standard error goes to
 	// null, which the rule requires of them in its place, and their settings belong to the
 	// Xray work (p4b-proxy 7.5, 7.6).
@@ -895,8 +895,12 @@ func checkScripts(node, apply string, bad func(string, ...any)) {
 	if strings.Count(apply, "DPkg::Lock::Timeout=300") < 2 {
 		bad("apply.sh: the dry run and the real apt run must both wait for the dpkg lock (DPkg::Lock::Timeout=300)")
 	}
-	if !strings.Contains(apply, "systemd-timesyncd-") {
+	if !strings.Contains(apply, "set -- \"$@\" systemd-timesyncd-\n") {
 		bad("apply.sh: systemd-timesyncd must be removed inside the apt transaction that installs chrony")
+	}
+	// A host one Python update behind the bundle resolves only without the packages it holds and the node does not own.
+	if strings.Count(apply, "dry_run \"$@\"") < 2 || !strings.Contains(apply, "! of_the_node \"$f\"") {
+		bad("apply.sh: a set that does not resolve must be asked again without the host's own installed packages")
 	}
 	// Real apt refuses --no-download together with local .deb files, and a purge by
 	// hand runs without the dpkg lock wait and cannot be undone: with no package
@@ -1044,7 +1048,7 @@ func checkP4bUnits(units map[string]Unit, bad func(string, ...any)) {
 		{"ctrlz-block", "Service.MemoryMax", "512M"}, {"ctrlz-block", "Service.OOMScoreAdjust", "500"},
 		{"ctrlz-xrayctl", "Service.MemoryMax", "512M"}, {"ctrlz-xrayctl", "Service.TasksMax", "64"},
 		{"ctrlz-xray@", "Service.MemoryMax", "5G"}, {"ctrlz-xray@", "Service.LimitNOFILE", "262144"}, {"ctrlz-xray@", "Service.OOMScoreAdjust", "500"},
-		{"ctrlz-xray@", "Service.Restart", "always"},
+		{"ctrlz-xray@", "Service.Restart", "always"}, {"ctrlz-xray@", "Service.TimeoutStopSec", "10"},
 		{"ctrlz-dns", "Service.OOMScoreAdjust", "-500"}, {"ctrlz-agent", "Service.OOMScoreAdjust", "-500"},
 	} {
 		if got := val(c[0], c[1]); got != c[2] {

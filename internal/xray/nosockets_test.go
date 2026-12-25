@@ -15,7 +15,7 @@ import (
 func TestNoSlotStartsWithoutTheSocketCount(t *testing.T) {
 	r := newRig(t, nil)
 	r.opts.Sockets = nil
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 	r.config(xc(1, 7, 1, vless("198.51.100.7")))
 	r.waitState(1, kRefused)
@@ -36,7 +36,7 @@ func TestAllowNoSocketsStartsTheSlot(t *testing.T) {
 	r := newRig(t, nil)
 	r.opts.Sockets = nil
 	r.opts.AllowNoSockets = true
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 	r.config(xc(1, 7, 1, vless("198.51.100.7")))
 	r.waitState(1, kApplied)
@@ -53,7 +53,7 @@ func TestSlotLeftRunningIsStoppedWithoutTheSocketCount(t *testing.T) {
 		t.Fatal("the slot does not outlive the agent")
 	}
 	r.opts.Sockets = nil
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 	r.eventually("the slot is stopped", func() bool { return !r.units.get("a").active && !r.units.get("b").active })
 }
@@ -138,7 +138,7 @@ func TestSlotLeftRunningIsStoppedWhenTheCountFailsAtStart(t *testing.T) {
 	r.waitState(1, kApplied)
 	r.stop()
 	r.sockets.fail(errors.New("netlink refused"))
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 	r.eventually("the slot is stopped", func() bool { return !r.units.get("a").active && !r.units.get("b").active })
 }
@@ -149,7 +149,7 @@ func TestAllowNoSocketsHoldsWithAFailingCount(t *testing.T) {
 	r := newRig(t, nil)
 	r.opts.AllowNoSockets = true
 	r.sockets.fail(errors.New("account ctrlz-xray: unknown"))
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 	r.config(xc(1, 7, 1, vless("198.51.100.7")))
 	r.waitState(1, kApplied)

@@ -41,7 +41,7 @@ func TestRestartWithAFailingCountRefusesTheRunningConfigs(t *testing.T) {
 	r.stop()
 
 	r.sockets.fail(errors.New("netlink refused"))
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 	r.config(xc(1, 7, 1, vless("198.51.100.7")))
 	r.waitState(1, kRefused)

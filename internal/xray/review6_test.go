@@ -28,9 +28,10 @@ func TestThirdEndKeepsTheGoodFragmentOutUntilTheBinaryJudges(t *testing.T) {
 				time.Sleep(60 * time.Millisecond)
 				r.units.crashSeen("a", "signal", 0)
 			}
+			// The reason is on refused: the panel shows none on pending.
 			r.eventually("the config is out and owed a test", func() bool {
-				k, _ := r.stateOf(1)
-				return r.runningRec(hexID(1)) == nil && r.persisted().Restore[hexID(1)] == good.Hash && k == kPending
+				k, e := r.stateOf(1)
+				return r.runningRec(hexID(1)) == nil && r.persisted().Restore[hexID(1)] == good.Hash && k == kRefused && e == owedText
 			})
 			if _, ok := r.good(hexID(1)); !ok {
 				t.Fatal("the good file was deleted without a verdict")
@@ -68,10 +69,10 @@ func TestThirdEndKeepsTheGoodFragmentOutUntilTheBinaryJudges(t *testing.T) {
 		}
 		r.eventually("owed a test", func() bool { return len(r.persisted().Restore) == 1 })
 		r.setTestAnswer(func() error { return &CtlError{Exit: 23, Text: "failed to load config: old spelling"} })
-		r.waitState(1, kRefused)
-		if _, e := r.stateOf(1); !strings.Contains(e, "old spelling") {
-			t.Errorf("error %q does not carry the test's text", e)
-		}
+		r.eventually("refused with the test's text", func() bool {
+			k, e := r.stateOf(1)
+			return k == kRefused && strings.Contains(e, "old spelling")
+		})
 		r.eventually("the debt is gone with the good file", func() bool {
 			_, ok := r.good(hexID(1))
 			return !ok && len(r.persisted().Restore) == 0 && r.runningRec(hexID(1)) == nil

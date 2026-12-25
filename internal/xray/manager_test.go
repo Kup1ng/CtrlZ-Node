@@ -374,7 +374,7 @@ func TestThreeEndsPutTheLastGoodSetBack(t *testing.T) {
 }
 
 func TestSearchTakesOneConfigOutAtATimeAndGivesUpWhenNoneIsTheCause(t *testing.T) {
-	r := newRig(t, func(tm *Timing) { tm.QuietHour = 500 * time.Millisecond })
+	r := newRig(t, func(tm *Timing) { tm.QuietHour = searchQuiet })
 	r.start()
 	r.config(xc(1, 7, 1, vless("198.51.100.7")), xc(2, 8, 1, vless("198.51.100.8")))
 	r.waitState(1, kApplied)

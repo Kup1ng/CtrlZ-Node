@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -81,10 +82,58 @@ func binaryRefused(err error) bool {
 	return asCtl(err, &ce) && ce.Exit > 0
 }
 
-// stalled is a child that ran past its limit or that a signal ended.
+// `xray api` exits 1 when the slot's API did not take or did not answer the call, the same
+// status as when the API refused it (main/commands/all/api of the pinned release: every
+// failure ends in base.Fatalf). Only its words tell the two apart, and with them what may
+// be concluded: nothing was refused, and nothing is known to have been done.
+const (
+	// The dial blocks until the server answers, so a process that is stalled, starved or
+	// not listening yet ends here: nothing was sent.
+	apiNotDialled = "failed to dial unix://"
+	// The call was sent and no answer came within the client's limit, or the connection
+	// broke under it.
+	apiDeadline    = "rpc error: code = DeadlineExceeded"
+	apiUnavailable = "rpc error: code = Unavailable"
+	// common.ErrNoClue is what `rmi` of a tag that is not there answers (B0 E05).
+	apiNoSuchInbound = "not enough information for making a decision"
+)
+
+func ctlText(err error) string {
+	var ce *CtlError
+	if asCtl(err, &ce) {
+		return ce.Text
+	}
+	return ""
+}
+
+// apiUnanswered is an `api` call that got no answer: it says nothing about the fragment.
+func apiUnanswered(err error) bool {
+	if !binaryRefused(err) {
+		return false
+	}
+	t := ctlText(err)
+	return strings.Contains(t, apiNotDialled) || strings.Contains(t, apiDeadline) || strings.Contains(t, apiUnavailable)
+}
+
+// removalDone reports whether a removal call is known to have taken effect: it ran and
+// said so, or it said there is nothing under that tag. Anything else, a text this agent
+// does not know included, leaves the handler and the credential in it possibly live.
+func removalDone(op string, err error) bool {
+	if err == nil {
+		return true
+	}
+	return op == sock.OpRmIn && binaryRefused(err) && strings.Contains(ctlText(err), apiNoSuchInbound)
+}
+
+// stalled is a child that ran past its limit or that a signal ended, or a call that was
+// sent to the API and not answered in time. A dial that failed is not one: the fragment
+// never left this side.
 func stalled(err error) bool {
 	var ce *CtlError
-	return asCtl(err, &ce) && (ce.Exit == xrayrun.CtlTimeout || ce.Exit == xrayrun.CtlSignal)
+	if !asCtl(err, &ce) {
+		return false
+	}
+	return ce.Exit == xrayrun.CtlTimeout || ce.Exit == xrayrun.CtlSignal || (ce.Exit > 0 && strings.Contains(ce.Text, apiDeadline))
 }
 
 // binaryMissing is a binary that could not be executed at all.

@@ -126,7 +126,7 @@ func TestPutBackDoesNotRunAGoodFragmentTheTableRefuses(t *testing.T) {
 	if err := os.WriteFile(r.m.goodPath(hexID(1)), mustJSON(t, g), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 	r.eventually("running", func() bool { return r.runningRec(hexID(1)) != nil })
 	for i := 0; i < 3; i++ {

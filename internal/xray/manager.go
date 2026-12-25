@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/netip"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -39,6 +40,11 @@ type Timing struct {
 	ResolveEvery   time.Duration // 60 s
 	NoSearch       time.Duration // 24 h
 	LocationDown   time.Duration // 10 min
+	// RetryEvery is the first wait before a change whose exit did not answer is tried again
+	// (5 min, doubling to 1 h). RemoveBy is the longest a removed exit may stay in the active
+	// process before the slot is started again (5 min). Zero is 300 Ticks for either.
+	RetryEvery time.Duration
+	RemoveBy   time.Duration
 	// GuardSettle bounds the wait for the guard's first apply at the start of Run
 	// (30 s). Zero does not wait: the guard is read at once.
 	GuardSettle time.Duration
@@ -52,6 +58,7 @@ func DefaultTiming() Timing {
 		SwitchWait: 60 * time.Second, StartWait: 20 * time.Second, CandidateEvery: 5 * time.Second,
 		SocketEvery: 5 * time.Second, ResolveEvery: time.Minute, NoSearch: 24 * time.Hour,
 		LocationDown: 10 * time.Minute, GuardSettle: 30 * time.Second,
+		RetryEvery: 5 * time.Minute, RemoveBy: 5 * time.Minute,
 	}
 }
 
@@ -149,6 +156,11 @@ type Manager struct {
 	opt Options
 	t   Timing
 
+	// The seams of the walk test (seam.go). nap is nil outside it.
+	files fileStore
+	nap   func(time.Duration)
+	spawn func(func())
+
 	// Written by Config on the config worker's goroutine, read by the loop.
 	mu    sync.Mutex
 	snap  *snapshot
@@ -187,6 +199,10 @@ type Manager struct {
 	baseTried      string // the base signature a rebuild was last asked for
 	stopping       bool
 	stopFailed     bool // a stop of a slot with the guard off failed, and was alerted
+	// lastIdle paces superviseIdle; idleStopFailed is its own "alerted once", since
+	// stopFailed is cleared by every tick with the guard on.
+	lastIdle       time.Time
+	idleStopFailed bool
 
 	// The guard (5.5) is watched by its own goroutine, because the loop can be busy
 	// for minutes (a first import of 64 configs, a rebuild) and the open-proxy window
@@ -202,22 +218,53 @@ type Manager struct {
 	death *deathRec
 	// retryAt is when the loop looks again at what a transient failure left undone.
 	retryAt time.Time
+	// holds are the changes that wait because an exit did not answer, by config id.
+	holds map[string]*holdRec
+	// leaveNext paces the calls for what has not left a process yet.
+	leaveNext time.Time
+	// restartStopFailed: a stop of the active slot was refused and alerted (stopActive).
+	restartStopFailed bool
+	// The faults of the node that stop what goes in (hostFault): the last save of state.json
+	// failed (stateBad; st.Stale is the slot's file), or the last look at the active unit got no
+	// answer (unread). gated: the gate has shut since the loop last took up what waits. A fault
+	// can end again before the next tick, by any later write or look that works.
+	stateBad bool
+	unread   bool
+	gated    bool
+	// staged: replaceSet is deciding, so nothing is saved until it commits.
+	staged bool
+	// silentAdds is the live adds in a row that the active slot's API did not answer.
+	silentAdds int
+	// noWord is the calls through ctrlz-xrayctl in a row that came back with no verdict. It shuts
+	// no gate (the next call is how the node learns better); from stallsToVerdict on it is why a
+	// change waits (waiting). One lost call or one stall on a busy node says nothing.
+	noWord int
+	// wantedBad: the last write of wanted.json failed, so it may still hold a removed exit.
+	wantedBad bool
 
 	// 7.5 step 4
 	ends        int
 	lastEnd     time.Time
 	lastQuiet   time.Time
 	searchOut   []searchRec
+	searchBlind bool // an end came that no step of the search followed
 	noSearchTil time.Time
 	startFails  []time.Time
 	stalls      map[[32]byte]int // input hash to its run of timeouts or signals (stallVerdict)
 	rbBroken    bool             // a rebuild found that the new release's binary cannot run
 	rewrites    int
 	hangFails   int
-	lastHang    time.Time
-	downFault   bool
-	downEndsB   bool
-	downStartB  bool
+	hangPID     int // the process that missed the last greeting: a hang is three misses of one process
+	// hungPID is a hung process whose stop the runner gave up on while the unit was still
+	// deactivating; its end is counted once it is gone (supervise). 0 is none.
+	hungPID int
+	// gaveUp: a change of the set gave way to a removal, so replaceSet takes back what was
+	// decided. endDue: it was a third end, which reconcile asks again after the removals.
+	gaveUp, endDue bool
+	lastHang       time.Time
+	downFault      bool
+	downEndsB      bool
+	downStartB     bool
 
 	// rebuilds, 7.5 step 5 and 7.7
 	rb          *rebuildReq
@@ -259,6 +306,9 @@ func New(o Options) *Manager {
 		noHealthy: map[uint32]time.Time{}, alerted: map[uint32]bool{},
 		stuck:   newStuckState(),
 		guardEv: make(chan struct{}, 1),
+		holds:   map[string]*holdRec{},
+		files:   osFiles{},
+		spawn:   func(f func()) { go f() },
 	}
 }
 
@@ -340,7 +390,8 @@ func (m *Manager) Heartbeat(hb *hubv1.Heartbeat) {
 	}
 }
 
-// watchState follows the active slot's process between two looks.
+// watchState follows the active slot's process between two looks: its pid, and the
+// count of systemd's own restarts up to which every end has been judged.
 type watchState struct {
 	pid      int
 	restarts int
@@ -436,6 +487,7 @@ func (m *Manager) enforceNoCount(ctx context.Context) {
 	m.slotUp = false
 	m.watch = watchState{} // the stop is no end of the process
 	m.death = nil
+	m.hungPID = 0
 }
 
 // clearNoSocketsRefusals ends the refusals that a broken count caused, so the next step
@@ -466,7 +518,7 @@ func (m *Manager) refuseNoSockets() {
 				continue
 			}
 		}
-		m.setStatus(id, kRefused, noSocketsText, c.hash)
+		m.showStatus(id, kRefused, noSocketsText, c.hash)
 	}
 }
 
@@ -558,12 +610,44 @@ func (m *Manager) guardOff() {
 	m.slotUp = false
 	m.watch = watchState{}
 	m.death = nil
+	m.hungPID, m.endDue = 0, false // the stop is the guard's, and the slot that starts again is new
 	if d := m.st.Drain; d != nil {
 		m.dropSlotFile(d.Slot)
 		m.st.Drain = nil
 	}
 	m.dropRebuild()
 	_ = m.saveState()
+}
+
+// removalWaits reports that a newer NodeConfig, not yet taken, leaves out an exit of the one the
+// loop works on. Long work gives way to it: a pass over many configs takes minutes, in which a
+// removed exit would go on serving, or be put in for the first time, with no limit counting and no
+// alert. Only a removal does, so that a panel that sends often cannot keep a pass from ending.
+func (m *Manager) removalWaits() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.fresh {
+		return false
+	}
+	have := make(map[string]bool, len(m.snap.configs))
+	for _, c := range m.snap.configs {
+		have[c.hex] = true
+	}
+	for id := range m.wanted {
+		if !have[id] {
+			return true
+		}
+	}
+	// Before the panel is first heard nothing is wanted yet, and what runs is what a removal
+	// takes away: the set of a failed start or of a third end is tested in that time too.
+	if m.cur == nil {
+		for _, r := range m.st.Running {
+			if !have[r.ID] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // step takes the newest snapshot, if any, and reconciles.
@@ -582,8 +666,19 @@ func (m *Manager) step(ctx context.Context) {
 		}
 		sort.Slice(m.order, func(i, j int) bool { return m.order[i] < m.order[j] })
 		m.saveWanted(s.configs)
+		if !slices.Equal(m.st.NodeAddrs, s.addrs) {
+			m.st.NodeAddrs = s.addrs
+			_ = m.saveState()
+		}
 	}
 	if m.cur == nil {
+		// Nothing is wanted or removed before the panel is heard, but a slot that is down is
+		// started: an agent that was started again while the panel was away serves what it has.
+		if m.guardOn && !m.socketsMissing() && !m.slotUp {
+			m.ensureActive(ctx)
+			m.refreshView()
+			m.publish()
+		}
 		return
 	}
 	m.reconcile(ctx)
@@ -618,9 +713,9 @@ func (m *Manager) probeURLs() []string {
 
 // base is the input of the base configuration of a slot.
 func (m *Manager) base(slot string) baseInput {
-	var extra []netip.Addr
+	extra := slices.Clone(m.st.NodeAddrs)
 	if m.cur != nil {
-		extra = append(extra, m.cur.addrs...)
+		extra = slices.Clone(m.cur.addrs)
 	}
 	if m.opt.NodeAddrs != nil {
 		extra = append(extra, m.opt.NodeAddrs()...)
@@ -642,10 +737,15 @@ func (m *Manager) baseSignature() string {
 // ctlDo runs one ctl operation against a slot of a release.
 func (m *Manager) ctlDo(ctx context.Context, version, slot, op string, tags []string, stdin []byte) error {
 	err := m.opt.Ctl.Do(ctx, sock.CtlRun{Version: version, Op: op, Slot: slot, Tags: tags, Stdin: stdin})
-	if len(stdin) == 0 {
-		return err // a removal by tag carries no fragment
+	if len(stdin) != 0 { // a removal by tag carries no fragment
+		err = m.stallVerdict(version, op, stdin, err)
 	}
-	return m.stallVerdict(version, op, stdin, err)
+	if err != nil && (!binaryRefused(err) || apiUnanswered(err)) {
+		m.noWord++
+	} else {
+		m.noWord = 0
+	}
+	return err
 }
 
 func (m *Manager) testConfig(ctx context.Context, version string, cfg []byte) error {
@@ -731,7 +831,20 @@ func issueText(r xrayschema.Result) string {
 	return redact(t, nil)
 }
 
+// setStatus records a word on a config that may end its hold. A newer verdict on the held
+// fragment itself does (hold() sets one after this). A pending status judges nothing, and one
+// about the fragment that runs says nothing of the change that waits; an edit ends the hold in
+// reconcile.
 func (m *Manager) setStatus(id string, kind hubv1.XrayConfigStateKind, err, hash string) {
+	m.showStatus(id, kind, err, hash)
+	if h := m.holds[id]; h != nil && h.hash == hash && kind != kPending {
+		delete(m.holds, id)
+	}
+}
+
+// showStatus changes what a config shows and leaves its hold alone: for a failure of the
+// node itself, which judges no fragment.
+func (m *Manager) showStatus(id string, kind hubv1.XrayConfigStateKind, err, hash string) {
 	s := &cfgStatus{kind: kind, err: err, hash: hash}
 	// The verdict is about the wanted fragment together with its accepted list.
 	if c := m.wanted[id]; c != nil && c.hash == hash {
@@ -776,8 +889,32 @@ func (m *Manager) setFault(f hubv1.NodeFault, on bool) {
 	}
 }
 
+// settleStates is the one rule for a state that names a running exit, whatever took the exit
+// away: applied stands only while a generation of that very fragment runs, and last_good only
+// while a generation of the config runs. It sits where the view is built, so that no path has to
+// remember it: a failed start, a put back, a switch and an add that could not be tried again each
+// could leave an earlier word standing over a dark exit.
+func (m *Manager) settleStates() {
+	for id, s := range m.status {
+		r := m.running(id)
+		switch {
+		case s.kind == kApplied && (r == nil || r.Hash != s.hash):
+			s.kind, s.err = kPending, ""
+		case s.kind == kLastGood && r == nil:
+			// A held change says so in its own words, which name no previous settings then. It
+			// keeps its hold: a stamp would be taken for a verdict.
+			if c := m.wanted[id]; c != nil && m.held(c) != nil {
+				m.showHeld(c)
+			} else {
+				s.kind = kRefused
+			}
+		}
+	}
+}
+
 // refreshView rebuilds what Heartbeat reports.
 func (m *Manager) refreshView() {
+	m.settleStates()
 	v := &hbView{version: m.version}
 	ids := make([]string, 0, len(m.status))
 	for id := range m.status {
@@ -789,11 +926,21 @@ func (m *Manager) refreshView() {
 		raw, _ := hex.DecodeString(id)
 		sum, _ := hex.DecodeString(s.hash)
 		x := &hubv1.XrayConfigState{Id: raw, State: s.kind, Error: s.err}
+		// A change that waits for the node says so, over what the status says (waiting). The
+		// hash goes with it: the panel hides the text of a state about another fragment.
+		if c := m.wanted[id]; c != nil {
+			if text := m.waiting(c); text != "" {
+				x.State, x.Error = kRefused, text
+				if m.running(id) != nil {
+					x.State = kLastGood
+				}
+				sum, _ = hex.DecodeString(c.hash)
+			}
+		}
 		if len(sum) == 32 {
 			x.FragmentSha256 = sum
 		}
-		if r := m.running(id); r != nil && (s.kind == hubv1.XrayConfigStateKind_XRAY_CONFIG_STATE_KIND_APPLIED ||
-			s.kind == hubv1.XrayConfigStateKind_XRAY_CONFIG_STATE_KIND_LAST_GOOD) {
+		if r := m.running(id); r != nil && (x.State == kApplied || x.State == kLastGood) {
 			x.Healthy = m.effectiveHealthy(id)
 			if h := m.hl[id]; h != nil {
 				x.LatencyMs = h.published
@@ -819,7 +966,9 @@ func (m *Manager) refreshView() {
 // guard is off, Xray is down or the remote is marked stuck (6.4, 5.5).
 func (m *Manager) effectiveHealthy(id string) bool {
 	h := m.hl[id]
-	return h != nil && h.healthy && m.guardOn && m.slotUp && !m.downFault && !m.stuck.marked(id) &&
+	// downStartB is a slot that does not start. The other half of xray_down (three ends) is a
+	// fault for the hub and withdraws nothing: the slot was started again and serves.
+	return h != nil && h.healthy && m.guardOn && m.slotUp && !m.downStartB && !m.stuck.marked(id) &&
 		!m.socketsMissing() // defense in depth: no slot is published healthy with the bound off (NX-r3-3)
 }
 
@@ -975,6 +1124,9 @@ func (m *Manager) stopUnits(ctx context.Context, detail string) {
 			failed = true
 		}
 	}
+	// A process that could not be stopped runs on unwatched and can end unseen, so the quiet that
+	// follows proves nothing against what the search took out last.
+	m.searchBlind = m.searchBlind || failed && m.searching()
 	if failed && !m.stopFailed && m.opt.Alert != nil {
 		m.opt.Alert.Alert(alert.Alert{Code: "xray_slot_stop_failed", Detail: detail})
 	}

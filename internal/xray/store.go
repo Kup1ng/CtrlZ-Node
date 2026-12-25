@@ -1,11 +1,16 @@
 package xray
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/alert"
 )
 
 // The files of the manager (7.5). Everything under dir is the agent's alone (mode
@@ -43,14 +48,24 @@ type trialRec struct {
 
 // persisted is state.json.
 type persisted struct {
-	Slot    string            `json:"slot"`    // active slot, "a" when lost (7.7 step 6)
-	Version string            `json:"version"` // its release
-	Running []runRec          `json:"running"`
-	Retired []retiredRec      `json:"retired,omitempty"`
-	Drain   *drainRec         `json:"drain,omitempty"`
-	Trial   *trialRec         `json:"trial,omitempty"`
-	Crashed map[string]string `json:"crashed,omitempty"` // config id -> hash of the fragment that ended the process
-	Gens    map[string]int    `json:"gens,omitempty"`    // last generation of each config
+	Slot    string       `json:"slot"`    // active slot, "a" when lost (7.7 step 6)
+	Version string       `json:"version"` // its release
+	Running []runRec     `json:"running"`
+	Retired []retiredRec `json:"retired,omitempty"`
+	Drain   *drainRec    `json:"drain,omitempty"`
+	// Held is the changes that wait because an exit did not answer, by config id.
+	Held map[string]heldRec `json:"held,omitempty"`
+	// Leaving is what was removed or replaced and may still be in a slot's process.
+	Leaving []leavingRec `json:"leaving,omitempty"`
+	// Stale: the last write of the active slot's file failed, so it may name what Running
+	// does not. Until it is written no leaving record of that slot is dropped.
+	Stale bool `json:"stale_file,omitempty"`
+	// NodeAddrs are the addresses of the last NodeConfig, which the base of a slot file
+	// refuses (7.4): a file written before the panel is heard again holds them too.
+	NodeAddrs []netip.Addr      `json:"node_addrs,omitempty"`
+	Trial     *trialRec         `json:"trial,omitempty"`
+	Crashed   map[string]string `json:"crashed,omitempty"` // config id -> hash of the fragment that ended the process
+	Gens      map[string]int    `json:"gens,omitempty"`    // last generation of each config
 	// Restore is the configs whose good/ fragment is owed a -test before it goes back into the
 	// slot (config id to the hash of the good fragment). A third end or a failed start puts a
 	// config here when the ctl gave no verdict: the binary is never handed a fragment nothing
@@ -68,6 +83,9 @@ type persisted struct {
 	// judged: it stays held out until the good fragment is back, and nothing that comes out of
 	// the restore is stamped on it (XD r1-4).
 	RestoreStart map[string]bool `json:"restore_start,omitempty"`
+	// RestoreSearch marks the debts that the crash search wrote when it took a config out (7.5
+	// step 4). Such a debt is dropped when what is wanted is still what was taken out.
+	RestoreSearch map[string]bool `json:"restore_search,omitempty"`
 	// BaseSig is the signature of the base (the blocked ranges) that the active slot's
 	// process was started with: the slots outlive the agent, so a change of the node
 	// addresses while the agent was down is found by comparing it at the next start.
@@ -100,6 +118,9 @@ type goodRec struct {
 	// Accepted is the list the fragment was accepted with: a restored good fragment is judged
 	// by it and not by the list of the newer fragment that ended the process (B5 r3-2).
 	Accepted []string `json:"accepted,omitempty"`
+	// Unproven: no quiet hour has called it good. It is kept so that a failed start and the search
+	// can bring the exit back (keepUntried); a third end does not take it for good settings.
+	Unproven bool `json:"unproven,omitempty"`
 }
 
 // writeFile writes atomically: a temporary file in the directory, then a rename, so
@@ -140,17 +161,13 @@ func writeFile(path string, data []byte, mode fs.FileMode) error {
 	return nil
 }
 
-func readJSON(path string, v any) error {
-	f, err := os.Open(path)
+// decodeJSON reads one of the manager's files.
+func decodeJSON(s fileStore, path string, v any) error {
+	b, err := s.read(path)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Size() > maxStateFile {
-		return errors.New("xray: a state file is not a regular file of a sane size")
-	}
-	return json.NewDecoder(f).Decode(v)
+	return json.NewDecoder(bytes.NewReader(b)).Decode(v)
 }
 
 func (m *Manager) statePath(name string) string { return filepath.Join(m.opt.StateDir, name) }
@@ -159,18 +176,34 @@ func (m *Manager) goodPath(id string) string {
 }
 
 func (m *Manager) saveState() error {
+	if m.staged {
+		return nil // replaceSet saves what it commits, or nothing
+	}
+	m.st.Held = m.heldRecords()
 	b, err := json.Marshal(&m.st)
 	if err != nil {
 		return err
 	}
-	return writeFile(m.statePath("state.json"), b, 0o600)
+	err = m.files.write(m.statePath("state.json"), b, 0o600)
+	if err != nil && !m.stateBad && !m.st.Stale {
+		m.opt.Alert.Alert(alert.Alert{Code: "xray_slot_file_failed", Detail: "the state of the Xray slots could not be saved"})
+	}
+	m.stateBad = err != nil
+	m.gated = m.gated || m.stateBad
+	return err
 }
 
 func (m *Manager) loadState() {
 	var p persisted
-	if err := readJSON(m.statePath("state.json"), &p); err == nil {
+	if err := decodeJSON(m.files, m.statePath("state.json"), &p); err == nil {
 		m.st = p
 	}
+	m.fillMaps()
+	m.loadHolds()
+}
+
+// fillMaps gives the state read from JSON what the rest of the manager takes for there.
+func (m *Manager) fillMaps() {
 	// With the state lost, slot a and the lowest allowed version (7.7 step 6): the
 	// version is filled by the first start, which reads the allow file.
 	if m.st.Slot != "a" && m.st.Slot != "b" {
@@ -191,6 +224,9 @@ func (m *Manager) loadState() {
 	if m.st.RestoreStart == nil {
 		m.st.RestoreStart = map[string]bool{}
 	}
+	if m.st.RestoreSearch == nil {
+		m.st.RestoreSearch = map[string]bool{}
+	}
 	if m.st.Gens == nil {
 		m.st.Gens = map[string]int{}
 	}
@@ -202,22 +238,57 @@ func (m *Manager) saveWanted(cs []*cfgRec) {
 		f.Configs = append(f.Configs, wantedRec{ID: c.hex, Location: c.Location, Tag: c.Tag,
 			Priority: c.Priority, Fragment: c.Fragment, Accepted: c.Accepted})
 	}
-	if b, err := json.Marshal(f); err == nil {
-		_ = writeFile(m.statePath("wanted.json"), b, 0o600)
+	b, err := json.Marshal(f)
+	if err == nil {
+		err = m.files.write(m.statePath("wanted.json"), b, 0o600)
 	}
+	// Written again until it works (rewriteStale): the hub does not resend an unchanged config,
+	// and the older file still holds the credential of an exit that was removed since (7.5),
+	// which `upgrade xray` would also test. It shuts no gate: nothing runs from this file.
+	if err != nil && !m.wantedBad && !m.st.Stale && !m.stateBad {
+		m.opt.Alert.Alert(alert.Alert{Code: "xray_slot_file_failed", Detail: "the list of wanted Xray configs could not be saved"})
+	}
+	m.wantedBad = err != nil
 }
 
 func (m *Manager) readGood(id string) (goodRec, bool) {
 	var g goodRec
-	if readJSON(m.goodPath(id), &g) != nil || len(g.Frag) == 0 {
+	if decodeJSON(m.files, m.goodPath(id), &g) != nil || len(g.Frag) == 0 {
 		return goodRec{}, false
 	}
 	return g, true
 }
 
-func (m *Manager) writeGood(r runRec) {
-	b, _ := json.Marshal(goodRec{Hash: r.Hash, Frag: r.Frag, Location: r.Location, Priority: r.Priority, Stateful: r.Stateful, Accepted: r.Accepted})
-	_ = writeFile(m.goodPath(r.ID), b, 0o600)
+func (m *Manager) writeGood(r runRec) { m.saveGood(r.ID, goodOf(r)) }
+
+func goodOf(r runRec) goodRec {
+	return goodRec{Hash: r.Hash, Frag: r.Frag, Location: r.Location, Priority: r.Priority, Stateful: r.Stateful, Accepted: r.Accepted}
 }
 
-func (m *Manager) deleteGood(id string) { _ = os.Remove(m.goodPath(id)) }
+// keepUntried writes down the running generation of a config that has no good file, before
+// something takes it out of the process. With no file the exit would be gone from the node, and
+// an edit that waits for its answer would go in as a first add, which needs none (7.5).
+func (m *Manager) keepUntried(r runRec) goodRec {
+	g := goodOf(r)
+	g.Unproven = true
+	m.saveGood(r.ID, g)
+	return g
+}
+
+func (m *Manager) saveGood(id string, g goodRec) {
+	b, _ := json.Marshal(g)
+	_ = m.files.write(m.goodPath(id), b, 0o600)
+}
+
+func (m *Manager) deleteGood(id string) { m.files.remove(m.goodPath(id)) }
+
+// sweepGood leaves good/, which holds credentials, to what is wanted or runs. The statuses that
+// name the others are in memory: after a restart of the agent only the directory still knows of
+// a config that was not running when it was removed.
+func (m *Manager) sweepGood() {
+	for _, name := range m.files.list(filepath.Join(m.opt.StateDir, "good")) {
+		if id, ok := strings.CutSuffix(name, ".json"); ok && m.wanted[id] == nil && m.running(id) == nil {
+			m.deleteGood(id)
+		}
+	}
+}

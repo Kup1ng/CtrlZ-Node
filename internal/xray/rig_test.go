@@ -3,11 +3,16 @@ package xray
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -117,7 +122,7 @@ func (u *fakeUnits) Stop(_ context.Context, slot string) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	s := u.slots[slot]
-	s.active, s.pid, s.result, s.exit = false, 0, "success", 0
+	s.active, s.pid, s.result, s.exit, s.window = false, 0, "success", 0, false
 	s.stops++
 	return nil
 }
@@ -342,7 +347,7 @@ func newRig(t *testing.T, mod func(*Timing)) *rig {
 			return xrayschema.For(v)
 		},
 	}
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	return r
 }
 
@@ -351,6 +356,28 @@ func (r *rig) writeAllow(vs ...string) {
 	if err := os.WriteFile(r.layout.Allow(), []byte(strings.Join(vs, "\n")+"\n"), 0o644); err != nil {
 		r.t.Fatal(err)
 	}
+}
+
+// newManager is an agent on the rig's node.
+func (r *rig) newManager() *Manager {
+	m := New(r.opts)
+	m.files = patientFiles{}
+	return m
+}
+
+// patientFiles is the disk of the rig. Windows refuses a rename over a file that a test is
+// reading at that moment, which a node cannot do; a write that the agent takes for refused would
+// change what the test sees, so it is made again. A write that a test blocks on purpose keeps
+// failing.
+type patientFiles struct{ osFiles }
+
+func (f patientFiles) write(path string, data []byte, mode fs.FileMode) error {
+	err := f.osFiles.write(path, data, mode)
+	for i := 0; i < 5 && err != nil && runtime.GOOS == "windows"; i++ {
+		time.Sleep(time.Millisecond)
+		err = f.osFiles.write(path, data, mode)
+	}
+	return err
 }
 
 func (r *rig) start() {
@@ -442,6 +469,19 @@ func (r *rig) waitState(n byte, kind hubv1.XrayConfigStateKind) {
 	r.eventually(fmt.Sprintf("config %d in state %v", n, kind), func() bool { k, _ := r.stateOf(n); return k == kind })
 }
 
+// waitOwed waits until config n says, about exactly this wanted fragment, that it waits for its
+// good settings: the loop has seen the edit, and the panel shows the reason (refused, with the
+// hash of the fragment it speaks of).
+func (r *rig) waitOwed(n byte, frag string) {
+	r.t.Helper()
+	sum := sha256.Sum256([]byte(frag))
+	r.eventually(fmt.Sprintf("config %d waits for its good fragment and says so", n), func() bool {
+		return slices.ContainsFunc(r.hb().XrayConfigs, func(c *hubv1.XrayConfigState) bool {
+			return bytes.Equal(c.Id, cid(n)) && c.State == kRefused && c.Error == owedText && bytes.Equal(c.FragmentSha256, sum[:])
+		})
+	})
+}
+
 func (r *rig) slotJSON(slot string) string {
 	b, _ := os.ReadFile(r.layout.SlotJSON(slot))
 	return string(b)
@@ -453,7 +493,7 @@ func hexID(n byte) string { return hex.EncodeToString(cid(n)) }
 // fakes, while the slots keep running.
 func (r *rig) restart() {
 	r.stop()
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
 }
 
@@ -462,7 +502,13 @@ func (r *rig) restart() {
 
 func (r *rig) persisted() persisted {
 	var p persisted
-	b, _ := os.ReadFile(r.m.statePath("state.json"))
+	b, err := os.ReadFile(r.m.statePath("state.json"))
+	// Windows refuses to open a file in the moment the agent renames over it; an empty answer
+	// would read as a set with nothing in it.
+	for i := 0; i < 5 && err != nil && !errors.Is(err, fs.ErrNotExist); i++ {
+		time.Sleep(time.Millisecond)
+		b, err = os.ReadFile(r.m.statePath("state.json"))
+	}
 	_ = json.Unmarshal(b, &p)
 	return p
 }

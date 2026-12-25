@@ -39,7 +39,7 @@ func TestDNSDiskLimitsAreChecked(t *testing.T) {
 // MemorySwapMax removed or raised in a unit, the rule removed from checkUnits, and a temporary
 // directory, /dev/shm or PrivateIPC opened again in proxy or block.
 func TestNoSwapAndNoSharedMemoryIsChecked(t *testing.T) {
-	for _, n := range []string{"ctrlz-agent", "ctrlz-block", "ctrlz-dns", "ctrlz-proxy"} {
+	for _, n := range []string{"ctrlz-agent", "ctrlz-block", "ctrlz-dns", "ctrlz-proxy", "ctrlz-xrayctl", "ctrlz-xray@"} {
 		for _, to := range []string{"", "MemorySwapMax=1G\n"} {
 			root := copyTree(t)
 			mutate(t, root, "systemd/"+n+".service", "MemorySwapMax=0\n", to)

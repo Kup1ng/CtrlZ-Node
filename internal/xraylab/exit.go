@@ -31,6 +31,7 @@ type Exit struct {
 	routes map[string]string
 	conns  map[net.Conn]struct{}
 	closed bool
+	down   bool
 }
 
 // NewExit starts an exit and closes it when the test ends.
@@ -54,6 +55,14 @@ func NewExit(t testing.TB, name string) *Exit {
 	go e.accept()
 	t.Cleanup(e.Close)
 	return e
+}
+
+// SetDown makes the exit refuse every new CONNECT while down is true: a provider that is not ready for a
+// credential yet, or refuses it. The connections it already carries go on.
+func (e *Exit) SetDown(down bool) {
+	e.mu.Lock()
+	e.down = down
+	e.mu.Unlock()
 }
 
 // Port is the port of the SOCKS server.
@@ -217,8 +226,12 @@ func (e *Exit) serve(c net.Conn) {
 	target := net.JoinHostPort(host, strconv.Itoa(int(p[0])<<8|int(p[1])))
 	e.mu.Lock()
 	e.seen = append(e.seen, target)
-	to := e.routes[target]
+	to, down := e.routes[target], e.down
 	e.mu.Unlock()
+	if down {
+		_, _ = c.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0}) // general failure
+		return
+	}
 	if to == "" && strings.HasSuffix(host, ".lab") {
 		to = e.probe.Addr().String()
 	}

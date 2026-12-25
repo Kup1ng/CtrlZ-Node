@@ -55,12 +55,13 @@ func TestAgentStartStopsTheIdleSlotOfACutShortRebuild(t *testing.T) {
 	if err := os.WriteFile(r.layout.SlotJSON("b"), []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	r.m = New(r.opts)
+	r.m = r.newManager()
 	r.start()
-	r.eventually("the idle slot is stopped", func() bool { return !r.units.get("b").active })
-	if _, err := os.Stat(r.layout.SlotJSON("b")); err == nil {
-		t.Error("the idle slot's file, which holds credentials, stays")
-	}
+	// The file goes after the stop, so both are waited for.
+	r.eventually("the idle slot is stopped and its file, which holds credentials, is gone", func() bool {
+		_, err := os.Stat(r.layout.SlotJSON("b"))
+		return !r.units.get("b").active && err != nil
+	})
 	if !r.units.get("a").active {
 		t.Error("the active slot was stopped")
 	}
