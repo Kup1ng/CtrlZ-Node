@@ -24,6 +24,9 @@ package querypath_test
 //	cK-x.chain.ctrlzbad one CNAME a reply, up to K = labChainEnd
 //	x.sec.ctrlzbad      signed, with signatures that fail before the one that
 //	                    passes, under a trust anchor the lab gives both Unbounds
+//	x.to10.ctrlzbad     a referral with glue into 10.0.0.0/8; tocgn into
+//	                    100.64.0.0/10, tonode to the DNS_IP of another node of the
+//	                    PairTable, and toctl, the control, to a public address
 
 import (
 	"context"
@@ -152,6 +155,67 @@ type labSeen struct {
 	mu  sync.Mutex
 	// asked counts by name, type and which Unbound asked.
 	asked map[labQuestion]int
+
+	// forge makes every UDP query be answered by forged replies before the true
+	// one, and forged counts them.
+	forge  atomic.Bool
+	forged atomic.Int64
+	// The delegated server's UDP socket and the address a resolver last asked it
+	// from: a sprayer sends from the one to the other (spray).
+	tld      net.PacketConn
+	resolver atomic.Pointer[net.UDPAddr]
+
+	// rrl makes the delegated server limit its NXDOMAIN replies over UDP as an
+	// authority with response rate limiting does: per source and zone, past
+	// labRRL a second every other one is cut to TC=1 and the rest are dropped.
+	rrl                    atomic.Bool
+	rrlSlipped, rrlDropped atomic.Int64
+	rrlSecond              map[string]labBucket // under mu
+}
+
+const labRRL = 10
+
+type labBucket struct {
+	second int64
+	n      int
+}
+
+// limited counts an NXDOMAIN reply to from, and says whether it is past the limit
+// and then whether it goes out truncated or not at all.
+func (s *labSeen) limited(from *net.UDPAddr, qname string) (over, slip bool) {
+	labels := dns.SplitDomainName(strings.ToLower(qname))
+	if len(labels) == 0 {
+		return false, false
+	}
+	key, now := from.IP.String()+" "+labels[len(labels)-1], time.Now().Unix()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.rrlSecond == nil {
+		s.rrlSecond = map[string]labBucket{}
+	}
+	b := s.rrlSecond[key]
+	if b.second != now {
+		b = labBucket{second: now}
+	}
+	b.n++
+	s.rrlSecond[key] = b
+	return b.n > labRRL, b.n%2 == 0
+}
+
+// labForgedIP is what a forged reply says. No client may ever be given it.
+const labForgedIP = "11.6.6.6"
+
+// labForgery is a reply a spoofer off the path could send: the true source
+// address and the question as it was asked, but an ID it has to guess.
+func labForgery(r *dns.Msg, id uint16) *dns.Msg {
+	m := new(dns.Msg)
+	m.SetReply(r)
+	m.Id = id
+	m.Authoritative = true
+	if len(r.Question) == 1 {
+		m.Answer = []dns.RR{labA(r.Question[0].Name, labForgedIP, 3600)}
+	}
+	return m
 }
 
 type labQuestion struct {
@@ -212,8 +276,20 @@ func (a *labAuthority) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	}
 	q := r.Question[0]
 	a.seen.note(q, w.RemoteAddr())
+	from, udp := w.RemoteAddr().(*net.UDPAddr)
+	if udp && !a.root {
+		a.seen.resolver.Store(from)
+	}
 	if a.seen.cut.Load() {
 		return // as an authority beyond a cut link: no reply at all
+	}
+	if udp && a.seen.forge.Load() {
+		// They go first, from the address the resolver's socket is connected to.
+		for k := range uint16(4) {
+			if w.WriteMsg(labForgery(r, r.Id+1+k)) == nil {
+				a.seen.forged.Add(1)
+			}
+		}
 	}
 	if a.root {
 		a.rootAnswer(m, q)
@@ -221,12 +297,22 @@ func (a *labAuthority) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		a.zoneAnswer(m, q)
 	}
 	// A reply that does not fit goes back as TC=1, and the resolver asks over TCP.
-	if _, udp := w.RemoteAddr().(*net.UDPAddr); udp {
+	if udp {
 		size := 512
 		if o := r.IsEdns0(); o != nil {
 			size = min(int(o.UDPSize()), 1232)
 		}
 		m.Truncate(size)
+		if a.seen.rrl.Load() && !a.root && m.Rcode == dns.RcodeNameError {
+			if over, slip := a.seen.limited(from, q.Name); over {
+				if !slip {
+					a.seen.rrlDropped.Add(1)
+					return
+				}
+				a.seen.rrlSlipped.Add(1)
+				m.Truncated, m.Ns = true, nil
+			}
+		}
 	}
 	_ = w.WriteMsg(m)
 }
@@ -303,6 +389,13 @@ func (a *labAuthority) hostile(m *dns.Msg, q dns.Question, labels []string, noda
 		nodata()
 		return
 	}
+	if at, ok := labReferrals[labels[n-2]]; ok {
+		cut := labels[n-2] + ".ctrlzbad."
+		m.Authoritative = false
+		m.Ns = []dns.RR{labNS(cut, "ns."+cut)}
+		m.Extra = append(m.Extra, labA("ns."+cut, at, 300))
+		return
+	}
 	switch labels[n-2] {
 	case "fan":
 		if n < 3 {
@@ -375,6 +468,9 @@ func startLabAuthorities(t *testing.T, sec *labSigner) *labSeen {
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
 			t.Fatalf("authority tcp %s: %v", addr, err)
+		}
+		if !s.h.root {
+			seen.tld = pc
 		}
 		for _, srv := range []*dns.Server{{PacketConn: pc, Handler: s.h}, {Listener: ln, Handler: s.h}} {
 			started := make(chan struct{})

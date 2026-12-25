@@ -170,7 +170,9 @@ func (p Params) Validate() error {
 
 // tmpl is the one template of both processes. The branches on .Free are exactly
 // the keys SC 5.2a and T-559 list for the free process; everything outside them
-// is the same text.
+// is the same text. extended-statistics is on because Unbound prints unwanted.replies,
+// which checkUnwanted reads, only then; what it adds are counts by type and code, never a
+// name or an address.
 const tmpl = `# Written by ctrlz-agent. Do not edit: the agent refuses to start this
 # process when a pinned setting differs, and rewrites the file on change.
 server:
@@ -184,7 +186,7 @@ server:
     log-tag-queryreply: no
     val-log-level: 0
     statistics-interval: 0
-    extended-statistics: no
+    extended-statistics: yes
     directory: "{{.Dir}}"
     chroot: ""
     username: "{{.User}}"

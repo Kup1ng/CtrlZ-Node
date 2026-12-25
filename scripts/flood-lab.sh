@@ -1,8 +1,9 @@
 #!/bin/sh
 # The flood campaign of T-559 (internal/querypath/flood_lab_test.go and
-# flood_cases_lab_test.go): the node's query path, its two real Unbounds and its nftables
+# flood_cases_lab_test.go and flood_attack_lab_test.go): the node's query path, its two real Unbounds and its nftables
 # table under floods of spoofed and proven sources, of a second tenant and of DoT, in
-# recursive, upstream and hybrid mode, and with the authorities cut off. It needs what scripts/unbound-lab.sh needs
+# recursive, upstream and hybrid mode, with forged replies, forbidden delegations, a limiting
+# authority and FREE_IP on IPv6, and with the authorities cut off. It needs what scripts/unbound-lab.sh needs
 # (an installed unbound and nft, root or passwordless sudo) and conntrack (apt-get install
 # unbound nftables conntrack).
 #
@@ -11,7 +12,7 @@
 # sit on public-class addresses added to it, so nothing can leave the host, and the rules the
 # lab loads are gone with the namespace.
 #
-# It takes about nine minutes and is bounded at sixteen. The lines that start with FLOOD are
+# It takes about sixteen minutes (an estimate, not yet measured) and is bounded at twenty-five. The lines that start with FLOOD are
 # its figures, one a case. A skip is a failure.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -40,12 +41,12 @@ inner='
 set -eu
 PATH="$PATH:/usr/sbin:/sbin"
 ip link set lo up
-for a in 11.0.0.53 11.0.0.54; do ip addr add "$a/32" dev lo; done
+for a in 11.0.0.53 11.0.0.54 11.0.0.67 10.66.0.53 100.66.0.53 1.1.1.1; do ip addr add "$a/32" dev lo; done
 # As the node installer sets it: the Unbounds port ranges lie above.
 sysctl -qw net.ipv4.ip_local_port_range="10240 39999"
 ulimit -n 65536
 cd "$2"
-CTRLZ_FLOOD_NETNS=1 exec timeout 16m "$1" -test.run "^TestFloodLab\$" -test.v -test.timeout 15m
+CTRLZ_FLOOD_NETNS=1 exec timeout 25m "$1" -test.run "^TestFloodLab\$" -test.v -test.timeout 24m
 '
 status=0
 as_root unshare --net -- sh -c "$inner" sh "$dir/flood.test" "$here/internal/querypath" >"$dir/out" 2>&1 || status=$?

@@ -878,6 +878,18 @@ mutants:
       - pkg: ./internal/dns/wiresafe
         tests: [TestNoTypeExpandsItsRData]
 
+  # --- what a forged reply leaves behind (SC 11) ---
+  - id: free-unwanted-replies-never-printed
+    rule: free
+    why: Unbound prints unwanted.replies only under extended statistics, so with them off nobody hears that replies are being forged.
+    edits:
+      - file: internal/agent/unbound/config.go
+        old: "    extended-statistics: yes\n"
+        new: "    extended-statistics: no\n"
+    must_fail:
+      - pkg: ./internal/agent/unbound
+        tests: [TestUnwantedRepliesAlert, TestPinnedValues]
+
   # --- the node glue of the query path ---
   - id: n10-cache-holds-what-post-made
     rule: N10

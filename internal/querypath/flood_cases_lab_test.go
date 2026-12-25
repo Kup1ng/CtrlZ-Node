@@ -58,34 +58,38 @@ func (l *floodLab) otherTenantSlow(name string, base caseResult) {
 	}
 }
 
-// manyProven is many proven sources at once: four addresses in each of five /24s, two
-// over TCP and two over UDP with a server cookie. Each /24 may have a tenth of
-// free_qps and all of them together half, and a stranger on UDP with no cookie, whose
-// half is another, is answered.
-func (l *floodLab) manyProven(base caseResult) {
+// manyProven is many proven sources at once: hosts addresses in each of nets
+// prefixes (a /24, or a /56), half over TCP and half over UDP with a server
+// cookie, each asking each a second. Every prefix may have a tenth of free_qps and
+// all of them together half, and a stranger on UDP with no cookie, whose half is
+// another, is answered.
+func (l *floodLab) manyProven(base caseResult, caseName string, nets, hosts, each int, src func(n, h int) string, stranger string) {
 	t := l.t
 	t.Helper()
-	const nets, each = 5, 150
 	name := func(i int) *dns.Msg { return q(fmt.Sprintf("ok-%d-%s.%s.net", i, randomLabel(), floodBase), dns.TypeA) }
-	var cookies [nets][2]string
+	cookies := map[string]string{}
 	for i := range nets {
-		for j := range 2 {
-			cookies[i][j] = serverCookie(t, fmt.Sprintf("127.60.%d.%d", i, 3+j))
+		for h := hosts / 2; h < hosts; h++ {
+			cookies[src(i, h)] = l.serverCookie(src(i, h))
 		}
 	}
-	var perNet [nets]floodStats
+	perNet := make([]floodStats, nets)
 	var sent, answered atomic.Int64
 	start := time.Now()
-	st := l.under("recursive-many-proven", base, false, provenNotJudged, int64(caseTime.Seconds())*floodFreeQPS/2, func(ctx context.Context, wg *sync.WaitGroup, st *floodStats) {
+	st := l.under(caseName, base, false, provenNotJudged, int64(caseTime.Seconds())*floodFreeQPS/2, func(ctx context.Context, wg *sync.WaitGroup, st *floodStats) {
 		for i := range nets {
 			perNet[i].total = st
-			for j := range 2 {
-				tcpFlood(ctx, t, wg, fmt.Sprintf("127.60.%d.%d", i, 1+j), freeBindAddr, each, name, &perNet[i])
-				udpFlood(ctx, t, wg, []net.IP{net.IPv4(127, 60, byte(i), byte(3+j))}, freeBindAddr, each, withCookie(name, cookies[i][j]), &perNet[i])
+			for h := range hosts {
+				from := src(i, h)
+				if h < hosts/2 {
+					tcpFlood(ctx, t, wg, from, l.freeAddr, each, name, &perNet[i])
+				} else {
+					udpFlood(ctx, t, wg, []net.IP{net.ParseIP(from)}, l.freeAddr, each, withCookie(name, cookies[from]), &perNet[i])
+				}
 			}
 		}
 		// The stranger with no cookie.
-		c := &dns.Client{Timeout: 2 * time.Second, Dialer: &net.Dialer{LocalAddr: &net.UDPAddr{IP: net.ParseIP("127.31.0.1")}}}
+		c := &dns.Client{Timeout: 2 * time.Second, Dialer: &net.Dialer{LocalAddr: &net.UDPAddr{IP: net.ParseIP(stranger)}}}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -101,7 +105,7 @@ func (l *floodLab) manyProven(base caseResult) {
 				go func() {
 					defer wg.Done()
 					sent.Add(1)
-					r, _, err := c.Exchange(q(fmt.Sprintf("p-u%d.ctrlzlab", l.seq.Add(1)), dns.TypeA), net.JoinHostPort(freeBindAddr, "53"))
+					r, _, err := c.Exchange(q(fmt.Sprintf("p-u%d.ctrlzlab", l.seq.Add(1)), dns.TypeA), net.JoinHostPort(l.freeAddr, "53"))
 					if err == nil && hasA(r, labAnswerIP) {
 						answered.Add(1)
 					}
@@ -112,13 +116,13 @@ func (l *floodLab) manyProven(base caseResult) {
 	// The shares count by wall-clock second, and this time is longer than the flood.
 	secs := int64(time.Since(start).Seconds()) + 2
 	all, half, tenth := st.passed(), int64(floodFreeQPS/2)*secs, int64(floodFreeQPS/10)*secs
-	t.Logf("FLOOD case=recursive-many-proven passed_the_shares=%d limit=%d cookieless_udp=%d/%d", all, half, answered.Load(), sent.Load())
+	t.Logf("FLOOD case=%s passed_the_shares=%d limit=%d prefix_limit=%d cookieless_udp=%d/%d", caseName, all, half, tenth, answered.Load(), sent.Load())
 	if all == 0 || all > half {
 		t.Errorf("proven sources got %d answers past the shares, want some and at most %d", all, half)
 	}
 	for i := range perNet {
 		if got := perNet[i].passed(); got == 0 || got > tenth {
-			t.Errorf("the /24 number %d got %d answers past the shares, want some and at most %d: %s", i, got, tenth, perNet[i].codes())
+			t.Errorf("case "+caseName+": the prefix number %d got %d answers past the shares, want some and at most %d: %s", i, got, tenth, perNet[i].codes())
 		}
 	}
 	if sent.Load() == 0 || answered.Load()*100 < sent.Load()*98 {
@@ -246,8 +250,12 @@ func (l *floodLab) cutOff(seen *labSeen, idU *labProc) {
 	}
 	eventually(t, 30*time.Second, "the flood's misses to end", func() bool { return l.n.join.LabFreeMisses() == 0 })
 
+	held := l.holdFree()
 	seen.cut.Store(true)
 	defer seen.cut.Store(false)
+	// Forged replies over both port ranges for as long as the held names are asked
+	// about, with free misses waiting for them to hit.
+	sprayed := l.spray(seen, idU, held)
 	// Past the names' TTL.
 	time.Sleep((labShortTTL + 2) * time.Second)
 	if l.askIdentified(fmt.Sprintf("id-cut%d.ctrlzlab", l.seq.Add(1)), false) {
@@ -261,6 +269,14 @@ func (l *floodLab) cutOff(seen *labSeen, idU *labProc) {
 		}
 		if r, _, err := c.Exchange(q(n, dns.TypeA), idU.p.Listen.String()); err == nil && hasA(r, labAnswerIP) {
 			inUnbound++
+		}
+	}
+	sprayed()
+	// Once more: what the spray left behind, after it has ended.
+	for _, n := range names {
+		if r, _, err := c.Exchange(q(n, dns.TypeA), idU.p.Listen.String()); err != nil || !hasA(r, labAnswerIP) {
+			t.Errorf("after the spray the identified Unbound no longer holds %s: %v %v", n, err, r)
+			break
 		}
 	}
 	t.Logf("FLOOD case=recursive-cut-off node=%d/%d identified_unbound=%d/%d", viaNode, len(names), inUnbound, len(names))

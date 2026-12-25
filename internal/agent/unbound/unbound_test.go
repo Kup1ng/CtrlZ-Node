@@ -136,7 +136,7 @@ func TestPinnedValues(t *testing.T) {
 	for name, conf := range map[string]string{"identified": id, "free": fr} {
 		for _, want := range []string{
 			"verbosity: 0", "use-syslog: no", `logfile: "/dev/null"`, "log-queries: no", "log-replies: no", "log-servfail: no",
-			"log-local-actions: no", "log-tag-queryreply: no", "val-log-level: 0", "use-caps-for-id: yes",
+			"log-local-actions: no", "log-tag-queryreply: no", "val-log-level: 0", "statistics-interval: 0", "extended-statistics: yes", "use-caps-for-id: yes",
 			"max-sent-count: 32", "discard-timeout: 1900", "wait-limit: 1000", `trust-anchor-file: "/usr/share/dns/root.key"`,
 		} {
 			if !strings.Contains(conf, "\n    "+want+"\n") {
@@ -432,14 +432,21 @@ func TestDoNotQueryChangeReloadsKeepingCache(t *testing.T) {
 	}
 }
 
+// The fake prints the counter as Unbound does, only under extended-statistics: with them off in the
+// file, the agent read a line that never came and the alert was dead. Catches the mutant
+// free-unwanted-replies-never-printed.
 func TestUnwantedRepliesAlert(t *testing.T) {
-	s, r, _, al := newSup(t, "1.19.2", "32768 39999")
+	s, r, f, al := newSup(t, "1.19.2", "32768 39999")
 	ctx := context.Background()
 	_ = s.Start(ctx, Identified, nil)
 	n := "0"
 	r.Reply = func(c fake.Call) ([]byte, error) {
 		if c.Name == "unbound-control" {
-			return []byte("total.num.queries=5\nunwanted.replies=" + n + "\n"), nil
+			out := "total.num.queries=5\n"
+			if strings.Contains(f.Get("/etc/ctrlz/unbound/identified.conf"), "\n    extended-statistics: yes\n") {
+				out += "unwanted.replies=" + n + "\n"
+			}
+			return []byte(out), nil
 		}
 		return []byte("active\n"), nil
 	}

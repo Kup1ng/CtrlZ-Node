@@ -46,6 +46,24 @@ func TestMakeVerify(t *testing.T) {
 	}
 }
 
+// The two edges of the window of RFC 9018 4.3 (T-559): valid at one hour old and five minutes ahead, not a second beyond.
+// Mutations: compare with >= at either edge; widen either bound by a second.
+func TestWindowEdges(t *testing.T) {
+	j, _ := New()
+	base := time.Unix(1_800_000_000, 0)
+	j.now = func() time.Time { return base }
+	sc := j.Make(client, src)
+	for age, want := range map[time.Duration]bool{
+		time.Hour: true, time.Hour + time.Second: false,
+		-5 * time.Minute: true, -5*time.Minute - time.Second: false,
+	} {
+		j.now = func() time.Time { return base.Add(age) }
+		if got := j.Verify(client, sc, src); got != want {
+			t.Errorf("a cookie %v old: valid %v, want %v", age, got, want)
+		}
+	}
+}
+
 func TestWindowAndRotation(t *testing.T) {
 	j, _ := New()
 	base := time.Unix(1_800_000_000, 0)

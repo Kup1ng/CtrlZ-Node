@@ -71,6 +71,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Shared/wire"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/fakehub"
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/nets"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/nft"
 	agentunbound "github.com/Kup1ng/CtrlZ-Node/internal/agent/unbound"
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/listen"
@@ -137,7 +138,12 @@ func applyLabNft(t *testing.T) {
 		t.Fatal(err)
 	}
 	conf += "\ntable inet flood_ct {\n\tchain flood_in { type filter hook input priority filter; ct state new counter; }\n" +
-		"\tchain flood_out { type filter hook output priority filter; ct state new counter; }\n}\n"
+		"\tchain flood_out { type filter hook output priority filter; ct state new counter; }\n" +
+		// The connection flood comes from the node's own host, so its packets pass the
+		// output hook, which the node's table leaves alone. A real client's to port 53
+		// are never tracked; left tracked, this flood would fill the namespace's table
+		// and drop the identified client's packets for a reason no node has.
+		"\tchain flood_raw { type filter hook output priority raw; ip saddr 127.12.0.0/16 notrack; ip daddr 127.12.0.0/16 notrack; }\n}\n"
 	cmd := exec.Command("nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(conf)
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -179,7 +185,12 @@ func startFarClient(t *testing.T) {
 // which shows that the wire carries. The connection to port 853 is the control: nothing
 // takes that port out of the connection tracking.
 func TestFloodFarClient(t *testing.T) {
-	if os.Getenv("CTRLZ_FLOOD_FAR") != "1" {
+	switch os.Getenv("CTRLZ_FLOOD_FAR") {
+	case "1":
+	case "spray":
+		farSpray(t)
+		return
+	default:
 		t.Skip("the flood lab's client in its other namespace")
 	}
 	for _, at := range []string{identifiedIP, freeBindAddr} {
@@ -269,6 +280,7 @@ func checkConntrack(t *testing.T, recursive bool) {
 
 type labProc struct {
 	p    agentunbound.Params
+	conf string
 	cmd  *exec.Cmd
 	done chan struct{}
 }
@@ -312,6 +324,14 @@ func startLabUnbound(t *testing.T, bin, dir, name string, kind agentunbound.Kind
 		}
 	}
 	p.User, p.IPv6 = "root", false
+	// What the agent gives both processes from the PairTable (SC 5.2a): no
+	// delegation may send them to a node.
+	var nodes [][]netip.Prefix
+	for _, ne := range storetest.Table(3, 0).Nodes {
+		a, _ := netip.AddrFromSlice(ne.DnsIp)
+		nodes = append(nodes, nets.ForAddr(a))
+	}
+	p.DoNotQuery = nets.Merge(nodes...)
 	p.TrustAnchor, p.RootHints = filepath.Join(dir, "anchor.key"), filepath.Join(dir, "root.hints")
 	conf, err := agentunbound.Render(p)
 	if err != nil {
@@ -326,7 +346,7 @@ func startLabUnbound(t *testing.T, bin, dir, name string, kind agentunbound.Kind
 	if err := os.WriteFile(path, []byte(conf), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	proc := &labProc{p: p, cmd: exec.Command(bin, "-d", "-c", path), done: make(chan struct{})}
+	proc := &labProc{p: p, conf: path, cmd: exec.Command(bin, "-d", "-c", path), done: make(chan struct{})}
 	out := &tailBuf{}
 	proc.cmd.Stdout, proc.cmd.Stderr = out, out
 	t.Cleanup(func() {
@@ -403,6 +423,14 @@ type floodLab struct {
 	ver  uint64
 	free *labProc
 	seq  atomic.Uint64
+
+	// Where the free clients ask and where the proven one asks from: FREE_IP is
+	// IPv4 but in the cases of one /56.
+	freeAddr, provenSrc string
+	// The zone of the identified client's names, and how often it asks over TCP:
+	// one query in tcpEvery.
+	idZone   string
+	tcpEvery int
 }
 
 func startFloodLab(t *testing.T, idU, freeU *labProc) *floodLab {
@@ -442,7 +470,7 @@ func startFloodLab(t *testing.T, idU, freeU *labProc) *floodLab {
 		})
 	})
 	n.ports = ports
-	l := &floodLab{t: t, n: n, s: s, ver: 1, free: freeU}
+	l := &floodLab{t: t, n: n, s: s, ver: 1, free: freeU, freeAddr: freeBindAddr, provenSrc: provenIP, idZone: "ctrlzlab", tcpEvery: 10}
 	l.ready()
 	return l
 }
@@ -458,7 +486,7 @@ func (l *floodLab) ready() {
 		}
 		// Which of the two is silent, and what each says to one plain question.
 		l.t.Logf("identified answered=%v, free rcode=%d (-1 is no reply), free health=%+v, free misses=%d", id, free, l.n.join.LabFreeHealth(), l.n.join.LabFreeMisses())
-		for _, at := range []string{identifiedIP, freeBindAddr} {
+		for _, at := range []string{identifiedIP, l.freeAddr} {
 			for _, network := range []string{"udp", "tcp"} {
 				c := &dns.Client{Net: network, Timeout: 3 * time.Second}
 				r, _, err := c.Exchange(q("ok-why.ctrlzlab", dns.TypeA), net.JoinHostPort(at, "53"))
@@ -516,8 +544,8 @@ func (l *floodLab) askIdentified(name string, tcp bool) bool {
 
 // askProven is one free query over TCP; -1 is no reply.
 func (l *floodLab) askProven(name string) int {
-	d := &net.Dialer{Timeout: 5 * time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(provenIP)}}
-	cn, err := d.Dial("tcp", net.JoinHostPort(freeBindAddr, "53"))
+	d := &net.Dialer{Timeout: 5 * time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(l.provenSrc)}}
+	cn, err := d.Dial("tcp", net.JoinHostPort(l.freeAddr, "53"))
 	if err != nil {
 		return -1
 	}
@@ -783,12 +811,12 @@ func (l *floodLab) measure(d time.Duration, comToo bool) caseResult {
 	}
 	every(40*time.Millisecond, func(i int) {
 		// Half the names are twenty that the cache holds, half are new.
-		name := fmt.Sprintf("id-c%d.ctrlzlab", i%20)
+		name := fmt.Sprintf("id-c%d.%s", i%20, l.idZone)
 		if i%2 == 1 {
-			name = fmt.Sprintf("id-n%d.ctrlzlab", l.seq.Add(1))
+			name = fmt.Sprintf("id-n%d.%s", l.seq.Add(1), l.idZone)
 		}
 		start := time.Now()
-		ok := l.askIdentified(name, i%10 == 0)
+		ok := l.askIdentified(name, i%l.tcpEvery == 0)
 		took := time.Since(start)
 		mu.Lock()
 		defer mu.Unlock()
@@ -968,6 +996,7 @@ func TestFloodLab(t *testing.T) {
 	t.Setenv("SSL_CERT_FILE", caFile)
 	sec := newLabSigner(t)
 	seen := startLabAuthorities(t, sec)
+	glue := startLabGlue(t)
 	startLabUpstreams(t, cert)
 	applyLabNft(t)
 	startFarClient(t)
@@ -990,7 +1019,8 @@ func TestFloodLab(t *testing.T) {
 	l.flooded("recursive-spoofed-hostile", base, false, udp(spoofed(), floodRate, hostileName))
 	l.oneSource(base)
 	l.responseBytes(base)
-	l.manyProven(base)
+	// Eight prefixes and not five: five at a tenth each are the half already, so only more of them show the bound of the half.
+	l.manyProven(base, "recursive-many-proven", 8, 4, 150, func(n, h int) string { return fmt.Sprintf("127.60.%d.%d", n, 1+h) }, "127.31.0.1")
 	l.sweep(base, seen)
 	l.apexDoT(base, seen)
 	checkConntrack(t, true)
@@ -1041,9 +1071,32 @@ func TestFloodLab(t *testing.T) {
 	base = l.baseline("recursive-again-baseline", false)
 	l.killFree(base)
 
-	// Last, because it takes the authorities away.
 	l.free = startLabUnbound(t, bin, dir, "free", agentunbound.Free)
 	l.ready()
+	base = l.baseline("attack-baseline", false)
+	l.forgedAuthority(base, seen, idU)
+	l.forgedUpstream()
+	l.apply(l.config(commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE))
+	base = l.baseline("delegation-baseline", false)
+	l.delegations(base, glue)
+	l.connectionFlood(base)
+	l.sharedPrefix(base)
+	l.authorityRRL(base, seen)
+	// The free Unbound starts again: what it learnt of a server that was silent to
+	// it is not the next case's.
+	l.free.kill()
+	l.free = startLabUnbound(t, bin, dir, "free", agentunbound.Free)
+	l.ready()
+	base = l.baseline("all-together-baseline", false)
+	l.allTogether(base, seen, idU, glue)
+	l.free.kill()
+	l.free = startLabUnbound(t, bin, dir, "free", agentunbound.Free)
+	l.ready()
+
+	l.oneAndFive56()
+
+	// Last, because it takes the authorities away.
+	l.apply(l.config(commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE))
 	l.cutOff(seen, idU)
 }
 
@@ -1057,7 +1110,7 @@ func (l *floodLab) oneSource(base caseResult) {
 	// needs, which is not what this case is about. Past the limit the flood gets
 	// SERVFAIL, which counts as past the shares all the same.
 	name := func(i int) *dns.Msg { return q(fmt.Sprintf("ok-%d-%s.%s.net", i, randomLabel(), floodBase), dns.TypeA) }
-	cookie := serverCookie(t, "127.41.0.1")
+	cookie := l.serverCookie("127.41.0.1")
 	var plain, proven, stream floodStats
 	start := time.Now()
 	l.flooded("recursive-one-source", base, false, func(ctx context.Context, wg *sync.WaitGroup, st *floodStats) {
@@ -1085,13 +1138,14 @@ func (l *floodLab) oneSource(base caseResult) {
 
 // serverCookie is the cookie the node gives src, which proves the source for a
 // while.
-func serverCookie(t *testing.T, src string) string {
+func (l *floodLab) serverCookie(src string) string {
+	t := l.t
 	t.Helper()
 	m := q("ok-cookie.ctrlzlab", dns.TypeA)
 	m.SetEdns0(1232, false)
 	m.IsEdns0().Option = append(m.IsEdns0().Option, &dns.EDNS0_COOKIE{Code: dns.EDNS0COOKIE, Cookie: "0102030405060708"})
 	c := &dns.Client{Timeout: 5 * time.Second, Dialer: &net.Dialer{LocalAddr: &net.UDPAddr{IP: net.ParseIP(src)}}}
-	r, _, err := c.Exchange(m, net.JoinHostPort(freeBindAddr, "53"))
+	r, _, err := c.Exchange(m, net.JoinHostPort(l.freeAddr, "53"))
 	if err == nil && r.IsEdns0() != nil {
 		for _, o := range r.IsEdns0().Option {
 			if ck, ok := o.(*dns.EDNS0_COOKIE); ok && len(ck.Cookie) > 16 {
