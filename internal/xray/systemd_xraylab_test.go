@@ -7,8 +7,11 @@ package xray_test
 // under the runner's own systemd, the manager reads it through SystemdUnits with the production timing, and
 // the process is killed for real.
 //
-// The host is prepared and cleaned by scripts/xray-systemd-lab.sh, which installs the unit unchanged, the
-// account, the directories and the node binary as the unit names them, and runs these tests as root (the job
+// The packaged ctrlz-xrayctl.service runs here too: what it sees of a release list that is written after its
+// start is decided by the unit's mounts, which no stand-in has.
+//
+// The host is prepared and cleaned by scripts/xray-systemd-lab.sh, which installs the units unchanged, the
+// accounts, the directories and the node binary as the units name them, and runs these tests as root (the job
 // "xray lab" calls it). Without CTRLZ_SYSTEMD_LAB they skip, and the script fails on a skip.
 //
 // Not covered here: the agent's own account and its polkit rule (the test is root), and the guard of 5.5.
@@ -16,6 +19,7 @@ package xray_test
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -23,7 +27,9 @@ import (
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sysx"
 	"github.com/Kup1ng/CtrlZ-Node/internal/xray"
+	"github.com/Kup1ng/CtrlZ-Node/internal/xrayctl"
 	"github.com/Kup1ng/CtrlZ-Node/internal/xraylab"
+	"github.com/Kup1ng/CtrlZ-Node/internal/xrayrun"
 )
 
 const (
@@ -327,4 +333,101 @@ func TestSystemdLabUnreadEndsAreCountedByNRestarts(t *testing.T) {
 		l.stillRuns(f2, "an unread end")
 	}
 	l.putBack(e1, e2, f1)
+}
+
+const unitCtl = "ctrlz-xrayctl.service"
+
+// putFile writes a file as the upgrade command does: whole, under another name, then renamed over the old one.
+func putFile(t *testing.T, path string, data []byte, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".new", data, mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path+".new", mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".new", path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The control service is enabled, so on a new node it starts before there is any xray.allow, and every later
+// list comes by a rename. It has to see each one without being started again.
+// Mutation: the unit binds the file, `-/etc/ctrlz/versions/xray.allow`: at the start there is none and every
+// request is refused for ever; with a file at the start, the one of that moment is seen for ever.
+func TestSystemdLabControlServiceSeesEveryNewList(t *testing.T) {
+	if os.Getenv(envSystemdLab) == "" {
+		t.Skipf("%s is not set: scripts/xray-systemd-lab.sh prepares the host and sets it", envSystemdLab)
+	}
+	const second = "v99.0.1"
+	layout := xrayrun.DefaultLayout()
+	bin, err := os.ReadFile(xraylab.Binary(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	systemctl := func(args ...string) string {
+		t.Helper()
+		out, err := sysx.ExecRunner{}.Run(context.Background(), nil, "systemctl", args...)
+		if err != nil {
+			t.Fatalf("systemctl %v: %v", args, err)
+		}
+		return string(out)
+	}
+	if err := os.Remove(layout.Allow()); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	putFile(t, layout.Binary(xraylab.Release), bin, 0o755)
+	systemctl("restart", unitCtl)
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Log(systemctl("show", "-p", "ActiveState,SubState,MainPID,NRestarts,Result,ExecMainStatus", unitCtl))
+		}
+		_, _ = sysx.ExecRunner{}.Run(context.Background(), nil, "systemctl", "stop", unitCtl)
+	})
+
+	ctl := &xray.SockCtl{Path: xrayctl.DefaultSock}
+	ask := func(version string) error {
+		return xray.CheckRelease(context.Background(), ctl, layout, "", version)
+	}
+	refused := func(err error) bool { return err != nil && strings.Contains(err.Error(), "does not accept") }
+	accepted := func(version, when string) {
+		t.Helper()
+		if err := ask(version); err != nil {
+			t.Fatalf("%s, %s: %v", version, when, err)
+		}
+	}
+
+	// Without a list the service answers and refuses: the premise that it started before there was one.
+	err = ask(xraylab.Release)
+	for end := time.Now().Add(10 * time.Second); err != nil && !refused(err) && time.Now().Before(end); {
+		time.Sleep(50 * time.Millisecond)
+		err = ask(xraylab.Release)
+	}
+	if !refused(err) {
+		t.Fatalf("with no xray.allow: %v, want a refusal of the release", err)
+	}
+	started := systemctl("show", "-p", "MainPID,NRestarts", unitCtl)
+
+	putFile(t, layout.Allow(), []byte(xraylab.Release+"\n"), 0o644)
+	accepted(xraylab.Release, "listed after the start of the service")
+
+	putFile(t, layout.Binary(second), bin, 0o755)
+	if err := ask(second); !refused(err) {
+		t.Fatalf("%s before it is listed: %v, want a refusal", second, err)
+	}
+	putFile(t, layout.Allow(), []byte(xraylab.Release+"\n"+second+"\n"), 0o644)
+	accepted(second, "added by a second rename")
+	accepted(xraylab.Release, "kept by the second rename")
+
+	// A list that narrows is seen as well.
+	putFile(t, layout.Allow(), []byte(second+"\n"), 0o644)
+	if err := ask(xraylab.Release); !refused(err) {
+		t.Fatalf("%s after it left the list: %v, want a refusal", xraylab.Release, err)
+	}
+	if now := systemctl("show", "-p", "MainPID,NRestarts", unitCtl); now != started {
+		t.Fatalf("the service was started again in between: %q, then %q", started, now)
+	}
 }

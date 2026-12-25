@@ -21,9 +21,9 @@ import (
 )
 
 // `sudo ctrlz-node upgrade xray <version>` (p4b-proxy 7.7 steps 3 and 4). Root verifies the bundle
-// of the release again, installs its binary root-owned, widens xray.allow, has ctrlz-xrayctl test
-// every wanted config against that release and only then writes xray.candidate. It writes
-// nothing below /var/lib/ctrlz.
+// of the release again, installs its binary root-owned, widens xray.allow, has ctrlz-xrayctl show
+// that it accepts the release and test every wanted config against it, and only then writes
+// xray.candidate. It writes nothing below /var/lib/ctrlz.
 
 // Production paths of the Xray upgrade.
 const (
@@ -107,6 +107,11 @@ func (e XrayEnv) DoXray(ctx context.Context, tag string) error {
 	}
 	if err := e.writeAtomic(e.Layout.Allow(), []byte(joinSorted(next)), 0o644); err != nil {
 		return fmt.Errorf("writing xray.allow: %w", err)
+	}
+	// The control service must accept the release before anything is offered to the agent, also
+	// when no config is wanted and CheckWanted below asks it nothing.
+	if err := xray.CheckRelease(ctx, e.Ctl, e.Layout, e.Unbound, tag); err != nil {
+		return err // nothing was judged: neither file is written
 	}
 
 	wanted, err := readNoLink(e.Wanted, xray.MaxWantedBytes)

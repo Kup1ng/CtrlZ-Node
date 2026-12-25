@@ -325,6 +325,7 @@ func Check(root string) []Finding {
 		units[n] = ParseUnit(read("systemd/" + n + ".service"))
 	}
 	checkUnits(units, acc, dirs, bad)
+	checkBinds(units, dirs, bad)
 	checkUpgradeUnits(read("systemd/ctrlz-upgrade.path"), read("systemd/ctrlz-upgrade.service"), dirs, bad)
 	checkTmpfiles(read("tmpfiles/ctrlz.conf"), acc, bad)
 	checkPolkit(ParsePolkit(read("polkit/50-ctrlz-agent.rules")), bad)
@@ -1106,10 +1107,41 @@ func checkP4bUnits(units map[string]Unit, bad func(string, ...any)) {
 	if !strings.HasSuffix(val("ctrlz-xray@", "Service.ExecStart"), "ctrlz-node xray-run %i") {
 		bad("ctrlz-xray@: ExecStart must run xray-run for its instance")
 	}
+	// The control service runs on while the allow file is replaced by a rename, so it binds the
+	// directory of that file, which the install makes, and with no dash.
+	if got := units["ctrlz-xrayctl"].Words("Service.BindReadOnlyPaths"); !sameSet(got, []string{"/etc/ctrlz/versions"}) {
+		bad("ctrlz-xrayctl: BindReadOnlyPaths is %v, want the directory /etc/ctrlz/versions", got)
+	}
 	// Of its config a slot sees its own two files and the allow file.
 	for _, w := range units["ctrlz-xray@"].Words("Service.BindReadOnlyPaths") {
 		if !strings.HasPrefix(w, "/etc/ctrlz/xray/%i.") && strings.TrimPrefix(w, "-") != "/etc/ctrlz/versions/xray.allow" {
 			bad("ctrlz-xray@: %s is visible to a slot", w)
+		}
+	}
+}
+
+// boundFiles are the binds that are not of a directory of the install, "<unit> <word>", each
+// with why it is right. A bind holds the file that had the name when the unit started: a
+// rename over it, which is how the node writes such files, is never seen by the running unit,
+// and with a dash a file that is not there yet is skipped without a word.
+var boundFiles = map[string]string{
+	"ctrlz-xray@ /etc/ctrlz/xray/%i.json":         "Xray reads it once, at its start, and every start binds it afresh",
+	"ctrlz-xray@ /etc/ctrlz/xray/%i.version":      "xray-run reads it once, at its start, and every start binds it afresh",
+	"ctrlz-xray@ -/etc/ctrlz/versions/xray.allow": "xray-run reads it once and ends without it; Restart= then binds again",
+}
+
+// checkBinds refuses a bind of anything but a directory of dirs.conf, without a dash, unless
+// boundFiles gives its reason.
+func checkBinds(units map[string]Unit, dirs []Dir, bad func(string, ...any)) {
+	for name, u := range units {
+		for _, key := range []string{"Service.BindPaths", "Service.BindReadOnlyPaths"} {
+			for _, w := range u.Words(key) {
+				src, _, _ := strings.Cut(w, ":")
+				if dirOf(dirs, src).Path != "" || boundFiles[name+" "+w] != "" {
+					continue
+				}
+				bad("%s: %s binds %s: a bind of a file never sees a rename over it, so only a directory of dirs.conf with no dash, or an entry of boundFiles, may be bound", name, strings.TrimPrefix(key, "Service."), w)
+			}
 		}
 	}
 }

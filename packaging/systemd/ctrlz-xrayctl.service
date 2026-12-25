@@ -26,11 +26,15 @@ StandardOutput=null
 StandardError=null
 ReadWritePaths=/run/ctrlz-xrayctl
 InaccessiblePaths=/var/lib/ctrlz
-# /etc/ctrlz is an empty tmpfs but for the allow file (the dash: it does not exist
-# before the first upgrade of Xray): the version it may run is
-# named there (7.7), and no slot file is visible.
+# /etc/ctrlz is an empty tmpfs but for versions/, which holds the list of the releases
+# that may run (xray.allow, 7.7) beside the node's other version records: root's,
+# readable by every account, and no secret. No slot file is visible. The DIRECTORY is
+# bound and not the file: a bind of a file keeps the file that had the name when this
+# unit started, so a list written after that, by a rename, was never seen, and every
+# request was refused until the unit was restarted by hand. No dash: the install makes
+# the directory before it starts this unit, and a start without it must fail, not hide it.
 TemporaryFileSystem=/etc/ctrlz:ro
-BindReadOnlyPaths=-/etc/ctrlz/versions/xray.allow
+BindReadOnlyPaths=/etc/ctrlz/versions
 
 CapabilityBoundingSet=
 NoNewPrivileges=yes
