@@ -1,0 +1,75 @@
+# The long tests of the Node that the normal jobs do not run (P4 gate, T-559, T-551 and T-519): the flood campaign against the
+# free DNS path, the load test of the DoH and DoT upstream clients, and the memory and lookup time of an 11 million name New
+# Domains table. The test of each is behind a build tag or a variable that no job of ci.yml sets.
+#
+# Each job prints its figures in the log (lines that start with FLOOD, LOAD and SCALE) and fails on the limits its test states.
+# Nothing is kept: the job log is the result. The runner shares its four processors between the load and the node's code, so
+# the figures show how the node behaves and not what the owner's servers carry.
+#
+# The same rules as ci.yml: a read-only token, no credential, the two pinned actions, no expression in a script.
+name: load
+
+on:
+  push:
+    branches: ["ci/load*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: load-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  flood:
+    name: flood lab
+    runs-on: ubuntu-24.04
+    # scripts/flood-lab.sh bounds the campaign at sixteen minutes; the rest is the packages and the build.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # No build or module cache, as in the Panel's timing job: a cache entry that another job saved would decide what was
+      # judged.
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Flood campaign against the real Unbounds
+        run: sh .github/ci/flood.sh
+
+  upstream:
+    name: upstream load
+    runs-on: ubuntu-24.04
+    # About ten minutes of load; the test itself stops at twenty.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Load the DoH and DoT clients
+        run: sh .github/ci/upstream-load.sh
+
+  table:
+    name: new domains table
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install, search and swap an 11 million name table
+        run: sh .github/ci/table-scale.sh
