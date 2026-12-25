@@ -322,7 +322,8 @@ func TestNoSlotStartsWhileTheGuardIsOff(t *testing.T) {
 	r.guard.on.Store(false)
 	r.start()
 	r.config(xc(1, 7, 1, vless("198.51.100.7")))
-	time.Sleep(150 * time.Millisecond)
+	// The recovery ends with the first list, and the one place that could start a slot here is before it.
+	r.eventually("the first list, with the guard off", func() bool { l := r.locs(); return l != nil && !l.Guard })
 	if r.units.get("a").starts+r.units.get("b").starts != 0 || len(r.ctl.ops(sock.OpAddOut)) != 0 {
 		t.Error("something started with the guard off")
 	}

@@ -1,6 +1,6 @@
 #!/bin/sh
 # The flood campaign of T-559 (internal/querypath/flood_lab_test.go and
-# flood_cases_lab_test.go and flood_attack_lab_test.go): the node's query path, its two real Unbounds and its nftables
+# flood_cases_lab_test.go, flood_attack_lab_test.go and flood_count_lab_test.go): the node's query path, its two real Unbounds and its nftables
 # table under floods of spoofed and proven sources, of a second tenant and of DoT, in
 # recursive, upstream and hybrid mode, with forged replies, forbidden delegations, a limiting
 # authority and FREE_IP on IPv6, and with the authorities cut off. It needs what scripts/unbound-lab.sh needs

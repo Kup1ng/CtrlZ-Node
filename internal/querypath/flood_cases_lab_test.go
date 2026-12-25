@@ -195,7 +195,9 @@ func (l *floodLab) apexDoT(base caseResult, seen *labSeen) {
 	t.Helper()
 	conf := (&clients{n: l.n}).tlsConf(zoneName, "dot")
 	const conns, each = 40, 90
-	next := func(int) *dns.Msg { return q(randomLabel()+"."+labMetricZone, dns.TypeA) }
+	// A prefix of its own: the free floods ask for names of this zone too, and are
+	// answered.
+	next := func(int) *dns.Msg { return q("apex-"+randomLabel()+"."+labMetricZone, dns.TypeA) }
 	st := l.under("recursive-apex-dot", base, false, provenAnswered, int64(caseTime.Seconds())*conns*each/2, func(ctx context.Context, wg *sync.WaitGroup, st *floodStats) {
 		for i := range conns {
 			d := &net.Dialer{Timeout: 5 * time.Second, LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 80, byte(i), 1)}}
@@ -210,7 +212,7 @@ func (l *floodLab) apexDoT(base caseResult, seen *labSeen) {
 		t.Errorf("the apex DoT flood: %d REFUSED, %d other answers (%s), want REFUSED alone", refused, st.passed(), st.codes())
 	}
 	for k, n := range seen.questions() {
-		if strings.HasSuffix(k.name, labMetricZone+".") {
+		if strings.HasPrefix(k.name, "apex-") && strings.HasSuffix(k.name, "."+labMetricZone+".") {
 			t.Errorf("%d questions for %s reached an authority", n, k.name)
 			break
 		}

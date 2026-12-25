@@ -160,6 +160,11 @@ type labSeen struct {
 	// one, and forged counts them.
 	forge  atomic.Bool
 	forged atomic.Int64
+	// freeFan counts the free Unbound's questions of the fan-out.
+	freeFan atomic.Int64
+	// fanOutside counts the questions of the fan-out that came over UDP from a port
+	// outside the free Unbound's range. TCP is left out: outgoing-port-permit is not for it.
+	fanOutside atomic.Int64
 	// The delegated server's UDP socket and the address a resolver last asked it
 	// from: a sprayer sends from the one to the other (spray).
 	tld      net.PacketConn
@@ -231,9 +236,6 @@ func labWatched(name string) bool {
 
 func (s *labSeen) note(q dns.Question, from net.Addr) {
 	name := strings.ToLower(q.Name)
-	if !labWatched(name) {
-		return
-	}
 	// The free Unbound sends from a port range of its own (SC 5.2a).
 	port := 0
 	switch a := from.(type) {
@@ -242,7 +244,18 @@ func (s *labSeen) note(q dns.Question, from net.Addr) {
 	case *net.TCPAddr:
 		port = a.Port
 	}
-	k := labQuestion{name: name, qtype: q.Qtype, free: port >= agentunbound.FreePortLo && port <= agentunbound.FreePortHi}
+	free := port >= agentunbound.FreePortLo && port <= agentunbound.FreePortHi
+	if strings.HasSuffix(name, ".fan.ctrlzbad.") || strings.HasSuffix(name, ".nxt.ctrlzbad.") {
+		if _, udp := from.(*net.UDPAddr); free {
+			s.freeFan.Add(1)
+		} else if udp {
+			s.fanOutside.Add(1)
+		}
+	}
+	if !labWatched(name) {
+		return
+	}
+	k := labQuestion{name: name, qtype: q.Qtype, free: free}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.asked[k]++
@@ -580,7 +593,7 @@ func startLabUpstreams(t *testing.T, cert tls.Certificate) {
 			http.Error(w, "bad", http.StatusBadRequest)
 			return
 		}
-		out, err := labUpstreamAnswer(req).Pack()
+		out, err := labPool.answer(labDoHPort, r.RemoteAddr, req).Pack()
 		if err != nil {
 			http.Error(w, "pack", http.StatusInternalServerError)
 			return
@@ -611,7 +624,7 @@ func startLabUpstreams(t *testing.T, cert tls.Certificate) {
 						return
 					}
 					go func() {
-						out := frameMsg(labUpstreamAnswer(req))
+						out := frameMsg(labPool.answer(labDoTPort, c, req))
 						mu.Lock()
 						defer mu.Unlock()
 						_, _ = c.Write(out)
@@ -644,7 +657,7 @@ func startLabUpstreams(t *testing.T, cert tls.Certificate) {
 						if err != nil {
 							return
 						}
-						_, _ = st.Write(frameMsg(labUpstreamAnswer(req)))
+						_, _ = st.Write(frameMsg(labPool.answer(labDoQPort, c, req)))
 						_ = st.Close()
 					}()
 				}

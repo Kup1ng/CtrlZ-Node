@@ -422,6 +422,7 @@ type floodLab struct {
 	s    *fakehub.Session
 	ver  uint64
 	free *labProc
+	id   *labProc
 	seq  atomic.Uint64
 
 	// Where the free clients ask and where the proven one asks from: FREE_IP is
@@ -470,7 +471,7 @@ func startFloodLab(t *testing.T, idU, freeU *labProc) *floodLab {
 		})
 	})
 	n.ports = ports
-	l := &floodLab{t: t, n: n, s: s, ver: 1, free: freeU, freeAddr: freeBindAddr, provenSrc: provenIP, idZone: "ctrlzlab", tcpEvery: 10}
+	l := &floodLab{t: t, n: n, s: s, ver: 1, free: freeU, id: idU, freeAddr: freeBindAddr, provenSrc: provenIP, idZone: "ctrlzlab", tcpEvery: 10}
 	l.ready()
 	return l
 }
@@ -739,19 +740,45 @@ func randomLabel() string {
 	return hex.EncodeToString(b[:])
 }
 
-// randomName is the random-name flood under com, net and org, and the form of a
-// stub's DoT probe under a parent of its own.
+// randomName is the random-name flood under com, net and org, under the real
+// metric.gstatic.com and in the form of a stub's DoT probe there. Those two are
+// wildcard rows (SC 8), so a stranger's reach the free path like any other name, and
+// the lab's own authority answers them.
 func randomName(i int) *dns.Msg {
 	r := "rnd-" + randomLabel()
-	switch i % 4 {
+	switch i % 5 {
 	case 0:
 		return q(r+"."+floodBase+".com", dns.TypeA)
 	case 1:
 		return q(r+"."+floodBase+".net", dns.TypeA)
 	case 2:
 		return q(r+".org", dns.TypeA)
+	case 3:
+		return q(r+"."+labMetricZone, dns.TypeA)
 	}
-	return q(r+"-dnsotls-ds.metric."+floodBase+".com", dns.TypeA)
+	return q(r+"-dnsotls-ds."+labMetricZone, dns.TypeA)
+}
+
+// metricReached checks that the flood's names under metric.gstatic.com, both forms,
+// were looked up by the free Unbound: a free path that refused the row would pass
+// the case without it.
+func (l *floodLab) metricReached(name string, seen *labSeen) {
+	t := l.t
+	t.Helper()
+	plain, probe := 0, 0
+	for k, n := range seen.questions() {
+		switch {
+		case !k.free || !strings.HasPrefix(k.name, "rnd-") || !strings.HasSuffix(k.name, "."+labMetricZone+"."):
+		case strings.HasSuffix(k.name, "-dnsotls-ds."+labMetricZone+"."):
+			probe += n
+		default:
+			plain += n
+		}
+	}
+	t.Logf("FLOOD case=%s metric_queries=%d dnsotls_ds_queries=%d", name, plain, probe)
+	if plain == 0 || probe == 0 {
+		t.Errorf("case %s: the authority was asked %d random names under %s and %d of the probe's form, want some of each", name, plain, labMetricZone, probe)
+	}
 }
 
 // hostileName is in turn the fan-out, the long chain and the signed zone.
@@ -1016,7 +1043,8 @@ func TestFloodLab(t *testing.T) {
 	// Recursive mode.
 	base := l.baseline("recursive-baseline", false)
 	l.flooded("recursive-spoofed-random", base, false, udp(spoofed(), floodRate, randomName))
-	l.flooded("recursive-spoofed-hostile", base, false, udp(spoofed(), floodRate, hostileName))
+	l.metricReached("recursive-spoofed-random", seen)
+	l.flooded("recursive-spoofed-hostile", base, false, l.counted("recursive-spoofed-hostile", seen, true, udp(spoofed(), floodRate, hostileName)))
 	l.oneSource(base)
 	l.responseBytes(base)
 	// Eight prefixes and not five: five at a tenth each are the half already, so only more of them show the bound of the half.
@@ -1030,14 +1058,16 @@ func TestFloodLab(t *testing.T) {
 		name string
 		kind commonv1.UpstreamKind
 		port int
+		pool labPoolLimit
 	}{
-		{"doh", commonv1.UpstreamKind_UPSTREAM_KIND_DOH, labDoHPort},
-		{"dot", commonv1.UpstreamKind_UPSTREAM_KIND_DOT, labDoTPort},
-		{"doq", commonv1.UpstreamKind_UPSTREAM_KIND_DOQ, labDoQPort},
+		{"doh", commonv1.UpstreamKind_UPSTREAM_KIND_DOH, labDoHPort, dohPool},
+		{"dot", commonv1.UpstreamKind_UPSTREAM_KIND_DOT, labDoTPort, dotPool},
+		{"doq", commonv1.UpstreamKind_UPSTREAM_KIND_DOQ, labDoQPort, doqPool},
 	} {
 		l.apply(l.config(commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM, labUpstreamRow(up.name[2], up.kind, up.port)))
 		b := l.baseline("upstream-"+up.name+"-baseline", false)
-		l.flooded("upstream-"+up.name+"-spoofed-slow", b, false, udp(spoofed(), floodRate, slowName))
+		slow := "upstream-" + up.name + "-spoofed-slow"
+		l.flooded(slow, b, false, l.counted(slow, seen, false, udp(spoofed(), floodRate, freeSlowFan), up.pool))
 		if up.name != "doq" {
 			// The clients that share a fixed pool of streams among the tenants.
 			l.otherTenantSlow("upstream-"+up.name+"-other-tenant-slow", b)
@@ -1054,15 +1084,15 @@ func TestFloodLab(t *testing.T) {
 	cfg.Rules = []*hubv1.ResolverRule{{Order: 1, MatchType: "tld", MatchValue: "com", Group: "enc"}}
 	l.apply(cfg)
 	b := l.baseline("hybrid-baseline", true)
-	l.flooded("hybrid-spoofed-mixed", b, true, udp(spoofed(), floodRate, func(i int) *dns.Msg {
+	l.flooded("hybrid-spoofed-mixed", b, true, l.counted("hybrid-spoofed-mixed", seen, true, udp(spoofed(), floodRate, func(i int) *dns.Msg {
 		switch i % 3 {
 		case 0:
-			return q("slow-"+randomLabel()+"."+floodBase+".com", dns.TypeA)
+			return q("slow-f-"+randomLabel()+"."+floodBase+".com", dns.TypeA)
 		case 1:
 			return randomName(i / 3)
 		}
 		return hostileName(i / 3)
-	}))
+	}), dohPool, dotPool))
 	checkSockets(t, "hybrid")
 	checkConntrack(t, true)
 
@@ -1075,7 +1105,7 @@ func TestFloodLab(t *testing.T) {
 	l.ready()
 	base = l.baseline("attack-baseline", false)
 	l.forgedAuthority(base, seen, idU)
-	l.forgedUpstream()
+	l.forgedUpstream(seen)
 	l.apply(l.config(commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE))
 	base = l.baseline("delegation-baseline", false)
 	l.delegations(base, glue)

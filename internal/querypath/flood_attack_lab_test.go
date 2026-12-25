@@ -123,8 +123,11 @@ func (s *labPlain) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 				s.forged.Add(1)
 			}
 		}
+		labPool.overUDP(labPlainPort, r)
+		_ = w.WriteMsg(labUpstreamAnswer(r))
+		return
 	}
-	_ = w.WriteMsg(labUpstreamAnswer(r))
+	_ = w.WriteMsg(labPool.answer(labPlainPort, w.RemoteAddr().String(), r))
 }
 
 func startLabPlain(t *testing.T) *labPlain {
@@ -152,7 +155,7 @@ func startLabPlain(t *testing.T) *labPlain {
 // forgedUpstream is upstream mode over plain UDP, the one kind a spoofer off the
 // path can write into, with forged replies ahead of every answer to the identified
 // client, under a flood of free misses to the same upstream.
-func (l *floodLab) forgedUpstream() {
+func (l *floodLab) forgedUpstream(seen *labSeen) {
 	t := l.t
 	t.Helper()
 	const name = "upstream-udp-forged"
@@ -162,7 +165,7 @@ func (l *floodLab) forgedUpstream() {
 	l.apply(l.config(commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM, row))
 	base := l.baseline("upstream-udp-baseline", false)
 	sent := up.forged.Load()
-	l.flooded(name, base, false, l.spoofedRandom())
+	l.flooded(name, base, false, l.counted(name, seen, false, l.spoofedRandom(), plainPool))
 	sent = up.forged.Load() - sent
 	t.Logf("FLOOD case=%s forged_sent=%d", name, sent)
 	if sent < 100 {

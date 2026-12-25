@@ -965,3 +965,59 @@ func TestFreeQueryIsAnsweredWhateverImageTheNodeServes(t *testing.T) {
 		t.Fatalf("the myip counter did not name not_caught_up: %v", r.counts)
 	}
 }
+
+// A free RD=1 query for a name only an identified user asked is a miss with a fresh
+// TTL: what is left of the shared entry's would tell a stranger that, and when,
+// someone here asked for it (SC 5.2a, Cache; T-559).
+func TestFreeMissDoesNotShowTheIdentifiedTTL(t *testing.T) {
+	w := newWorld(t)
+	r := newRig(t, w)
+	ttl := func(rep listen.Reply) uint32 {
+		t.Helper()
+		if !answered(rep, "192.0.2.40") {
+			t.Fatalf("shared.example.com: %v", rep.Msg)
+		}
+		return rep.Msg.Answer[0].Header().Ttl
+	}
+	full := ttl(w.plain(epB, "shared.example.com", dns.TypeA))
+	time.Sleep(1100 * time.Millisecond) // the cache ages by its own clock
+	if aged := ttl(w.plain(epB, "shared.example.com", dns.TypeA)); aged >= full {
+		t.Fatalf("the shared entry did not age (%d of %d), so the free TTL would prove nothing", aged, full)
+	}
+	m := mkq("shared.example.com", dns.TypeA, qopt{})
+	if !m.RecursionDesired {
+		t.Fatal("the query has no RD")
+	}
+	if got := ttl(w.callMsg(freeTCP(stranger), m)); got != full || r.back.hitCount("shared.example.com", dns.TypeA) != 1 {
+		t.Fatalf("free TTL %d, want the fresh %d from one fetch of its own, got %d fetches", got, full, r.back.hitCount("shared.example.com", dns.TypeA))
+	}
+}
+
+// An identified miss does not wait for a free fetch of the same name that is in
+// flight, and what that fetch brings stays out of the shared segment (SC 5.2a; T-559).
+func TestIdentifiedMissDoesNotWaitForAFreeFetch(t *testing.T) {
+	w := newWorld(t)
+	r := newRig(t, w)
+	r.back.delay.Store(int64(1500 * time.Millisecond))
+	free := make(chan listen.Reply, 1)
+	go func() { free <- w.call(freeTCP(stranger), "shared.example.com", dns.TypeA) }()
+	for end := time.Now().Add(5 * time.Second); r.back.total.Load() == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the free fetch never started")
+		}
+	}
+	rep := w.plain(epB, "shared.example.com", dns.TypeA)
+	if len(free) != 0 {
+		t.Fatal("the identified miss came back only after the free fetch")
+	}
+	if !answered(rep, "192.0.2.40") || w.back.hitCount("shared.example.com", dns.TypeA) != 1 {
+		t.Fatalf("the identified miss did not ask its own resolver: %v", rep.Msg)
+	}
+	puts := w.cache.Stats(cache.Shared).Puts
+	if rep := <-free; !answered(rep, "192.0.2.40") {
+		t.Fatalf("free: %v", rep.Msg)
+	}
+	if now := w.cache.Stats(cache.Shared).Puts; now != puts {
+		t.Fatalf("the free fetch put into the shared segment: %d puts after %d", now, puts)
+	}
+}

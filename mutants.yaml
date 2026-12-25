@@ -33,6 +33,7 @@ rules:
   - {id: cookie, from: "p4-nodes 7.5, DNS cookies"}
   - {id: offline, from: "p4-nodes 11.3 and T-035, the query path without the panel"}
   - {id: T-359, from: "p4-nodes 11.5 and T-359, the agent fetches only from the hub"}
+  - {id: xray, from: "p4b-proxy 7.5 to 7.7 and 15.6, the supervisor of the outbounds, its files and its gates"}
 
 mutants:
   # --- analytics levels: what is recorded about a tenant's queries ---
@@ -843,6 +844,117 @@ mutants:
     must_fail:
       - pkg: ./internal/agent/nft
         tests: [TestNothingRatesOrMeters]
+
+  # --- the supervisor of the outbounds (internal/xray) ---
+  - id: xray-refusal-text-echoes-the-fragment
+    rule: xray
+    why: What the binary says of a refused fragment goes to the panel as it is, with the credential of the exit in it.
+    edits:
+      - file: internal/xray/manager.go
+        old: 'return redact(ce.Text, fragment)'
+        new: 'return ce.Text'
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestRefusedConfigsDoNotStopOthersAndErrorsHoldNoValue]
+
+  - id: xray-credential-file-open-to-others
+    rule: xray
+    why: The slot file holds the credentials of the exits and every local user can read it.
+    edits:
+      - file: internal/xray/apply.go
+        old: 'return m.files.write(m.opt.Layout.SlotJSON(slot), cfg, 0o640)'
+        new: 'return m.files.write(m.opt.Layout.SlotJSON(slot), cfg, 0o644)'
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestEveryFileWithACredentialIsClosedToOthers]
+
+  - id: xray-release-outside-the-allow-list-runs
+    rule: xray
+    why: A release the node's admin does not allow, an old one with a known hole included, is started.
+    edits:
+      - file: internal/xrayrun/run.go
+        old: 'if !Allowed(allow, version) {'
+        new: 'if !Allowed(allow, version) && len(allow) == 0 {'
+    must_fail:
+      - pkg: ./internal/xrayrun
+        tests: [TestRunRefusals]
+
+  - id: xray-disk-fault-does-not-shut-the-gate
+    rule: xray
+    why: Changes go into Xray while state.json cannot be saved, so after a restart the agent does not know what runs.
+    edits:
+      - file: internal/xray/replace.go
+        old: 'case m.st.Stale || m.stateBad:'
+        new: 'case m.st.Stale:'
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestNothingGoesInWhileTheStateCannotBeSaved]
+
+  - id: xray-silent-systemd-does-not-shut-the-gate
+    rule: xray
+    why: Changes go in while the unit cannot be read, so an end of the process they cause is never seen.
+    edits:
+      - file: internal/xray/replace.go
+        old: "case m.unread:\n\t\treturn systemdText"
+        new: "case false:\n\t\treturn systemdText"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestARebuildWaitsWhileTheUnitCannotBeRead]
+
+  - id: xray-set-being-decided-goes-on-record
+    rule: xray
+    why: A set that is only being decided is saved, so an agent that dies there takes an undecided set for the running one.
+    edits:
+      - file: internal/xray/store.go
+        old: 'if m.staged {'
+        new: 'if false && m.staged {'
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestASetBeingDecidedIsNotOnRecord]
+
+  - id: xray-replaced-set-listed-after-the-start
+    rule: xray
+    why: The list of locations is not renewed before the new process listens, so dns can send a location into the exit of another one.
+    edits:
+      - file: internal/xray/replace.go
+        old: "m.refreshView()\n\tm.publish()\n\tm.startActive(ctx)"
+        new: 'm.startActive(ctx)'
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestTheNewListIsPublishedBeforeTheReplacedSetStarts]
+
+  - id: xray-third-end-is-not-acted-on
+    rule: xray
+    why: A fragment that keeps ending Xray stays in the set past the third end, and every location of the node goes down with it again and again.
+    edits:
+      - file: internal/xray/apply.go
+        old: 'if m.ends++; m.ends < 3 {'
+        new: 'if m.ends++; m.ends < 30 {'
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestThreeEndsPutTheLastGoodSetBack]
+
+  - id: xray-saved-good-fragment-runs-untested
+    rule: xray
+    why: A saved good fragment goes back without -test by the release now installed; one it refuses fails the start and takes every exit down.
+    edits:
+      - file: internal/xray/apply.go
+        old: 'verdict = m.testRestored(ctx, rr, wantedHash)'
+        new: 'verdict = restoreOK'
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestRestoredGoodFragmentIsTestedBeforeItIsWritten]
+
+  - id: xray-slot-started-with-the-guard-off
+    rule: xray
+    why: A slot is started while the firewall guard is off, so the node is an open way out.
+    edits:
+      - file: internal/xray/apply.go
+        old: "if m.slotUp || !m.guardOn || m.guardLost() || m.socketsMissing() {\n\t\treturn"
+        new: "if m.slotUp || m.socketsMissing() {\n\t\treturn"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestNoSlotStartsWhileTheGuardIsOff]
 
   # --- upstreams and parsing ---
   - id: n6-upstream-built-past-the-constructor
