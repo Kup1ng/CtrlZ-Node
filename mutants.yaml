@@ -22,6 +22,7 @@ rules:
   - {id: N10, from: "p4-nodes 11.2 N10, the node glue between the cache and Post"}
   - {id: N11, from: "p4-nodes 11.2 N11 and 7.1, who may use the agent socket and what the agent may do"}
   - {id: N14, from: "p4-nodes 11.2 N14, the cost of a message before the limits and of a reply"}
+  - {id: pair-id, from: "SC 8a.2 step 2, which pair an Endpoint belongs to"}
   - {id: cut, from: "p4-nodes 7.6a, an Endpoint with no usable policy gets no unfiltered answer"}
   - {id: claims, from: "p4-nodes 11.5 and T-355, a deleted claim and a spoofed source identify nobody"}
   - {id: state, from: "p4-nodes 7.2, the state and the config on disk survive damage"}
@@ -72,6 +73,120 @@ mutants:
     must_fail:
       - pkg: ./internal/telemetry
         tests: [TestLevelsWriteWhatTheContractSays]
+
+  # --- which pair an Endpoint belongs to (SC 8a.2 step 2) ---
+  - id: pairid-only-an-empty-id-is-the-global-pair
+    rule: pair-id
+    why: The 16 zero bytes the Panel writes for every Endpoint name no pair, so no Redirect to a location works and no Grant reaches the peer.
+    edits:
+      - file: internal/pairid/pairid.go
+        old: "\treturn global\n}"
+        new: "\tif len(pairID) != 0 {\n\t\treturn nil\n\t}\n\treturn global\n}"
+    must_fail:
+      - pkg: ./internal/pairid
+        tests: [TestOfReadsAPairIDAsStep2Says]
+      - pkg: ./internal/dns
+        tests: [TestAZeroPairIDRedirectsToALocationAndReachesThePeer]
+      - pkg: ./internal/peer
+        tests: [TestViewPairs]
+
+  - id: pairid-a-named-pair-read-as-the-global-pair
+    rule: pair-id
+    why: An Endpoint of another pair counts as one of this pair, so its Grant is placed on a node that does not serve it.
+    edits:
+      - file: internal/pairid/pairid.go
+        old: 'if len(pairID) != 0 && bytes.Equal(p.GetPairId(), pairID) {'
+        new: 'if len(pairID) == 0 && bytes.Equal(p.GetPairId(), pairID) {'
+    must_fail:
+      - pkg: ./internal/pairid
+        tests: [TestOfReadsAPairIDAsStep2Says]
+      - pkg: ./internal/dns
+        tests: [TestAnEndpointOfAnotherPairIsStillRefusedByThePeer]
+      - pkg: ./internal/peer
+        tests: [TestViewPairs, TestReceiverRefusesAnEndpointOfAnotherPair, TestEndpointOfAnotherPairIsNotForwarded]
+
+  - id: pairid-a-pair-with-no-fallback-is-no-pair
+    rule: pair-id
+    why: The Endpoint of a pair with no fallback is moved to the global pair, whose nodes then take its Grants.
+    edits:
+      - file: internal/pairid/pairid.go
+        old: 'if len(pairID) != 0 && bytes.Equal(p.GetPairId(), pairID) {'
+        new: 'if len(pairID) != 0 && len(p.GetFallback()) != 0 && bytes.Equal(p.GetPairId(), pairID) {'
+    must_fail:
+      - pkg: ./internal/pairid
+        tests: [TestOfReadsAPairIDAsStep2Says]
+      - pkg: ./internal/dns
+        tests: [TestAnEndpointOfAnotherPairIsStillRefusedByThePeer]
+      - pkg: ./internal/peer
+        tests: [TestViewPairs]
+
+  - id: pairid-a-pair-invented-without-a-global-one
+    rule: pair-id
+    why: A table with no global pair still gives every Endpoint some pair, so Grants travel between nodes nothing made a pair for it.
+    edits:
+      - file: internal/pairid/pairid.go
+        old: 'var global *policyv1.Pair'
+        new: "var global *policyv1.Pair\n\tif all := pt.GetPairs(); len(all) != 0 {\n\t\tglobal = all[len(all)-1]\n\t}"
+    must_fail:
+      - pkg: ./internal/pairid
+        tests: [TestOfReadsAPairIDAsStep2Says]
+      - pkg: ./internal/peer
+        tests: [TestViewPairs]
+
+  - id: pairid-compile-takes-only-the-named-pair
+    rule: pair-id
+    why: dns compiles an Endpoint with the Panel's zeros with no location, so a Redirect to one answers the true address.
+    edits:
+      - file: internal/dns/serving.go
+        old: 'if p := pairid.Of(s.img.PairTable(), e.Record.PairId); p != nil {'
+        new: 'if p := pairid.Of(s.img.PairTable(), e.Record.PairId); p != nil && (len(e.Record.PairId) == 0 || string(p.PairId) == string(e.Record.PairId)) {'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAZeroPairIDRedirectsToALocationAndReachesThePeer]
+
+  - id: pairid-answer-takes-only-the-named-pair
+    rule: pair-id
+    why: An answer for an Endpoint with the Panel's zeros never names the pair peer, so its clients have one proxy and no failover.
+    edits:
+      - file: internal/dns/grants.go
+        old: "p := pairid.Of(sv.img.PairTable(), rec.PairId)\n\tif p == nil ||"
+        new: "p := pairid.Of(sv.img.PairTable(), rec.PairId)\n\tif p == nil || len(rec.PairId) != 0 && string(p.PairId) != string(rec.PairId) ||"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAZeroPairIDRedirectsToALocationAndReachesThePeer]
+
+  - id: pairid-judge-takes-only-the-named-pair
+    rule: pair-id
+    why: The next pass ends the copy a node holds for its peer, for every Endpoint with the Panel's zeros.
+    edits:
+      - file: internal/dns/grants.go
+        old: 'if p := pairid.Of(pt, rec.PairId); p != nil && len(p.Primary) == 16'
+        new: 'if p := pairid.Of(pt, rec.PairId); p != nil && (len(rec.PairId) == 0 || string(p.PairId) == string(rec.PairId)) && len(p.Primary) == 16'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAZeroPairIDRedirectsToALocationAndReachesThePeer]
+
+  - id: pairid-forward-takes-only-the-named-pair
+    rule: pair-id
+    why: The peer refuses every forwarded Grant of an Endpoint with the Panel's zeros, so a client that reaches the peer is closed out.
+    edits:
+      - file: internal/dns/grantfwd.go
+        old: "p := pairid.Of(pt, rec.PairId)\n\tif p == nil ||"
+        new: "p := pairid.Of(pt, rec.PairId)\n\tif p == nil || len(rec.PairId) != 0 && string(p.PairId) != string(rec.PairId) ||"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAZeroPairIDRedirectsToALocationAndReachesThePeer]
+
+  - id: pairid-peer-takes-only-the-named-pair
+    rule: pair-id
+    why: The peer part refuses to carry the Grant of an Endpoint with the Panel's zeros, on the sending and the receiving side.
+    edits:
+      - file: internal/peer/view.go
+        old: 'if p == nil || len(p.Primary) != 16'
+        new: 'if p == nil || len(pairID) != 0 && string(p.PairId) != string(pairID) || len(p.Primary) != 16'
+    must_fail:
+      - pkg: ./internal/peer
+        tests: [TestViewPairs, TestForwardRoundTripAccepted]
 
   # --- an answer a tenant's policy does not allow ---
   - id: cut-degraded-endpoint-answered-without-filters

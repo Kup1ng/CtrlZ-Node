@@ -381,7 +381,7 @@ func TestSkewPreviousNodeReadsWhatThisOneWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ep, _ := skew.Endpoint(skew.EndpointOne, profile, storetest.Table(3, 0).GlobalPairId, commonv1.AdminState_ADMIN_STATE_ENABLED)
+	ep, _ := skew.Endpoint(skew.EndpointOne, profile, commonv1.AdminState_ADMIN_STATE_ENABLED)
 	chain := &storetest.Chain{Seq: n.meta.Node.AppliedSeq, Head: head}
 	stored := chain.Next(t, &policyv1.ConfigEntry{PutBlobs: []*policyv1.BlobRef{storetest.Ref(profile)},
 		PutEndpoints: []*policyv1.EndpointRecord{ep}, Catalog: ref})

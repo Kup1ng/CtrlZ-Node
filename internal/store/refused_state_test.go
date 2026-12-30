@@ -97,7 +97,9 @@ func TestStateOfVersion2LoadsEveryRecord(t *testing.T) {
 	}
 	// Endpoint 3 is degraded and binds a refused hash. Endpoint 4 is degraded too, but
 	// only waits for a blob.
-	if len(got.Blocked) != 1 || !proto.Equal(got.Blocked[key16(3)], storetest.Endpoint(3, refused)) {
+	want := storetest.Endpoint(3, refused)
+	want.PairId = bytes.Repeat([]byte{9}, 16) // what the recorded state holds
+	if len(got.Blocked) != 1 || !proto.Equal(got.Blocked[key16(3)], want) {
 		t.Fatalf("blocked %v", got.Blocked)
 	}
 }

@@ -92,6 +92,10 @@ func mkNodes(t *testing.T, p *pki, count int) []*tnode {
 	return out
 }
 
+// zeroPair is the pair_id the Panel writes for every Endpoint of v1. It names no pair, so
+// it means the global one (8a.2 step 2).
+var zeroPair = make([]byte, 16)
+
 // pairID of the fixtures.
 func pid(b byte) []byte { return append([]byte{b}, make([]byte, 15)...) }
 
@@ -309,9 +313,9 @@ func pairOfTwo(t *testing.T, mut ...func(*Config)) (*pki, []*tnode, *directory, 
 	a := startRig(t, p, dir, nodes[0], pt, mut...)
 	b := startRig(t, p, dir, nodes[1], pt, mut...)
 	for _, r := range []*rig{a, b} {
-		r.env.endpoint(append([]byte{1}, make([]byte, 15)...), nil)    // global pair
-		r.env.endpoint(append([]byte{2}, make([]byte, 15)...), pid(1)) // named: the same pair
-		r.env.endpoint(append([]byte{9}, make([]byte, 15)...), pid(2)) // another pair
+		r.env.endpoint(append([]byte{1}, make([]byte, 15)...), zeroPair) // global pair
+		r.env.endpoint(append([]byte{2}, make([]byte, 15)...), pid(1))   // named: the same pair
+		r.env.endpoint(append([]byte{9}, make([]byte, 15)...), pid(2))   // another pair
 	}
 	return p, nodes, dir, a, b
 }
@@ -372,6 +376,23 @@ func TestEndpointOfAnotherPairIsNotForwarded(t *testing.T) {
 	b.dns.none(t, sock.TypeGrantIn, 100*time.Millisecond)
 }
 
+// The receiver judges by its own applied record. One that puts the Endpoint in another
+// pair refuses what the sender, on a record with the Panel's zeros, sent as the global
+// pair's.
+func TestReceiverRefusesAnEndpointOfAnotherPair(t *testing.T) {
+	_, _, _, a, b := pairOfTwo(t)
+	b.env.endpoint(gidOf(1), pid(2))
+	a.dns.deliver(out(t, fwd(10, 1)))
+	if r := a.dns.next(t, sock.TypeGrantSent).GrantSent.Result; r != sock.GrantRefused {
+		t.Fatalf("receive side: %s", r)
+	}
+	// The forward did leave, so it was the receiver that refused.
+	if n := a.p.Stats().Forwarded.Load(); n != 1 {
+		t.Fatalf("the sender forwarded %d grants, want 1", n)
+	}
+	b.dns.none(t, sock.TypeGrantIn, 100*time.Millisecond)
+}
+
 // An Endpoint the sender does not know is refused too, and an unknown id is never
 // treated as "the global pair".
 func TestUnknownEndpointIsRefusedOnSendAndReceive(t *testing.T) {
@@ -382,7 +403,7 @@ func TestUnknownEndpointIsRefusedOnSendAndReceive(t *testing.T) {
 		t.Fatalf("send side: %s", r)
 	}
 	// Receiver side: A knows it (so it sends), B does not and is not behind.
-	a.env.endpoint(g.EndpointId, nil)
+	a.env.endpoint(g.EndpointId, zeroPair)
 	a.dns.deliver(out(t, g))
 	if r := a.dns.next(t, sock.TypeGrantSent).GrantSent.Result; r != sock.GrantRefused {
 		t.Fatalf("receive side: %s", r)
@@ -394,7 +415,7 @@ func TestUnknownEndpointIsRefusedOnSendAndReceive(t *testing.T) {
 // know yet: it hands the forward to dns, which holds it until its image catches up.
 func TestBehindReceiverPassesUnknownEndpointToDNS(t *testing.T) {
 	_, _, _, a, b := pairOfTwo(t)
-	a.env.endpoint(gidOf(66), nil)
+	a.env.endpoint(gidOf(66), zeroPair)
 	g := fwd(6, 66)
 	g.SenderConfigSeq = 500 // B is at 100
 	a.dns.deliver(out(t, g))
@@ -410,8 +431,8 @@ func TestSenderThatIsNotThePairPeerIsRefused(t *testing.T) {
 	dir := newDir()
 	a := startRig(t, p, dir, nodes[0], mkTable(5, nodes, nil, [2]int{0, 1}))
 	b := startRig(t, p, dir, nodes[1], mkTable(5, nodes, nil, [2]int{1, 2}))
-	a.env.endpoint(gidOf(1), nil)
-	b.env.endpoint(gidOf(1), nil)
+	a.env.endpoint(gidOf(1), zeroPair)
+	b.env.endpoint(gidOf(1), zeroPair)
 	a.dns.deliver(out(t, fwd(7, 1)))
 	if r := a.dns.next(t, sock.TypeGrantSent).GrantSent.Result; r != sock.GrantUnsent {
 		t.Fatalf("got %s", r)
@@ -593,8 +614,8 @@ func TestUnansweredCapAndTimeout(t *testing.T) {
 	dir := newDir()
 	a := startRig(t, p, dir, nodes[0], pt, func(c *Config) { c.SentWait = 700 * time.Millisecond })
 	b := startRig(t, p, dir, nodes[1], pt, func(c *Config) { c.AckWait = 5 * time.Second })
-	a.env.endpoint(gidOf(1), nil)
-	b.env.endpoint(gidOf(1), nil)
+	a.env.endpoint(gidOf(1), zeroPair)
+	b.env.endpoint(gidOf(1), zeroPair)
 	const total = MaxUnanswered + 20
 	for i := 0; i < total; i++ {
 		g := fwd(1, 1)
@@ -643,14 +664,14 @@ func TestPeerGoneAndBack(t *testing.T) {
 	pt := mkTable(5, nodes, nil, [2]int{0, 1})
 	dir := newDir()
 	a := startRig(t, p, dir, nodes[0], pt)
-	a.env.endpoint(gidOf(1), nil)
+	a.env.endpoint(gidOf(1), zeroPair)
 	// B is not up: nothing listens for it
 	a.dns.deliver(out(t, fwd(30, 1)))
 	if r := a.dns.next(t, sock.TypeGrantSent).GrantSent.Result; r != sock.GrantUnsent {
 		t.Fatalf("no peer: %s", r)
 	}
 	b := startRig(t, p, dir, nodes[1], pt)
-	b.env.endpoint(gidOf(1), nil)
+	b.env.endpoint(gidOf(1), zeroPair)
 	// the first attempt after a failure waits out the 1 s back-off
 	time.Sleep(1100 * time.Millisecond)
 	a.dns.deliver(out(t, fwd(31, 1)))
@@ -687,8 +708,29 @@ func TestViewPairs(t *testing.T) {
 	if v.peer == nil || v.peer.id != nodes[1].id {
 		t.Fatal("the pair peer")
 	}
-	if !v.inOurPair(nil) || !v.inOurPair(pid(1)) || v.inOurPair(pid(2)) || v.inOurPair(pid(7)) {
-		t.Fatal("the pair of an Endpoint")
+	// An empty id, the zeros the Panel writes and an id of no pair all mean the global pair.
+	if !v.inOurPair(nil) || !v.inOurPair(zeroPair) || !v.inOurPair(pid(7)) || !v.inOurPair(pid(1)) {
+		t.Fatal("an Endpoint of our pair")
+	}
+	if v.inOurPair(pid(2)) {
+		t.Fatal("a pair that exists and is not ours")
+	}
+	// Seen from the other pair the same three mean a pair that is not its own.
+	far := newView(v.pt, nodes[2].id)
+	if far.inOurPair(nil) || far.inOurPair(zeroPair) || far.inOurPair(pid(7)) || !far.inOurPair(pid(2)) {
+		t.Fatal("the global pair is not the other pair's")
+	}
+	// A pair with no fallback exists, so its Endpoints are not moved to the global pair.
+	lone := mkTable(1, nodes, nil, [2]int{0, 1})
+	lone.Pairs = append(lone.Pairs, &policyv1.Pair{PairId: pid(3), Primary: nodes[2].id[:]})
+	if newView(lone, nodes[0].id).inOurPair(pid(3)) {
+		t.Fatal("a pair with no fallback was read as the global pair")
+	}
+	// With no global pair, an id that names no pair means none; a named pair stands.
+	bare := mkTable(1, nodes, nil, [2]int{0, 1})
+	bare.GlobalPairId = nil
+	if b := newView(bare, nodes[0].id); b.inOurPair(nil) || b.inOurPair(zeroPair) || !b.inOurPair(pid(1)) {
+		t.Fatal("a table with no global pair")
 	}
 	// The accept check knows the address of the pair peer and of no other live node.
 	if len(v.byAddr) != 1 || v.byAddr[nodes[1].ip] == nil || v.byAddr[nodes[2].ip] != nil {
@@ -700,7 +742,7 @@ func TestViewPairs(t *testing.T) {
 		t.Fatal("a revoked node must not be live or accepted by address")
 	}
 	// no table, no peer
-	if newView(nil, nodes[0].id).inOurPair(nil) {
+	if newView(nil, nodes[0].id).inOurPair(zeroPair) {
 		t.Fatal("no table")
 	}
 }
@@ -783,8 +825,8 @@ func TestClientRefusesAWrongServerCertificate(t *testing.T) {
 		// B's listener is the real one, but it presents the wrong certificate (its own table
 		// and peers are right, so only the client's check can stop this).
 		b := startRig(t, p, dir, &fake, pt)
-		a.env.endpoint(gidOf(1), nil)
-		b.env.endpoint(gidOf(1), nil)
+		a.env.endpoint(gidOf(1), zeroPair)
+		b.env.endpoint(gidOf(1), zeroPair)
 		a.dns.deliver(out(t, fwd(40, 1)))
 		if r := a.dns.next(t, sock.TypeGrantSent).GrantSent.Result; r != sock.GrantUnsent {
 			t.Errorf("%s: the forward was %s", name, r)
@@ -802,8 +844,8 @@ func TestOpenClientConnectionEndsWhenPeerIsRevoked(t *testing.T) {
 	dir := newDir()
 	a := startRig(t, p, dir, nodes[0], pt)
 	b := startRig(t, p, dir, nodes[1], pt)
-	a.env.endpoint(gidOf(1), nil)
-	b.env.endpoint(gidOf(1), nil)
+	a.env.endpoint(gidOf(1), zeroPair)
+	b.env.endpoint(gidOf(1), zeroPair)
 	a.dns.deliver(out(t, fwd(50, 1)))
 	b.dns.next(t, sock.TypeGrantIn) // waits for B's dns: the connection is open and the forward pending
 	a.env.table.Store(mkTable(6, nodes, map[int]bool{1: true}, [2]int{0, 1}))

@@ -38,7 +38,7 @@ func TestForwardNeverUsesAConnectionTheTableNoLongerTrusts(t *testing.T) {
 			b := startRig(t, p, dir, nodes[1], mkTable(5, nodes, nil, [2]int{0, 1}))
 			c := startRig(t, p, dir, nodes[2], mkTable(6, nodes, nil, [2]int{0, 2}))
 			for _, r := range []*rig{a, b, c} {
-				r.env.endpoint(gidOf(1), nil)
+				r.env.endpoint(gidOf(1), zeroPair)
 			}
 			// The connection to B is open and has carried a forward.
 			g := fwd(1, 1)

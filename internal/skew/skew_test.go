@@ -148,7 +148,7 @@ func fromThisPanel(t *testing.T) []map[string]any {
 	var eps []*policyv1.EndpointRecord
 	var claims []*policyv1.ClaimRecord
 	for _, n := range Endpoints() {
-		ep, cl := Endpoint(n, profile, pairs.GlobalPairId, commonv1.AdminState_ADMIN_STATE_ENABLED)
+		ep, cl := Endpoint(n, profile, commonv1.AdminState_ADMIN_STATE_ENABLED)
 		eps, claims = append(eps, ep), append(claims, cl)
 	}
 	entry := &policyv1.ConfigEntry{Seq: 3, PrevHash: make([]byte, 32), Class: commonv1.EntryClass_ENTRY_CLASS_POLICY,

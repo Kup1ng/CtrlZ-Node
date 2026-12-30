@@ -135,7 +135,9 @@ func (h *Handler) answerZone(q *dns.Msg, qn names.Name, set *Settings, sv *Servi
 		if table == nil {
 			return refused()
 		}
-		var pair zone.PairID // zero for an unknown rid: Target uses the global pair (R29)
+		// Zero for an unknown rid. Target takes the global pair for an id that names no
+		// pair (R29, 8a.2 step 2), as pairid.Of does on a PairTable.
+		var pair zone.PairID
 		if ep, ok := sv.img.ByResolverID(host.RID); ok && len(ep.Record.PairId) == 16 {
 			copy(pair[:], ep.Record.PairId)
 		}

@@ -66,9 +66,8 @@ type Env interface {
 	// Table is the PairTable of the applied log entry, nil before there is one. The
 	// same pointer is returned until a new entry is applied.
 	Table() *policyv1.PairTable
-	// EndpointPair is the pair_id of an Endpoint's record in the applied state (empty
-	// when the record names none, which means the global pair), and whether the node
-	// knows the Endpoint at all.
+	// EndpointPair is the pair_id of an Endpoint's record in the applied state, as the
+	// record has it (pairid.Of reads it), and whether the node knows the Endpoint at all.
 	EndpointPair(endpoint []byte) (pairID []byte, known bool)
 	// AppliedSeq is the node's applied config_seq.
 	AppliedSeq() uint64

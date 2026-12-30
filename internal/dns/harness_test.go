@@ -118,7 +118,8 @@ func record(id byte, h [32]byte) *policyv1.EndpointRecord {
 	th := identity.TokenHash(tok(id))
 	return &policyv1.EndpointRecord{
 		EndpointId: bytes.Repeat([]byte{id}, 16), RidHash: rh[:], DohTokenHash: th[:],
-		PairId: bytes.Repeat([]byte{0xb0}, 16), AdminState: commonv1.AdminState_ADMIN_STATE_ENABLED,
+		// What the Panel writes for every Endpoint of v1: the global pair, by 8a.2 step 2.
+		PairId: make([]byte, 16), AdminState: commonv1.AdminState_ADMIN_STATE_ENABLED,
 		LegacyDns: true, AnalyticsLevel: commonv1.AnalyticsLevel_ANALYTICS_LEVEL_SOME,
 		Base: &policyv1.StackRecord{Profile1Hash: h[:]},
 	}

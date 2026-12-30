@@ -439,7 +439,9 @@ func endpoint(id byte, h [32]byte) (*policyv1.EndpointRecord, *policyv1.ClaimRec
 	th := identity.TokenHash(tok(id))
 	ep := &policyv1.EndpointRecord{
 		EndpointId: bytes.Repeat([]byte{id}, 16), RidHash: rh[:], DohTokenHash: th[:],
-		PairId: bytes.Repeat([]byte{0xb0}, 16), AdminState: commonv1.AdminState_ADMIN_STATE_ENABLED,
+		// 16 zero bytes, as the Panel writes them: they name the global pair (shared-contract 8a.2 step 2).
+		// With the pair's own id here, a node that cannot read the zeros would pass.
+		PairId: make([]byte, 16), AdminState: commonv1.AdminState_ADMIN_STATE_ENABLED,
 		LegacyDns: true, AnalyticsLevel: commonv1.AnalyticsLevel_ANALYTICS_LEVEL_SOME, ClientCap: 4,
 		Base: &policyv1.StackRecord{Profile1Hash: h[:]},
 	}

@@ -59,7 +59,8 @@ func Endpoint(id byte, d []byte) *policyv1.EndpointRecord {
 	h := sha256.Sum256(d)
 	return &policyv1.EndpointRecord{
 		EndpointId: bytes.Repeat([]byte{id}, 16), RidHash: bytes.Repeat([]byte{id}, 16), DohTokenHash: bytes.Repeat([]byte{id}, 32),
-		PairId: bytes.Repeat([]byte{9}, 16), AdminState: commonv1.AdminState_ADMIN_STATE_ENABLED,
+		// What the Panel writes for every Endpoint of v1: the global pair, by 8a.2 step 2.
+		PairId: make([]byte, 16), AdminState: commonv1.AdminState_ADMIN_STATE_ENABLED,
 		AnalyticsLevel: commonv1.AnalyticsLevel_ANALYTICS_LEVEL_SOME,
 		Base:           &policyv1.StackRecord{Profile1Hash: h[:]},
 	}

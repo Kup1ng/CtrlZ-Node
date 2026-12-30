@@ -276,11 +276,11 @@ func TestZZSkewRecord(t *testing.T) {
 		if n == skew.EndpointDisabled {
 			admin = commonv1.AdminState_ADMIN_STATE_HARD_DISABLED
 		}
-		ep, cl := skew.Endpoint(n, p, storetest.Table(3, 0).GlobalPairId, admin)
+		ep, cl := skew.Endpoint(n, p, admin)
 		eps, claims = append(eps, ep), append(claims, cl)
 	}
 	addEntry([][]byte{p1, p2}, &policyv1.ConfigEntry{PutEndpoints: eps, PutClaims: claims, PairTable: storetest.Table(3, 0), Catalog: ref})
-	two, _ := skew.Endpoint(skew.EndpointTwo, p2, storetest.Table(3, 0).GlobalPairId, commonv1.AdminState_ADMIN_STATE_ENABLED)
+	two, _ := skew.Endpoint(skew.EndpointTwo, p2, commonv1.AdminState_ADMIN_STATE_ENABLED)
 	addEntry(nil, &policyv1.ConfigEntry{PutEndpoints: []*policyv1.EndpointRecord{two}})
 
 	cb, zoneCA, err := skew.Zone(&nodeKey.PublicKey)

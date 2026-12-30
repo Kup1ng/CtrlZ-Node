@@ -18,6 +18,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/listen"
 	"github.com/Kup1ng/CtrlZ-Node/internal/grant"
+	"github.com/Kup1ng/CtrlZ-Node/internal/pairid"
 	"github.com/Kup1ng/CtrlZ-Node/internal/resolve/account"
 )
 
@@ -335,7 +336,7 @@ func (g *Grants) decideForward(ctx context.Context, f *peerv1.GrantForward, send
 	// The sender is the pair peer of the Endpoint's pair in this node's own image: the
 	// agent cannot judge it for a forward that is ahead of its image.
 	pt := sv.img.PairTable()
-	p := pairOf(pt, rec.PairId)
+	p := pairid.Of(pt, rec.PairId)
 	if p == nil || len(p.Primary) != 16 || len(p.Fallback) != 16 {
 		return false
 	}

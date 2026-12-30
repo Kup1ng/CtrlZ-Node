@@ -1,7 +1,6 @@
 package dns
 
 import (
-	"bytes"
 	"hash/fnv"
 	"net/netip"
 	"sort"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
 	"github.com/Kup1ng/CtrlZ-Node/internal/lru"
+	"github.com/Kup1ng/CtrlZ-Node/internal/pairid"
 	"github.com/Kup1ng/CtrlZ-Node/internal/policy"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/image"
 )
@@ -269,7 +269,7 @@ func (s *Serving) compile(e *image.Endpoint, id [16]byte) *epState {
 	// The location bitmap of the Endpoint's pair (6.2): a location is a candidate only
 	// when both nodes of the pair have it.
 	var pairLocs []uint64
-	if p := pairOf(s.img.PairTable(), e.Record.PairId); p != nil {
+	if p := pairid.Of(s.img.PairTable(), e.Record.PairId); p != nil {
 		pairLocs = locations.BitmapFromBytes(p.LocationBitmap)
 	}
 	v, err := policy.CompileEndpointPair(e.Record, s.loader, pairLocs)
@@ -286,17 +286,3 @@ func (s *Serving) compile(e *image.Endpoint, id [16]byte) *epState {
 type noProfiles struct{}
 
 func (noProfiles) Profile([32]byte) (*blob.Profile, error) { return nil, policy.ErrBlobMissing }
-
-// pairOf is the pair of an Endpoint: its own pair_id, or the global pair when it
-// has none (SC 8a). Nil when the table holds no such pair.
-func pairOf(pt *policyv1.PairTable, pairID []byte) *policyv1.Pair {
-	if len(pairID) == 0 {
-		pairID = pt.GetGlobalPairId()
-	}
-	for _, p := range pt.GetPairs() {
-		if bytes.Equal(p.PairId, pairID) {
-			return p
-		}
-	}
-	return nil
-}

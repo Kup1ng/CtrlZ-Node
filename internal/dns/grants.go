@@ -19,6 +19,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/cache"
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/listen"
 	"github.com/Kup1ng/CtrlZ-Node/internal/grant"
+	"github.com/Kup1ng/CtrlZ-Node/internal/pairid"
 	"github.com/Kup1ng/CtrlZ-Node/internal/resolve/account"
 )
 
@@ -1001,7 +1002,7 @@ func (g *Grants) judger() grant.Judge {
 				rec := ep.Record
 				e.have, e.rec, e.id, e.auth = true, rec, identOf(rec), authorizedOf(rec)
 				e.hard = rec.AdminState != commonv1.AdminState_ADMIN_STATE_ENABLED && rec.AdminState != commonv1.AdminState_ADMIN_STATE_SOFT_DISABLED
-				if p := pairOf(pt, rec.PairId); p != nil && len(p.Primary) == 16 && len(p.Fallback) == 16 {
+				if p := pairid.Of(pt, rec.PairId); p != nil && len(p.Primary) == 16 && len(p.Fallback) == 16 {
 					switch self {
 					case [16]byte(p.Primary):
 						e.peer = [16]byte(p.Fallback)
@@ -1080,7 +1081,7 @@ func (g *Grants) fillSelf(s *sharedpolicy.SelfAddrs, sv *Serving, rec *policyv1.
 	if me := sv.nodes[f.Self]; me != nil {
 		s.ProxyBlocked = me.ProxyBlocked
 	}
-	p := pairOf(sv.img.PairTable(), rec.PairId)
+	p := pairid.Of(sv.img.PairTable(), rec.PairId)
 	if p == nil || len(p.Primary) != 16 || len(p.Fallback) != 16 {
 		return
 	}

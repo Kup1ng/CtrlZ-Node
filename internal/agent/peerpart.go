@@ -61,9 +61,9 @@ func (e peerEnv) EndpointPair(endpoint []byte) (pairID []byte, known bool) {
 	return pairID, known
 }
 
-// endpointPairIn reads one Endpoint's pair_id from an applied state. An empty pair_id is
-// returned as is: the peer part reads it as "the global pair" (the same reading as the
-// zone answerer's), and an Endpoint the state does not hold is unknown, never global.
+// endpointPairIn reads one Endpoint's pair_id from an applied state. The bytes are
+// returned as is: which pair they mean is for pairid.Of, the one reading the peer part
+// shares with dns. An Endpoint the state does not hold is unknown, never global.
 func endpointPairIn(ap *store.Applied, endpoint []byte) (pairID []byte, known bool) {
 	if len(endpoint) != 16 {
 		return nil, false

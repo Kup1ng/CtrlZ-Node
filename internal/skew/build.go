@@ -44,12 +44,12 @@ func BlockProfile(blocked ...string) ([]byte, error) {
 
 // Endpoint is Endpoint n of the scenario with its profile, and the Plain DNS claim of
 // 127.0.0.n that the test clients send from.
-func Endpoint(n byte, profile, pairID []byte, admin commonv1.AdminState) (*policyv1.EndpointRecord, *policyv1.ClaimRecord) {
+func Endpoint(n byte, profile []byte, admin commonv1.AdminState) (*policyv1.EndpointRecord, *policyv1.ClaimRecord) {
 	rh := identity.RIDHash(RID(n))
 	th := identity.TokenHash(Token(n))
 	h := sha256.Sum256(profile)
 	ep := &policyv1.EndpointRecord{
-		EndpointId: EndpointID(n), RidHash: rh[:], DohTokenHash: th[:], PairId: pairID,
+		EndpointId: EndpointID(n), RidHash: rh[:], DohTokenHash: th[:], PairId: make([]byte, 16), // as the Panel writes it: the global pair (8a.2 step 2)
 		AdminState: admin, LegacyDns: true, AnalyticsLevel: commonv1.AnalyticsLevel_ANALYTICS_LEVEL_FULL, ClientCap: 4,
 		Base: &policyv1.StackRecord{Profile1Hash: h[:]},
 	}

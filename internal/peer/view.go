@@ -5,6 +5,8 @@ import (
 
 	policyv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/policy/v1"
 	"github.com/Kup1ng/CtrlZ-Shared/zone"
+
+	"github.com/Kup1ng/CtrlZ-Node/internal/pairid"
 )
 
 // node is one entry of the applied PairTable as the peer code needs it.
@@ -34,14 +36,10 @@ type view struct {
 	// peer is the pair peer of this node, nil when it has none. It can be a revoked
 	// node: live says so.
 	peer *node
-	// pairs maps a pair id to its two members; global is the pair that an Endpoint with
-	// no pair_id of its own belongs to.
-	pairs  map[string][2]zone.NodeID
-	global string
 }
 
 func newView(pt *policyv1.PairTable, self zone.NodeID) *view {
-	v := &view{pt: pt, self: self, byAddr: map[netip.Addr]*node{}, byID: map[zone.NodeID]*node{}, pairs: map[string][2]zone.NodeID{}}
+	v := &view{pt: pt, self: self, byAddr: map[netip.Addr]*node{}, byID: map[zone.NodeID]*node{}}
 	if pt == nil {
 		return v
 	}
@@ -57,7 +55,6 @@ func newView(pt *policyv1.PairTable, self zone.NodeID) *view {
 		}
 		v.byID[e.id] = e
 	}
-	v.global = string(pt.GlobalPairId)
 	for _, p := range pt.Pairs {
 		if len(p.Primary) != 16 || len(p.Fallback) != 16 {
 			// A pair with no fallback has no peer for either member (4.4).
@@ -66,7 +63,6 @@ func newView(pt *policyv1.PairTable, self zone.NodeID) *view {
 		var m [2]zone.NodeID
 		copy(m[0][:], p.Primary)
 		copy(m[1][:], p.Fallback)
-		v.pairs[string(p.PairId)] = m
 		if v.peer != nil {
 			continue
 		}
@@ -100,21 +96,18 @@ func (v *view) peerLive() *node {
 	return nil
 }
 
-// inOurPair says whether the pair that an Endpoint belongs to (its pair_id, or the
-// global pair when that is empty) is the pair of this node and its peer. An Endpoint
-// of another pair never travels between us, so one tenant's grant cannot be placed on
-// a node that does not serve it.
+// inOurPair says whether the pair that an Endpoint belongs to (pairid.Of on its record's
+// pair_id) is the pair of this node and its peer. An Endpoint of another pair never
+// travels between us, so one tenant's grant cannot be placed on a node that does not
+// serve it.
 func (v *view) inOurPair(pairID []byte) bool {
 	if v.peer == nil {
 		return false
 	}
-	key := string(pairID)
-	if len(pairID) == 0 {
-		key = v.global
-	}
-	m, ok := v.pairs[key]
-	if !ok {
+	p := pairid.Of(v.pt, pairID)
+	if p == nil || len(p.Primary) != 16 || len(p.Fallback) != 16 {
 		return false
 	}
-	return (m[0] == v.self && m[1] == v.peer.id) || (m[1] == v.self && m[0] == v.peer.id)
+	a, b := zone.NodeID(p.Primary), zone.NodeID(p.Fallback)
+	return a == v.self && b == v.peer.id || b == v.self && a == v.peer.id
 }

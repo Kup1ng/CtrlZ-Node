@@ -501,7 +501,10 @@ func TestGrantsOriginNoLongerThePairPeerEndsTheCopy(t *testing.T) {
 		move  func(b *pnode)
 	}{
 		{"endpoint moved to a pair this node is not in", func(b *pnode) {
-			b.recOf(epP1).PairId = bytes.Repeat([]byte{0xAB}, 16)
+			pt := proto.Clone(b.w.img.PairTable()).(*policyv1.PairTable)
+			pt.Pairs = append(pt.Pairs, otherPair())
+			b.recOf(epP1).PairId = otherPair().PairId
+			b.serve(func(s *shadowImage) { s.pt = pt })
 		}},
 		{"another node took the origin's place in the pair", func(b *pnode) {
 			pt := proto.Clone(b.w.img.PairTable()).(*policyv1.PairTable)
