@@ -21,6 +21,7 @@ const (
 	diskText    = "not applied yet: the node cannot write its files; what runs stays in use and the node tries again by itself"
 	owedText    = "not applied yet: the last good settings of this exit have to come back first; the node tries again by itself"
 	noWordText  = "not applied yet: the Xray binary or its control service gave the node no answer; what runs stays in use and the node tries again by itself"
+	unknownText = "not applied yet: the Xray control service of the node does not know this release of Xray yet; what runs stays in use and the node tries again by itself"
 	guardText   = "not applied yet: the firewall guard of the node is off, so nothing is put into Xray until it is back"
 	systemdText = "not applied yet: the service manager of the node does not answer; what runs stays in use and the node tries again by itself"
 )
@@ -73,6 +74,9 @@ func (m *Manager) waiting(c *cfgRec) string {
 		return said
 	}
 	if m.noWord >= stallsToVerdict {
+		if m.unknownRelease {
+			return unknownText
+		}
 		return noWordText
 	}
 	// Where nothing runs for it, a pending stamp with a reason is shown so that it is read.

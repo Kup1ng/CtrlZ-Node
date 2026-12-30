@@ -140,7 +140,7 @@ func (s *Server) Exec(ctx context.Context, r *sock.CtlRun) *sock.CtlResult {
 	}
 	allow, err := read(s.Layout.Allow())
 	if err != nil || !xrayrun.Allowed(allow, r.Version) {
-		return fail("release is not allowed")
+		return fail(xrayrun.RefusedRelease)
 	}
 	args, err := s.args(r)
 	if err != nil {

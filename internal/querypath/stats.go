@@ -42,41 +42,18 @@ func (j *Join) stats() sock.Stats {
 	old := j.meter.s[0]
 	j.meter.mu.Unlock()
 
-	st := sock.Stats{Isolated: j.isolatedNow()}
+	// One reading for both, so a Heartbeat never says Isolated beside a path the
+	// list leaves out.
+	var st sock.Stats
+	st.Upstreams, st.Isolated = pathVerdict(j.resolvePaths())
 	if dt := cur.at.Sub(old.at).Seconds(); dt > 0 {
 		st.QPS = uint32(float64(cur.queries-old.queries)/dt + 0.5)
 	}
 	if lookups := (cur.hits - old.hits) + (cur.misses - old.misses); lookups > 0 {
 		st.CacheHitPermille = uint32((cur.hits - old.hits) * 1000 / lookups)
 	}
-	st.Upstreams = j.upstreamHealth()
 	// The Endpoints whose DNS is cut go to the agent with the numbers (p4-nodes 7.6a).
 	cut, total := j.Handler.CutEndpoints()
 	st.Cut, st.CutTotal = cut, uint32(total)
 	return st
-}
-
-func (j *Join) isolatedNow() bool {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	return j.isolated()
-}
-
-// upstreamHealth lists the health of every resolve path: the Router's own list
-// (local Unbound, each upstream, and the upstreams it refused to build as down) and
-// the upstreams left out because they point at a node (down as well).
-func (j *Join) upstreamHealth() []sock.Health {
-	var out []sock.Health
-	if r := j.be.r.Load(); r != nil {
-		for _, h := range r.Health() {
-			out = append(out, sock.Health{ID: h.ID[:], Healthy: h.Healthy, LatencyMS: h.LatencyMS})
-		}
-	}
-	j.mu.Lock()
-	loops := j.loops
-	j.mu.Unlock()
-	for id := range loops {
-		out = append(out, sock.Health{ID: append([]byte(nil), id[:]...), Healthy: false})
-	}
-	return out
 }

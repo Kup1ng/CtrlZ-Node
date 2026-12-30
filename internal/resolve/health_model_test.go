@@ -65,15 +65,22 @@ func (f *stepFake) waitEntered(t *testing.T) {
 func TestHealthComesBackOnlyAfterThreeScheduledPasses(t *testing.T) {
 	f := newStepFake()
 	lid := wire.LocalUnboundID()
+	f.good.Store(true)
 	r := newTestRouter(t, RouterConfig{Mode: commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE, Local: Member{X: f, Every: time.Second}})
+	// The path passes once: one that never has needs a single pass, not three.
+	f.waitEntered(t)
+	f.step <- struct{}{}
+	f.waitEntered(t)
+	f.good.Store(false)
+	f.step <- struct{}{}
 	// Three failed checks take it down. After each release, the next check begins
 	// only once the loop has recorded the result.
-	for i := 0; i < failsToDown; i++ {
+	for i := 1; i < failsToDown; i++ {
 		f.waitEntered(t)
 		f.step <- struct{}{}
 	}
 	f.waitEntered(t)
-	if healthOf(r, lid) {
+	if !downOf(r, lid) {
 		t.Fatal("three failed checks did not take the path down")
 	}
 	f.good.Store(true)
@@ -127,7 +134,8 @@ func TestKickedChecksDoNotMoveHealth(t *testing.T) {
 	f.probeOK.Store(true)
 	r := newTestRouter(t, RouterConfig{Mode: commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE, Local: Member{X: f, Every: 3600 * time.Second}})
 	lid := wire.LocalUnboundID()
-	waitFor(t, func() bool { return f.probes.Load() >= 1 }, "the first scheduled check")
+	// recorded, not only asked: a check still out would read probeOK as false
+	waitFor(t, func() bool { return healthOf(r, lid) }, "the first scheduled check")
 	f.probeOK.Store(false)
 	for ep := 1; ep <= 3; ep++ {
 		f.liveErr.Store(true)
@@ -157,9 +165,8 @@ func TestSuspectMemberStaysPreferredWhileItsCheckRuns(t *testing.T) {
 		Local:     Member{X: local, Every: 3600 * time.Second},
 		Upstreams: []Member{{ID: id(1), X: u1, Every: 3600 * time.Second}},
 		Groups:    map[string][][16]byte{"g": {id(1)}}, Rules: []route.Rule{rule}})
-	waitFor(t, func() bool { return u1.probes.Load() >= 1 && local.probes.Load() >= 1 }, "the first checks")
-	// the first scheduled check takes 300 ms; wait it out so the kick is the next
-	time.Sleep(350 * time.Millisecond)
+	// the first scheduled check takes 300 ms; wait for its result, so the kick is the next
+	waitFor(t, func() bool { return healthOf(r, id(1)) && healthOf(r, wire.LocalUnboundID()) }, "the first checks")
 	var wg sync.WaitGroup
 	for i := 0; i < 10; i++ {
 		wg.Add(1)
@@ -189,8 +196,8 @@ func TestDarkOnlyAfterItsCheckFails(t *testing.T) {
 		Local:     Member{X: local, Every: 3600 * time.Second},
 		Upstreams: []Member{{ID: id(1), X: u1, Every: 3600 * time.Second}},
 		Groups:    map[string][][16]byte{"g": {id(1)}}, Rules: []route.Rule{rule}})
-	waitFor(t, func() bool { return u1.hits.Load() >= 1 && local.hits.Load() >= 1 }, "the first checks")
-	time.Sleep(20 * time.Millisecond)
+	// recorded, not only asked: a check still out would run into the stall below
+	waitFor(t, func() bool { return healthOf(r, id(1)) && healthOf(r, wire.LocalUnboundID()) }, "the first checks")
 	u1.stall.Store(true) // live queries and checks both run to their deadline
 	q := new(dns.Msg)
 	q.SetQuestion("x.test.", dns.TypeA)
@@ -239,7 +246,7 @@ func (f *doFake) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error) {
 func TestCheckAsksWithDO(t *testing.T) {
 	f := &doFake{}
 	r := newTestRouter(t, RouterConfig{Mode: commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE, Local: Member{X: f, Every: time.Second}})
-	waitFor(t, func() bool { return !healthOf(r, wire.LocalUnboundID()) }, "checks that ask with DO to fail")
+	waitFor(t, func() bool { return downOf(r, wire.LocalUnboundID()) }, "checks that ask with DO to fail")
 	if f.withDO.Load() < failsToDown {
 		t.Fatalf("%d DO checks", f.withDO.Load())
 	}
@@ -279,7 +286,7 @@ func TestHealthCarriesCheckLatency(t *testing.T) {
 	r := newTestRouter(t, RouterConfig{Mode: commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE, Local: Member{X: f, Every: time.Second}})
 	waitFor(t, func() bool { l, _ := latencyOf(r, lid); return l >= 30 }, "the latency of a passed check")
 	f.down.Store(true)
-	waitFor(t, func() bool { return !healthOf(r, lid) }, "the path to go down")
+	waitFor(t, func() bool { return downOf(r, lid) }, "the path to go down")
 	if l, _ := latencyOf(r, lid); l != 0 {
 		t.Fatalf("a down path reports %d ms", l)
 	}
@@ -291,7 +298,7 @@ func TestHealthCarriesCheckLatency(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rr.Close()
-	if l, ok := latencyOf(rr, id(2)); !ok || l != 0 || healthOf(rr, id(2)) {
+	if l, ok := latencyOf(rr, id(2)); !ok || l != 0 || !downOf(rr, id(2)) {
 		t.Fatalf("refused row: latency %d present %v", l, ok)
 	}
 }

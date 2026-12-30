@@ -19,3 +19,8 @@ const (
 	CtlNoRun     int32 = -3
 	CtlSignal    int32 = -4
 )
+
+// RefusedRelease is what ctrlz-xrayctl answers, with CtlNotJudged, for a release its allow
+// list does not name, or whose list it cannot read. The manager and the upgrade command tell
+// it apart from a call that got no answer: the two have different causes and cures.
+const RefusedRelease = "release is not allowed"

@@ -113,7 +113,7 @@ func TestDarkMemberIsRecheckedWithinSeconds(t *testing.T) {
 		Local:     Member{X: local, Every: 3600 * time.Second},
 		Upstreams: []Member{{ID: id(1), X: u1, Every: 3600 * time.Second}},
 		Groups:    map[string][][16]byte{"g": {id(1)}}, Rules: []route.Rule{rule}})
-	waitFor(t, func() bool { return u1.probes.Load() >= 1 }, "the first check")
+	waitFor(t, func() bool { return healthOf(r, id(1)) }, "the first check")
 	u1.liveDown.Store(true)
 	u1.failProbes.Store(true)
 	// u1 fails and local answers; errors go on, because a kick inside kickGap of
@@ -172,8 +172,8 @@ func TestScheduledCheckDoesNotDelayTheFirstKick(t *testing.T) {
 	if r.kickGap < 5*time.Second {
 		t.Fatalf("kick gap %v", r.kickGap)
 	}
-	waitFor(t, func() bool { return u1.probes.Load() >= 1 }, "the first scheduled check")
-	time.Sleep(50 * time.Millisecond) // let the scheduled check end
+	// recorded, not only asked: a check still out would read failProbes as set
+	waitFor(t, func() bool { return healthOf(r, id(1)) }, "the first scheduled check")
 	u1.liveDown.Store(true)
 	u1.failProbes.Store(true)
 	start := time.Now()

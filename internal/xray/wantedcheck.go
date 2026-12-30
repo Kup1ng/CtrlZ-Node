@@ -49,10 +49,7 @@ func CheckWanted(ctx context.Context, ctl Ctl, layout xrayrun.Layout, unbound, v
 	if err != nil {
 		return nil, fmt.Errorf("xray: this build has no allow list for %s", version)
 	}
-	if unbound == "" {
-		unbound = "127.0.0.10:5300"
-	}
-	base := baseInput{Slot: "a", APISock: layout.APISock("a"), Unbound: unbound, Blocked: blockedRanges(nil)}
+	base := testBase(layout, unbound)
 	var failed []string
 	for _, c := range w.Configs {
 		res := tbl.Check(c.Fragment, c.Accepted)
@@ -76,6 +73,37 @@ func CheckWanted(ctx context.Context, ctl Ctl, layout xrayrun.Layout, unbound, v
 		}
 	}
 	return failed, nil
+}
+
+// testBase is the base that the upgrade command renders its tests from.
+func testBase(layout xrayrun.Layout, unbound string) baseInput {
+	if unbound == "" {
+		unbound = "127.0.0.10:5300"
+	}
+	return baseInput{Slot: "a", APISock: layout.APISock("a"), Unbound: unbound, Blocked: blockedRanges(nil)}
+}
+
+// CheckRelease has ctrlz-xrayctl test, by `version`, the configuration of a slot with no
+// config: what `upgrade xray` proves whether or not any config is wanted. Without it a
+// control service that does not know the release went unnoticed on a node with no config,
+// and the first one pasted then waited for ever. The errors are for the operator's terminal.
+func CheckRelease(ctx context.Context, ctl Ctl, layout xrayrun.Layout, unbound, version string) error {
+	cfg, err := slotConfig(testBase(layout, unbound), nil)
+	if err != nil {
+		return errors.New("xray: the base configuration does not render")
+	}
+	err = ctl.Do(ctx, sock.CtlRun{Version: version, Op: sock.OpTest, Stdin: cfg})
+	switch {
+	case err == nil:
+		return nil
+	case releaseRefused(err):
+		return fmt.Errorf("xray: ctrlz-xrayctl does not accept %s although xray.allow names it: run `systemctl restart ctrlz-xrayctl`, then this command again", version)
+	case binaryMissing(err):
+		return fmt.Errorf("xray: ctrlz-xrayctl cannot run the binary of %s", version)
+	case binaryRefused(err):
+		return fmt.Errorf("xray: %s refuses the base configuration of the node", version)
+	}
+	return errors.New("xray: the test of the release got no answer from ctrlz-xrayctl: look at `systemctl status ctrlz-xrayctl`, then run this command again")
 }
 
 // validConfigID is the form idHex writes: 32 lowercase hex characters.

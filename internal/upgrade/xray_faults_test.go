@@ -198,7 +198,8 @@ func TestUpgradeXrayThroughXrayctlRefusesAConfigAndWritesFailed(t *testing.T) {
 	if h.read(t, h.env.Layout.Candidate()) != "<none>" {
 		t.Fatal("a candidate was written for a release that refuses a wanted config")
 	}
-	if len(rel.args) != 2 || !slices.Equal(rel.args[0], []string{"run", "-test", "-c", "stdin:"}) {
+	// The release first, then each of the two configs.
+	if len(rel.args) != 3 || !slices.Equal(rel.args[0], []string{"run", "-test", "-c", "stdin:"}) {
 		t.Fatalf("the binary ran %v", rel.args)
 	}
 
@@ -223,9 +224,16 @@ func TestUpgradeXrayThroughXrayctlRefusesAConfigAndWritesFailed(t *testing.T) {
 	}
 }
 
-type panicCtl struct{}
+// panicCtl dies at its call of number `at`: the first is the test of the release itself, the
+// next the test of a wanted config.
+type panicCtl struct{ calls, at int }
 
-func (panicCtl) Do(context.Context, sock.CtlRun) error { panic("crash") }
+func (p *panicCtl) Do(context.Context, sock.CtlRun) error {
+	if p.calls++; p.calls == p.at {
+		panic("crash")
+	}
+	return nil
+}
 
 func crashed(f func()) (died bool) {
 	defer func() { died = recover() != nil }()
@@ -247,7 +255,8 @@ func TestUpgradeXrayCrashLeavesTheOldReleaseRunning(t *testing.T) {
 				}
 			}
 		},
-		"while a wanted config is tested": func(h *xhost) { h.env.Ctl = panicCtl{} },
+		"while the release is tested":     func(h *xhost) { h.env.Ctl = &panicCtl{at: 1} },
+		"while a wanted config is tested": func(h *xhost) { h.env.Ctl = &panicCtl{at: 2} },
 		"before the candidate is written": func(h *xhost) { h.env.RunID = func() string { panic("crash") } },
 	} {
 		h := newXrayHost(t, "ok.example")

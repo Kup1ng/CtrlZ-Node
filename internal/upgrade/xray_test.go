@@ -38,6 +38,8 @@ func fragment(host string) string {
 type fakeCtl struct {
 	tests int
 	down  bool
+	// unknown: it does not know any release, as one that cannot see the new allow file.
+	unknown bool
 }
 
 func (f *fakeCtl) Do(_ context.Context, r sock.CtlRun) error {
@@ -47,6 +49,9 @@ func (f *fakeCtl) Do(_ context.Context, r sock.CtlRun) error {
 	}
 	if r.Op != sock.OpTest || r.Version != xrayTag {
 		return fmt.Errorf("unexpected %s %s", r.Op, r.Version)
+	}
+	if f.unknown {
+		return &xray.CtlError{Exit: xrayrun.CtlNotJudged, Text: xrayrun.RefusedRelease}
 	}
 	if strings.Contains(string(r.Stdin), "bad.example") {
 		return &xray.CtlError{Exit: 23, Text: "no"}
@@ -226,8 +231,8 @@ func TestUpgradeXrayInstallsTestsAndWritesTheCandidate(t *testing.T) {
 	if got := h.read(t, h.env.XrayVersion); got != "5\n" {
 		t.Fatalf("installed number %q", got)
 	}
-	if h.ctl.tests != 2 {
-		t.Fatalf("%d configs tested, want 2", h.ctl.tests)
+	if h.ctl.tests != 3 {
+		t.Fatalf("%d tests, want 3: the release, then each of the 2 configs", h.ctl.tests)
 	}
 	if got := h.read(t, h.env.Layout.Failed()); got != "<none>" {
 		t.Fatalf("failed %q", got)
@@ -281,6 +286,43 @@ func TestUpgradeXrayCtlDownBlamesNoConfig(t *testing.T) {
 	}
 	if h.read(t, h.env.Layout.Failed()) != "<none>" || h.read(t, h.env.Layout.Candidate()) != "<none>" {
 		t.Fatal("neither file may be written when nothing was judged")
+	}
+}
+
+// With no config wanted the control service is still asked, and one that does not accept the
+// release is named to the operator: no candidate is offered to the agent.
+func TestUpgradeXrayProvesTheControlServiceWithNoConfigWanted(t *testing.T) {
+	for name, c := range map[string]struct {
+		set  func(*fakeCtl)
+		want string
+	}{
+		"accepted":           {set: func(*fakeCtl) {}},
+		"release not known":  {set: func(f *fakeCtl) { f.unknown = true }, want: "systemctl restart ctrlz-xrayctl"},
+		"no control service": {set: func(f *fakeCtl) { f.down = true }, want: "got no answer"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newXrayHost(t)
+			c.set(h.ctl)
+			var said strings.Builder
+			h.env.Stderr = &said
+			code := h.env.MainXray(context.Background(), []string{xrayTag})
+			if h.ctl.tests != 1 {
+				t.Errorf("%d tests of the control service, want 1", h.ctl.tests)
+			}
+			candidate := h.read(t, h.env.Layout.Candidate())
+			if c.want == "" {
+				if code != 0 || candidate == "<none>" {
+					t.Fatalf("exit %d, candidate %q, said %q", code, candidate, said.String())
+				}
+				return
+			}
+			if code != 1 || !strings.Contains(said.String(), c.want) {
+				t.Errorf("exit %d, said %q, want %q", code, said.String(), c.want)
+			}
+			if candidate != "<none>" || h.read(t, h.env.Layout.Failed()) != "<none>" {
+				t.Error("neither file may be written when the control service judged nothing")
+			}
+		})
 	}
 }
 

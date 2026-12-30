@@ -7,9 +7,9 @@ package querypath_test
 // flood has ended does not see them, since the sockets are gone by then.
 //
 // Judged only where a limit is stated: the free Unbound's outgoing range, notrack for
-// it (SC 5.2a), the pools of 4 and 2 connections with 64 misses on one (SC 5.2a; doh
-// has 128 in all over its two, p4-nodes 7.9), and 16 connections and 200 TIME_WAIT
-// toward an encrypted upstream (p4-nodes 11.6). The rest is printed.
+// it (SC 5.2a), the pools of 4 and 2 connections with 64 misses on one (SC 5.2a), and
+// 16 connections and 200 TIME_WAIT toward an encrypted upstream (p4-nodes 11.6).
+// The rest is printed.
 
 import (
 	"context"
@@ -130,7 +130,7 @@ func (p *labPools) take() map[int]labPoolPeak {
 type labPoolLimit struct{ port, conns, each, all int }
 
 var (
-	dohPool   = labPoolLimit{port: labDoHPort, conns: 2, each: 128, all: 128}
+	dohPool   = labPoolLimit{port: labDoHPort, conns: 2, each: 64, all: 128}
 	dotPool   = labPoolLimit{port: labDoTPort, conns: 2, each: 64, all: 128}
 	doqPool   = labPoolLimit{port: labDoQPort, conns: 2, each: 64, all: 128}
 	plainPool = labPoolLimit{port: labPlainPort, conns: 4, each: 64, all: 256}

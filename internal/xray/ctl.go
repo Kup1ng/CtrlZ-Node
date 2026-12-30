@@ -136,6 +136,13 @@ func stalled(err error) bool {
 	return ce.Exit == xrayrun.CtlTimeout || ce.Exit == xrayrun.CtlSignal || (ce.Exit > 0 && strings.Contains(ce.Text, apiDeadline))
 }
 
+// releaseRefused is ctrlz-xrayctl saying that it does not know the release: the call never
+// reached the binary, and it answers so until the list it reads names the release.
+func releaseRefused(err error) bool {
+	var ce *CtlError
+	return asCtl(err, &ce) && ce.Exit == xrayrun.CtlNotJudged && ce.Text == xrayrun.RefusedRelease
+}
+
 // binaryMissing is a binary that could not be executed at all.
 func binaryMissing(err error) bool {
 	var ce *CtlError

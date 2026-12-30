@@ -157,6 +157,22 @@ func TestMergeBTheWholeNodeAnswersThroughTheRealPath(t *testing.T) {
 			}
 			return ok && hb.Qps > 0 && hb.CacheHitPermille > 500
 		})
+		// A node that starts with a working path never says otherwise on the way: an
+		// unmeasured path is left out, not reported down (T-573).
+		for _, m := range s.Messages() {
+			hb := m.GetHeartbeat()
+			if hb == nil {
+				continue
+			}
+			if hb.Isolated {
+				t.Fatal("a healthy node said it was Isolated while it started")
+			}
+			for _, u := range hb.Upstreams {
+				if !u.Healthy {
+					t.Fatalf("a healthy node listed a path down while it started: %x", u.Id[:2])
+				}
+			}
+		}
 	})
 
 	fu = wiringChecks(t, n, s, c, fu, proofKey, byName, resolve)
@@ -233,11 +249,14 @@ func TestMergeBTheWholeNodeAnswersThroughTheRealPath(t *testing.T) {
 			r, err := resolve(byName["dot"], 1, "nopath.example.com")
 			return err == nil && r.Rcode == dns.RcodeServerFailure
 		})
-		eventually(t, 40*time.Second, "the upstream reported down", func() bool {
+		// Every upstream left out: the path is listed down and the node says it is
+		// Isolated, not only that it lists nothing healthy (T-573). Mutant: a node
+		// with no Router is not Isolated.
+		eventually(t, 40*time.Second, "the upstream reported down and the node Isolated", func() bool {
 			hb := lastHeartbeat(s)
 			for _, u := range hb.Upstreams {
 				if string(u.Id) == loopID && !u.Healthy {
-					return true
+					return hb.Isolated
 				}
 			}
 			return false

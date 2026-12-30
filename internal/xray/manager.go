@@ -239,6 +239,9 @@ type Manager struct {
 	// no gate (the next call is how the node learns better); from stallsToVerdict on it is why a
 	// change waits (waiting). One lost call or one stall on a busy node says nothing.
 	noWord int
+	// unknownRelease: the last call was answered by ctrlz-xrayctl, which does not know the
+	// release. It names the cause in the text of what waits.
+	unknownRelease bool
 	// wantedBad: the last write of wanted.json failed, so it may still hold a removed exit.
 	wantedBad bool
 
@@ -745,6 +748,7 @@ func (m *Manager) ctlDo(ctx context.Context, version, slot, op string, tags []st
 	} else {
 		m.noWord = 0
 	}
+	m.unknownRelease = releaseRefused(err)
 	return err
 }
 

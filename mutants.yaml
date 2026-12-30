@@ -956,6 +956,50 @@ mutants:
       - pkg: ./internal/xray
         tests: [TestNoSlotStartsWhileTheGuardIsOff]
 
+  - id: xray-control-service-binds-the-list-itself
+    rule: xray
+    why: ctrlz-xrayctl sees the allow file that was there at its start, or none, so it refuses every release listed after it and no config is applied until it is restarted by hand.
+    edits:
+      - file: packaging/systemd/ctrlz-xrayctl.service
+        old: "\nBindReadOnlyPaths=/etc/ctrlz/versions"
+        new: "\nBindReadOnlyPaths=-/etc/ctrlz/versions/xray.allow"
+    must_fail:
+      - pkg: ./internal/pkgcheck
+        tests: [TestRealPackagingIsClean]
+
+  - id: xray-bind-of-one-file-unnoticed
+    rule: xray
+    why: A unit may bind a single file, which then never shows a rename over it, and no check says so.
+    edits:
+      - file: internal/pkgcheck/pkgcheck.go
+        old: 'if dirOf(dirs, src).Path != ""'
+        new: 'if true || dirOf(dirs, src).Path != ""'
+    must_fail:
+      - pkg: ./internal/pkgcheck
+        tests: [TestMutantsAreFound]
+
+  - id: xray-release-not-proved-to-the-control-service
+    rule: xray
+    why: With no config wanted `upgrade xray` asks ctrlz-xrayctl nothing and reports success for a release it refuses.
+    edits:
+      - file: internal/upgrade/xray.go
+        old: 'if err := xray.CheckRelease(ctx, e.Ctl, e.Layout, e.Unbound, tag); err != nil {'
+        new: 'if err := error(nil); err != nil {'
+    must_fail:
+      - pkg: ./internal/upgrade
+        tests: [TestUpgradeXrayProvesTheControlServiceWithNoConfigWanted]
+
+  - id: xray-unknown-release-called-no-answer
+    rule: xray
+    why: The panel says that the control service gave no answer when it answered that it does not know the release, which sends the admin after the wrong cause.
+    edits:
+      - file: internal/xray/replace.go
+        old: 'if m.unknownRelease {'
+        new: 'if false {'
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestAReleaseTheControlServiceDoesNotKnowIsNamed]
+
   # --- upstreams and parsing ---
   - id: n6-upstream-built-past-the-constructor
     rule: N6

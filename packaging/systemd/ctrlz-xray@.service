@@ -33,7 +33,11 @@ StandardOutput=null
 StandardError=null
 ReadWritePaths=/run/ctrlz-xray-%i
 InaccessiblePaths=/var/lib/ctrlz
-# /etc/ctrlz is an empty tmpfs but for the slot's two files and the allow file.
+# /etc/ctrlz is an empty tmpfs but for the slot's two files and the allow file. These are
+# binds of single files, which is right here and nowhere else in the node: each start makes
+# them afresh and the process reads each once, at that start. Without the list xray-run ends
+# and Restart= binds again. (ctrlz-xrayctl runs on and reads at every request, so it binds
+# the directory.)
 TemporaryFileSystem=/etc/ctrlz:ro
 BindReadOnlyPaths=/etc/ctrlz/xray/%i.json /etc/ctrlz/xray/%i.version -/etc/ctrlz/versions/xray.allow
 

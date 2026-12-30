@@ -37,6 +37,9 @@ package querypath_test
 //   - with the free Unbound killed, free misses are SERVFAIL and the identified
 //     client does not notice;
 //   - spoofable sources get no more answer bytes than the response limit allows;
+//   - a flood of proven sources under new, slow and hostile names (provenRandom)
+//     is held to their half of free_qps and of free_inflight, and the identified
+//     client keeps all its answers under it, in every resolve mode;
 //   - no connection-tracking entry is made for port 53 of the node's addresses or
 //     for the free Unbound's queries.
 //
@@ -432,6 +435,8 @@ type floodLab struct {
 	// one query in tcpEvery.
 	idZone   string
 	tcpEvery int
+	// What the last flooded case measured.
+	last caseResult
 }
 
 func startFloodLab(t *testing.T, idU, freeU *labProc) *floodLab {
@@ -473,6 +478,18 @@ func startFloodLab(t *testing.T, idU, freeU *labProc) *floodLab {
 	n.ports = ports
 	l := &floodLab{t: t, n: n, s: s, ver: 1, free: freeU, id: idU, freeAddr: freeBindAddr, provenSrc: provenIP, idZone: "ctrlzlab", tcpEvery: 10}
 	l.ready()
+	// A path not yet measured is left out of the Heartbeat, so "no Heartbeat says a
+	// path is down" would hold for a node that never measured one. A freshly started
+	// node with the real Unbound has to say that its path is healthy.
+	local := wire.LocalUnboundID()
+	eventually(t, 60*time.Second, "the real Unbound reported healthy", func() bool {
+		for _, u := range lastHeartbeat(s).Upstreams {
+			if string(u.Id) == string(local[:]) {
+				return u.Healthy
+			}
+		}
+		return false
+	})
 	return l
 }
 
@@ -879,7 +896,7 @@ func (l *floodLab) measure(d time.Duration, comToo bool) caseResult {
 		if i%10 == 0 {
 			for _, h := range l.n.join.LabFreeHealth() {
 				switch {
-				case h.Healthy:
+				case h.Healthy || h.Unknown:
 				case h.ID == wire.LocalUnboundID():
 					local = true
 				default:
@@ -994,6 +1011,7 @@ func (l *floodLab) under(name string, base caseResult, comToo bool, want provenW
 	r := l.measure(caseTime, comToo)
 	cancel()
 	wg.Wait()
+	l.last = r
 	judge(l.t, name, r, base, st, want)
 	if st.sent.Load() < least {
 		l.t.Errorf("case %s: the flood sent only %d queries", name, st.sent.Load())
@@ -1049,6 +1067,8 @@ func TestFloodLab(t *testing.T) {
 	l.responseBytes(base)
 	// Eight prefixes and not five: five at a tenth each are the half already, so only more of them show the bound of the half.
 	l.manyProven(base, "recursive-many-proven", 8, 4, 150, func(n, h int) string { return fmt.Sprintf("127.60.%d.%d", n, 1+h) }, "127.31.0.1")
+	l.provenRandom("recursive-proven-random", base, false, seen, []int{famCom, famOrg, famMetric, famProbe, famHostile, famSlow}, 0,
+		func(flood floodStart) floodStart { return l.counted("recursive-proven-random", seen, true, flood) })
 	l.sweep(base, seen)
 	l.apexDoT(base, seen)
 	checkConntrack(t, true)
@@ -1068,6 +1088,12 @@ func TestFloodLab(t *testing.T) {
 		b := l.baseline("upstream-"+up.name+"-baseline", false)
 		slow := "upstream-" + up.name + "-spoofed-slow"
 		l.flooded(slow, b, false, l.counted(slow, seen, false, udp(spoofed(), floodRate, freeSlowFan), up.pool))
+		// Proven sources, whose share of the pool is all of it but the stream kept for
+		// the health check. What the identified client keeps here is a result of this
+		// lab's upstream, which limits no client, and no promise (p4-nodes 11.6).
+		proven := "upstream-" + up.name + "-proven-random"
+		l.provenRandom(proven, b, false, seen, nil, 64,
+			func(flood floodStart) floodStart { return l.counted(proven, seen, false, flood, up.pool) })
 		if up.name != "doq" {
 			// The clients that share a fixed pool of streams among the tenants.
 			l.otherTenantSlow("upstream-"+up.name+"-other-tenant-slow", b)
@@ -1093,6 +1119,10 @@ func TestFloodLab(t *testing.T) {
 		}
 		return hostileName(i / 3)
 	}), dohPool, dotPool))
+	l.provenRandom("hybrid-proven-random", b, true, seen, []int{famOrg, famHostile, famSlow}, 64,
+		func(flood floodStart) floodStart {
+			return l.counted("hybrid-proven-random", seen, true, flood, dohPool, dotPool)
+		})
 	checkSockets(t, "hybrid")
 	checkConntrack(t, true)
 

@@ -8,7 +8,9 @@ package querypath_test
 //
 // The root (11.0.0.53) refers com, net, org, ctrlzlab and ctrlzbad to one server for
 // all of them (11.0.0.54), so that Unbound's per-zone query limits are keyed as
-// they are outside. That server answers by the first label of a name:
+// they are outside, and ctrlzslow to a server of its own (11.0.0.55) that answers
+// after labSlow, so that its slowness is that zone's and not the others'. The
+// server of 11.0.0.54 answers by the first label of a name:
 //
 //	ok-, id-, p-   an A record
 //	rnd-           NXDOMAIN
@@ -61,8 +63,11 @@ import (
 )
 
 const (
-	labRootIP   = "11.0.0.53"
-	labTLDIP    = "11.0.0.54"
+	labRootIP = "11.0.0.53"
+	labTLDIP  = "11.0.0.54"
+	// The server of ctrlzslow.
+	labSlowIP   = "11.0.0.55"
+	labSlowZone = "ctrlzslow"
 	labAnswerIP = "11.0.0.80"
 	labSlow     = 3 * time.Second
 	labShortTTL = 3
@@ -77,7 +82,50 @@ const (
 	labDoQPort = 8854
 )
 
-var labTLDs = map[string]bool{"com": true, "net": true, "org": true, "ctrlzlab": true, "ctrlzbad": true}
+var labTLDs = map[string]bool{"com": true, "net": true, "org": true, "ctrlzlab": true, "ctrlzbad": true, labSlowZone: true}
+
+// labZoneIP is the server of a delegated zone, given with its final dot.
+func labZoneIP(zone string) string {
+	if zone == labSlowZone+"." {
+		return labSlowIP
+	}
+	return labTLDIP
+}
+
+// The families of names a proven flood asks, counted as the free Unbound asks the
+// authorities for them (provenRandom), so that a case cannot pass with a free path
+// that never looked one of them up.
+const (
+	famCom = iota
+	famOrg
+	famMetric
+	famProbe
+	famHostile
+	famSlow
+	famCount
+)
+
+var famNames = [famCount]string{"com", "org", "metric", "dnsotls_ds", "hostile", "slow"}
+
+// labFamily is the family of a name in lower case, or -1.
+func labFamily(name string) int {
+	rnd := strings.HasPrefix(name, "rnd-")
+	switch {
+	case strings.HasSuffix(name, ".ctrlzbad."):
+		return famHostile
+	case strings.HasSuffix(name, "."+labSlowZone+".") && strings.HasPrefix(name, "slow-"):
+		return famSlow
+	case rnd && strings.HasSuffix(name, "-dnsotls-ds."+labMetricZone+"."):
+		return famProbe
+	case rnd && strings.HasSuffix(name, "."+labMetricZone+"."):
+		return famMetric
+	case rnd && strings.HasSuffix(name, "."+floodBase+".com."):
+		return famCom
+	case rnd && strings.HasSuffix(name, ".org."):
+		return famOrg
+	}
+	return -1
+}
 
 func labA(owner, ip string, ttl uint32) dns.RR {
 	return &dns.A{Hdr: dns.RR_Header{Name: owner, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: ttl}, A: net.ParseIP(ip).To4()}
@@ -160,6 +208,8 @@ type labSeen struct {
 	// one, and forged counts them.
 	forge  atomic.Bool
 	forged atomic.Int64
+	// family counts the free Unbound's questions by labFamily.
+	family [famCount]atomic.Int64
 	// freeFan counts the free Unbound's questions of the fan-out.
 	freeFan atomic.Int64
 	// fanOutside counts the questions of the fan-out that came over UDP from a port
@@ -252,6 +302,9 @@ func (s *labSeen) note(q dns.Question, from net.Addr) {
 			s.fanOutside.Add(1)
 		}
 	}
+	if f := labFamily(name); f >= 0 && free {
+		s.family[f].Add(1)
+	}
 	if !labWatched(name) {
 		return
 	}
@@ -271,8 +324,10 @@ func (s *labSeen) questions() map[labQuestion]int {
 // labAuthority is the root server, or the server of the delegated zones.
 type labAuthority struct {
 	root bool
-	sec  *labSigner
-	seen *labSeen
+	// delay holds every reply back, as a slow authority does.
+	delay time.Duration
+	sec   *labSigner
+	seen  *labSeen
 }
 
 func (a *labAuthority) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
@@ -296,6 +351,9 @@ func (a *labAuthority) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	if a.seen.cut.Load() {
 		return // as an authority beyond a cut link: no reply at all
 	}
+	// The server runs each query on a goroutine of its own, so this holds nothing
+	// else up.
+	time.Sleep(a.delay)
 	if udp && a.seen.forge.Load() {
 		// They go first, from the address the resolver's socket is connected to.
 		for k := range uint16(4) {
@@ -343,7 +401,7 @@ func (a *labAuthority) rootAnswer(m *dns.Msg, q dns.Question) {
 		zone := labels[len(labels)-1] + "."
 		m.Authoritative = false
 		m.Ns = []dns.RR{labNS(zone, "a.ctrlzns."+zone)}
-		m.Extra = append(m.Extra, labA("a.ctrlzns."+zone, labTLDIP, 300))
+		m.Extra = append(m.Extra, labA("a.ctrlzns."+zone, labZoneIP(zone), 300))
 	case name == ".":
 		m.Ns = []dns.RR{labSOA(".")}
 	default:
@@ -365,10 +423,10 @@ func (a *labAuthority) zoneAnswer(m *dns.Msg, q dns.Question) {
 	switch {
 	case n == 1 && q.Qtype == dns.TypeNS:
 		m.Answer = []dns.RR{labNS(q.Name, "a.ctrlzns."+zone)}
-		m.Extra = append(m.Extra, labA("a.ctrlzns."+zone, labTLDIP, 300))
+		m.Extra = append(m.Extra, labA("a.ctrlzns."+zone, labZoneIP(zone), 300))
 	case n == 3 && labels[0] == "a" && labels[1] == "ctrlzns":
 		if q.Qtype == dns.TypeA {
-			m.Answer = []dns.RR{labA(q.Name, labTLDIP, 300)}
+			m.Answer = []dns.RR{labA(q.Name, labZoneIP(zone), 300)}
 		} else {
 			nodata()
 		}
@@ -472,7 +530,8 @@ func startLabAuthorities(t *testing.T, sec *labSigner) *labSeen {
 	for _, s := range []struct {
 		ip string
 		h  *labAuthority
-	}{{labRootIP, &labAuthority{root: true, sec: sec, seen: seen}}, {labTLDIP, &labAuthority{sec: sec, seen: seen}}} {
+	}{{labRootIP, &labAuthority{root: true, sec: sec, seen: seen}}, {labTLDIP, &labAuthority{sec: sec, seen: seen}},
+		{labSlowIP, &labAuthority{delay: labSlow, sec: sec, seen: seen}}} {
 		addr := net.JoinHostPort(s.ip, "53")
 		pc, err := net.ListenPacket("udp", addr)
 		if err != nil {
@@ -482,7 +541,7 @@ func startLabAuthorities(t *testing.T, sec *labSigner) *labSeen {
 		if err != nil {
 			t.Fatalf("authority tcp %s: %v", addr, err)
 		}
-		if !s.h.root {
+		if s.ip == labTLDIP {
 			seen.tld = pc
 		}
 		for _, srv := range []*dns.Server{{PacketConn: pc, Handler: s.h}, {Listener: ln, Handler: s.h}} {

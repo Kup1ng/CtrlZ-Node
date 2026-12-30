@@ -130,6 +130,90 @@ func (l *floodLab) manyProven(base caseResult, caseName string, nets, hosts, eac
 	}
 }
 
+// floodStart starts the floods of one case.
+type floodStart = func(context.Context, *sync.WaitGroup, *floodStats)
+
+// provenMix is the random flood of a proven source: new names under com, net, org and
+// metric.gstatic.com (randomName), hostile ones (hostileName), ones of a zone that
+// answers slowly, and ones under com that a group's or every upstream answers slowly
+// (in recursive mode the last are only more names under com).
+func provenMix(i int) *dns.Msg {
+	switch i % 4 {
+	case 0:
+		return randomName(i / 4)
+	case 1:
+		return hostileName(i / 4)
+	case 2:
+		return q("slow-f-"+randomLabel()+"."+labSlowZone, dns.TypeA)
+	}
+	return q("slow-f-"+randomLabel()+"."+floodBase+".com", dns.TypeA)
+}
+
+// provenRandom floods provenMix from proven sources, sixteen addresses each in a /24
+// of its own, half over TCP and half over UDP with a server cookie (SC 5.2a, T-559).
+// The identified client keeps all its answers and its p99 within the bound of judge.
+// The flood is held to the proven sources' half of free_qps and of free_inflight.
+//
+// families are the ones the free Unbound must have asked the authorities for, and
+// leastHeld is how many free misses the flood must have held at once: without both,
+// a free path that refused everything would pass the case.
+//
+// Mutations it catches: a free miss that waits for or shares the identified client's
+// resolver or streams (identified answers are lost or late); shares or a miss cap that
+// do not bound proven sources (more than half of either).
+func (l *floodLab) provenRandom(name string, base caseResult, comToo bool, seen *labSeen, families []int, leastHeld int, wrap func(floodStart) floodStart) {
+	t := l.t
+	t.Helper()
+	const sources, each = 16, floodRate / 16
+	src := func(i int) string { return fmt.Sprintf("127.70.%d.1", i) }
+	cookies := map[int]string{}
+	for i := sources / 2; i < sources; i++ {
+		cookies[i] = l.serverCookie(src(i))
+	}
+	var before [famCount]int64
+	for f := range before {
+		before[f] = seen.family[f].Load()
+	}
+	// The UDP sources are also counted apart: their TC=1 says whether the cookie
+	// proved them.
+	var udp floodStats
+	start := time.Now()
+	st := l.under(name, base, comToo, provenNotJudged, int64(caseTime.Seconds())*floodRate/4, wrap(func(ctx context.Context, wg *sync.WaitGroup, st *floodStats) {
+		udp.total = st
+		for i := range sources {
+			if i < sources/2 {
+				tcpFlood(ctx, t, wg, src(i), l.freeAddr, each, provenMix, st)
+			} else {
+				udpFlood(ctx, t, wg, []net.IP{net.ParseIP(src(i))}, l.freeAddr, each, withCookie(provenMix, cookies[i]), &udp)
+			}
+		}
+	}))
+	// The shares count by wall-clock second, and this time is longer than the flood.
+	secs := int64(time.Since(start).Seconds()) + 2
+	passed, half := st.passed(), int64(floodFreeQPS/2)*secs
+	var asked strings.Builder
+	for f := range famCount {
+		fmt.Fprintf(&asked, " %s=%d", famNames[f], seen.family[f].Load()-before[f])
+	}
+	t.Logf("FLOOD case=%s passed_the_shares=%d limit=%d authority_asked%s", name, passed, half, asked.String())
+	if passed == 0 || passed > half {
+		t.Errorf("case %s: proven sources got %d answers past the shares, want some and at most %d", name, passed, half)
+	}
+	// A spoofable source over its share is answered TC=1, half of what these send
+	// if the node did not take the cookie. An answer too large for UDP is TC=1 too.
+	if tc, sent := udp.tc.Load(), udp.sent.Load(); tc > sent/10 {
+		t.Errorf("case %s: %d TC=1 for %d queries with a server cookie, so the node took them for spoofable ones", name, tc, sent)
+	}
+	if held := l.last.missesMax; held > 128 || held < leastHeld {
+		t.Errorf("case %s: %d free misses held at once, want at least %d and at most half of free_inflight (128)", name, held, leastHeld)
+	}
+	for _, f := range families {
+		if seen.family[f].Load() == before[f] {
+			t.Errorf("case %s: the free Unbound asked no name of the family %s, so the flood did not reach it", name, famNames[f])
+		}
+	}
+}
+
 // sweep is strangers walking through every qtype, with and without CD, on the system
 // names that have no wildcard, on DNS_IP. Only A, AAAA and HTTPS may reach the
 // identified resolver (SC 8, p4n-W7-r3-4): anything else would be a lookup there that

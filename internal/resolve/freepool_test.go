@@ -358,8 +358,8 @@ func TestFreePoolDoTUsesItsOwnTwoConnections(t *testing.T) {
 	}
 }
 
-// DoH: one Transport with two connections, 64 streams each, one of them kept for
-// the health check. The 128th miss is refused at once.
+// DoH: two connections of 64 misses each, one of the 128 kept for the health check.
+// The 128th miss is refused at once.
 func TestFreePoolDoHHoldsTwoConnections(t *testing.T) {
 	started := time.Now()
 	cert, roots := testCert(t)
@@ -423,16 +423,134 @@ func TestFreePoolDoHHoldsTwoConnections(t *testing.T) {
 	}
 	// Counted on the client, as the DoH client's own test does: the server learns of a
 	// closed connection later than the client lets go of its slot.
-	dc := p.slots[0].(*limitedSlot).x.(*dohClient)
-	dc.mu.Lock()
-	peak, total := dc.peak, dc.total
-	dc.mu.Unlock()
-	// A connection that closes is replaced, at the redial rate: the pool's two tokens
-	// of burst and 20 a second after them.
-	bound := 2*FreeTLSConns + int(20*time.Since(started).Seconds())
-	if peak > FreeTLSConns || total > bound {
-		t.Fatalf("the client held %d connections at once and dialled %d in all, the pool is %d and the bound %d (server saw %d hellos)", peak, total, FreeTLSConns, bound, conns.Load())
+	// A connection that closes is replaced, at the redial rate: each slot has a token
+	// of burst and 10 a second after it.
+	bound := 2 + int(10*time.Since(started).Seconds())
+	for i, sl := range p.slots {
+		dc := sl.(*limitedSlot).x.(*dohClient)
+		dc.mu.Lock()
+		peak, total := dc.peak, dc.total
+		dc.mu.Unlock()
+		if peak > 1 || total > bound {
+			t.Fatalf("slot %d held %d connections at once and dialled %d in all, a slot holds 1 and the bound is %d (server saw %d hellos)", i, peak, total, bound, conns.Load())
+		}
 	}
+}
+
+// countingDoH is a DoH server that holds every query until released and counts how
+// many it holds on each connection. It allows 250 streams on a connection (the
+// default of Go's server), so nothing but the client stops one connection from
+// taking more than its share.
+type countingDoH struct {
+	mu      sync.Mutex
+	held    map[string]int // by the client's address, which names the connection
+	most    int            // the most ever held on one connection
+	total   int
+	release chan struct{}
+	once    sync.Once
+}
+
+func (h *countingDoH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	raw, _ := io.ReadAll(io.LimitReader(r.Body, 65535))
+	req := new(dns.Msg)
+	if req.Unpack(raw) != nil {
+		http.Error(w, "bad", http.StatusBadRequest)
+		return
+	}
+	h.mu.Lock()
+	h.held[r.RemoteAddr]++
+	h.total++
+	h.most = max(h.most, h.held[r.RemoteAddr])
+	h.mu.Unlock()
+	<-h.release
+	out, _ := answerA(req).Pack()
+	w.Header().Set("Content-Type", "application/dns-message")
+	_, _ = w.Write(out)
+}
+
+func (h *countingDoH) open() { h.once.Do(func() { close(h.release) }) }
+
+func (h *countingDoH) seen() (total, most, conns int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.total, h.most, len(h.held)
+}
+
+func startCountingDoH(t *testing.T) (*countingDoH, *FreePool) {
+	t.Helper()
+	cert, roots := testCert(t)
+	h := &countingDoH{held: map[string]int{}, release: make(chan struct{})}
+	ln, port := freeListen(t, func(a string) (net.Listener, error) { return net.Listen("tcp", a) })
+	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: h,
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}}
+	go func() { _ = srv.ServeTLS(ln, "", "") }()
+	// The held queries are let go before the server is closed, so no handler outlives
+	// the test.
+	t.Cleanup(func() { h.open(); _ = srv.Close() })
+	p, err := NewFreePool(Config{Kind: commonv1.UpstreamKind_UPSTREAM_KIND_DOH, Address: fmt.Sprintf("%s:%d", testHost, port),
+		BootstrapIP: netip.MustParseAddr("127.0.0.1"), RootCAs: roots, Timeout: 30 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	return h, p
+}
+
+// The 64 free misses of 5.2a are a bound on one connection, not only on the pool.
+//
+// Mutations: one Transport with two connections and one slot of 128 streams
+// (net/http puts every miss on the first connection, so the server holds 127 on
+// it, and one slot takes a 65th); a slot cap of 128.
+func TestFreePoolDoHPutsAtMost64MissesOnOneConnection(t *testing.T) {
+	t.Run("the full pool", func(t *testing.T) {
+		h, p := startCountingDoH(t)
+		const all = FreeTLSConns*FreeStreamCap - 1 // one stream is kept for the health check
+		var wg sync.WaitGroup
+		for i := 0; i < all; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if _, err := p.Exchange(context.Background(), qn(i)); err != nil {
+					t.Errorf("query %d: %v", i, err)
+				}
+			}()
+		}
+		waitWithin(t, 20*time.Second, func() bool { n, _, _ := h.seen(); return n == all }, "the server holding every miss of the pool")
+		_, most, conns := h.seen()
+		h.open()
+		wg.Wait()
+		if most > FreeStreamCap || conns != FreeTLSConns {
+			t.Fatalf("%d misses on one connection of %d, the bound is %d on each of %d", most, conns, FreeStreamCap, FreeTLSConns)
+		}
+	})
+	t.Run("one slot", func(t *testing.T) {
+		h, p := startCountingDoH(t)
+		var full atomic.Int64
+		var wg sync.WaitGroup
+		for i := 0; i < FreeStreamCap+1; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := p.slots[0].exchange(context.Background(), qn(i))
+				switch {
+				case errors.Is(err, errSlotFull):
+					full.Add(1)
+				case err != nil:
+					t.Errorf("query %d: %v", i, err)
+				}
+			}()
+		}
+		waitWithin(t, 20*time.Second, func() bool {
+			n, _, _ := h.seen()
+			return n+int(full.Load()) == FreeStreamCap+1
+		}, "one slot holding its misses and refusing the next")
+		n, most, conns := h.seen()
+		h.open()
+		wg.Wait()
+		if n != FreeStreamCap || most != FreeStreamCap || conns != 1 {
+			t.Fatalf("one slot put %d misses on %d connections (%d on one), want %d on 1", n, conns, most, FreeStreamCap)
+		}
+	})
 }
 
 func TestFreePoolDoQHasItsOwnClients(t *testing.T) {
