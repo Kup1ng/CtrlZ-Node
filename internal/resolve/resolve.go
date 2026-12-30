@@ -88,11 +88,19 @@ type RouterConfig struct {
 
 // Health is the health of one resolve path, for Heartbeat.upstreams.
 type Health struct {
-	ID      [16]byte
+	ID [16]byte
+	// Healthy says a check passed and the checks have not taken the path down
+	// since. It is false both for a path that is down and for one no check has
+	// decided yet; Unknown tells the two apart.
 	Healthy bool
+	// Unknown says nothing has decided the path: no check has passed, and fewer
+	// than three have failed in a row. It is evidence neither that the path works
+	// nor that it does not, so a reader that acts on a down path (the node's
+	// Isolated state, rd of SC 8a.4) must not act on it.
+	Unknown bool
 	// LatencyMS is the round trip of the latest passed scheduled check in
-	// milliseconds (rounded up, at least 1); 0 while the path is down, before its
-	// first passed check, and for a refused row.
+	// milliseconds (rounded up, at least 1); 0 while the path is down or
+	// unmeasured, and for a refused row.
 	LatencyMS uint32
 }
 
@@ -102,14 +110,28 @@ type Refusal struct {
 	Err error
 }
 
+// The states of a path's Health. A path starts unmeasured: a node that has just
+// started, or has just taken a new NodeConfig, knows nothing about its paths, and
+// calling them healthy would put it forward, on no evidence, as a node that
+// resolves (the witness of ctrlz upgrade, the comparison of rd in SC 8a.4).
+const (
+	pathUnknown int32 = iota // the zero value, so a new member is unmeasured
+	pathUp
+	pathDown
+)
+
 type member struct {
 	Member
 	// fails and passes count consecutive failed and passed scheduled checks;
-	// healthy flips at 3 of either (SC 8a.4). Only the member's check loop writes
-	// them, and only for scheduled checks.
-	fails   atomic.Int32
-	passes  atomic.Int32
-	healthy atomic.Bool
+	// state flips at 3 of either (SC 8a.4), except that the first pass a path
+	// ever has is enough to call it up. Only the member's check loop writes
+	// them, and passed, and only for scheduled checks.
+	fails  atomic.Int32
+	passes atomic.Int32
+	state  atomic.Int32
+	// passed says a scheduled check has passed at least once. Until then the
+	// path is checked every kickGap, not every interval (see check).
+	passed bool
 	// latencyMS is the round trip of the latest passed scheduled check.
 	latencyMS atomic.Uint32
 	// dark says a check confirmed what the live errors suggested: the member was
@@ -135,9 +157,10 @@ type member struct {
 }
 
 // preferred says whether the member goes ahead of the others in the order: the
-// scheduled checks hold it up and no check has confirmed it dark.
+// checks have not taken it down and no check has confirmed it dark. An unmeasured
+// member is preferred, since nothing speaks against it.
 func (m *member) preferred() bool {
-	return m.healthy.Load() && !m.dark.Load()
+	return m.state.Load() != pathDown && !m.dark.Load()
 }
 
 // Router picks a path for a query and walks it in order.
@@ -216,9 +239,7 @@ func NewRouter(cfg RouterConfig) (*Router, error) {
 }
 
 func newMember(m Member) *member {
-	mm := &member{Member: m, kick: make(chan struct{}, 1)}
-	mm.healthy.Store(true)
-	return mm
+	return &member{Member: m, kick: make(chan struct{}, 1)}
 }
 
 // NewRouterFromWire builds the upstreams of a NodeConfig through NewUpstream
@@ -494,23 +515,26 @@ func questionName(s string) (names.Name, bool) {
 // scheduled records the result of a scheduled health check in Health, by the
 // 3-in-a-row rule of SC 8a.4: a lone result changes nothing, so a lost packet
 // does not withdraw a node and one lucky answer does not bring a broken path
-// back. Only scheduled checks call it. A live reply is no pass (a SERVFAIL from
-// an Unbound that lost its path to the authorities is a reply too, and
-// serve-expired keeps cached names answering), a few live timeouts on a quiet
-// node are no outage, and a kicked check must not let traffic speed up or put
-// off an F2: F2 reads Health (SC 8a.4, 11; p4n-W7-r6-3).
+// back. A path that has never passed has nothing to be brought back from, so its
+// first pass makes it up, unmeasured or already down; it takes three failures in
+// a row to make it down. Only scheduled checks call it. A live reply is no pass
+// (a SERVFAIL from an Unbound that lost its path to the authorities is a reply
+// too, and serve-expired keeps cached names answering), a few live timeouts on a
+// quiet node are no outage, and a kicked check must not let traffic speed up or
+// put off an F2: F2 reads Health (SC 8a.4, 11; p4n-W7-r6-3).
 func (m *member) scheduled(ok bool, rtt time.Duration) {
 	if ok {
 		m.fails.Store(0)
 		m.latencyMS.Store(max(uint32((rtt+time.Millisecond-1)/time.Millisecond), 1))
-		if m.passes.Add(1) >= passesToUp {
-			m.healthy.Store(true)
+		if m.passes.Add(1) >= passesToUp || !m.passed {
+			m.state.Store(pathUp)
 		}
+		m.passed = true
 		return
 	}
 	m.passes.Store(0)
 	if m.fails.Add(1) >= failsToDown {
-		m.healthy.Store(false)
+		m.state.Store(pathDown)
 	}
 }
 
@@ -541,7 +565,8 @@ func (m *member) order(ok bool, seen uint64) {
 
 // report is the member's entry of Router.Health.
 func (m *member) report(id [16]byte) Health {
-	h := Health{ID: id, Healthy: m.healthy.Load()}
+	s := m.state.Load()
+	h := Health{ID: id, Healthy: s == pathUp, Unknown: s == pathUnknown}
 	if h.Healthy {
 		h.LatencyMS = m.latencyMS.Load()
 	}
@@ -623,7 +648,16 @@ func (r *Router) check(m *member) {
 		m.order(verdict, seen)
 		if sched {
 			m.scheduled(ok, rtt)
-			t.Reset(every) // the interval runs from the end of the scheduled check
+			// A path that has never passed is asked every kickGap, the pace of the
+			// local Unbound. A node that has just started then has a verdict within
+			// seconds whatever health_interval_s is (up to an hour), where ctrlz
+			// upgrade waits ten minutes to see the path work; and one whose network
+			// comes up late is not left down for an interval.
+			next := every
+			if !m.passed {
+				next = min(every, r.kickGap)
+			}
+			t.Reset(next) // the pause runs from the end of the scheduled check
 		}
 		if !sched {
 			// The gap runs from the end of a kicked check or a recheck only. A

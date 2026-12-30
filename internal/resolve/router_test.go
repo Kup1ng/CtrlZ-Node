@@ -127,10 +127,8 @@ func TestHealthDownAndUp(t *testing.T) {
 	r := newTestRouter(t, RouterConfig{Mode: commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM,
 		Upstreams: []Member{{ID: id(1), X: a, Every: 1 * time.Second}, {ID: id(2), X: b, Every: 3600 * time.Second}}})
 	a.down.Store(true)
-	waitFor(t, func() bool { return !healthOf(r, id(1)) }, "a to go down by its checks")
-	if !healthOf(r, id(2)) {
-		t.Fatal("b is down too")
-	}
+	waitFor(t, func() bool { return downOf(r, id(1)) }, "a to go down by its checks")
+	waitFor(t, func() bool { return healthOf(r, id(2)) }, "b to be measured healthy")
 	before := a.hits.Load()
 	for i := 0; i < 5; i++ {
 		who(t, r, "example.com", dns.TypeA) // b answers first now
@@ -152,7 +150,7 @@ func TestLocalHealthUnderTheReservedID(t *testing.T) {
 	r := newTestRouter(t, RouterConfig{Mode: commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE, Local: Member{X: local, Every: time.Second}})
 	local.down.Store(true)
 	lid := wire.LocalUnboundID()
-	waitFor(t, func() bool { return !healthOf(r, lid) }, "the local Unbound to be seen down")
+	waitFor(t, func() bool { return downOf(r, lid) }, "the local Unbound to be seen down")
 	local.down.Store(false)
 	waitFor(t, func() bool { return healthOf(r, lid) }, "the local Unbound to recover")
 	if h := r.Health(); len(h) != 1 {
@@ -164,6 +162,17 @@ func healthOf(r *Router, id [16]byte) bool {
 	for _, h := range r.Health() {
 		if h.ID == id {
 			return h.Healthy
+		}
+	}
+	return false
+}
+
+// downOf says the checks have taken the path down. A path not yet measured is
+// not healthy either, so !healthOf alone would be true before any check ran.
+func downOf(r *Router, id [16]byte) bool {
+	for _, h := range r.Health() {
+		if h.ID == id {
+			return !h.Healthy && !h.Unknown
 		}
 	}
 	return false
@@ -350,10 +359,12 @@ func TestDeadFirstUpstreamIsPassedOverBeforeItsChecksFail(t *testing.T) {
 				Groups:    map[string][][16]byte{"g": {id(1), id(2)}},
 				Rules:     []route.Rule{rule}}
 			r := newTestRouter(t, cfg)
-			// the first checks have run and passed
+			// The first checks have been recorded as passed, not only asked: a check
+			// still out would read the fake as changed below, and the path would never
+			// be measured healthy.
 			// upstream mode does not check the local Unbound (only used paths are)
 			waitFor(t, func() bool {
-				return a.hits.Load() >= 1 && b.hits.Load() >= 1 && (mode == commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM || local.hits.Load() >= 1)
+				return healthOf(r, id(1)) && healthOf(r, id(2)) && (mode == commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM || healthOf(r, wire.LocalUnboundID()))
 			}, "the first checks")
 			a.stall.Store(true)
 			want := "b"
@@ -420,8 +431,11 @@ func TestFromWireAllRefusedStillReports(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	if len(r.Refused()) != 1 || healthOf(r, id(2)) {
-		t.Fatalf("refused %+v, healthy %v", r.Refused(), healthOf(r, id(2)))
+	// A refused row is down from the start, not unmeasured: an upstream-mode node
+	// whose rows are all refused is cut off and has to say so (T-573). Mutant: a
+	// refused row reported Unknown.
+	if len(r.Refused()) != 1 || !downOf(r, id(2)) {
+		t.Fatalf("refused %+v, health %+v", r.Refused(), r.Health())
 	}
 	q := new(dns.Msg)
 	q.SetQuestion("example.com.", dns.TypeA)
@@ -691,9 +705,7 @@ func TestHealthIsTheChecksAloneUnderTraffic(t *testing.T) {
 			p := &pathCut{}
 			r := newTestRouter(t, RouterConfig{Mode: commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE, Local: Member{X: p, Every: time.Second}})
 			lid := wire.LocalUnboundID()
-			if !healthOf(r, lid) {
-				t.Fatal("not healthy to begin with")
-			}
+			waitFor(t, func() bool { return healthOf(r, lid) }, "the path to be healthy to begin with")
 			stop := make(chan struct{})
 			done := make(chan struct{})
 			go func() { // client traffic: a cached name that answers, a new name that SERVFAILs
@@ -715,7 +727,7 @@ func TestHealthIsTheChecksAloneUnderTraffic(t *testing.T) {
 			}()
 			defer func() { close(stop); <-done }()
 			tc.cut(p)
-			waitFor(t, func() bool { return !healthOf(r, lid) }, "the cut path to be seen down while traffic flows")
+			waitFor(t, func() bool { return downOf(r, lid) }, "the cut path to be seen down while traffic flows")
 			p.cut.Store(false)
 			waitFor(t, func() bool { return healthOf(r, lid) }, "the path to come back by a check")
 		})
@@ -728,7 +740,8 @@ func TestLiveErrorsDoNotTakeAMemberDown(t *testing.T) {
 	local := &fake{name: "local"}
 	r := newTestRouter(t, RouterConfig{Mode: commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE, Local: Member{X: local, Every: 3600 * time.Second}})
 	lid := wire.LocalUnboundID()
-	waitFor(t, func() bool { return local.hits.Load() >= 1 }, "the first check")
+	// recorded, not only asked: a check still out would read the fake as down
+	waitFor(t, func() bool { return healthOf(r, lid) }, "the first check")
 	local.down.Store(true)
 	for i := 0; i < 10; i++ {
 		who(t, r, "blackholed.example.com", dns.TypeA)
@@ -794,15 +807,18 @@ func TestHealthyMemberKeepsItsShareBehindHeldDownOnes(t *testing.T) {
 		ups = append(ups, Member{ID: id(byte(i)), X: d, Every: 3600 * time.Second})
 	}
 	r := newTestRouter(t, RouterConfig{Mode: commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM, Upstreams: ups})
+	// Every first check is recorded, not only asked: a check still out would store
+	// its pass over the pathDown written below, and the member would be preferred.
 	waitFor(t, func() bool {
-		n := a.probes.Load()
-		for _, d := range dead {
-			n += d.probes.Load()
+		for i := 1; i <= 4; i++ {
+			if !healthOf(r, id(byte(i))) {
+				return false
+			}
 		}
-		return n >= 4
+		return true
 	}, "the first checks")
 	for _, m := range r.ups[1:] {
-		m.healthy.Store(false) // what three failed checks do
+		m.state.Store(pathDown) // what three failed checks do
 	}
 	q := new(dns.Msg)
 	q.SetQuestion("slow.example.com.", dns.TypeA)

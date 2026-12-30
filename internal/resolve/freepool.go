@@ -131,33 +131,13 @@ func newFreePool(cfg Config, redialGap time.Duration) (*FreePool, error) {
 			}, cfg.Timeout, redialGap))
 		}
 	case commonv1.UpstreamKind_UPSTREAM_KIND_DOH:
-		c, err := newDoHClient(rawURL, bootstrap, cfg.RootCAs, cfg.Timeout)
-		if err != nil {
-			return nil, err
-		}
-		// One Transport, never replaced (D66), with the pool's two connections as its
-		// bound and a limit on how fast it may dial.
-		c.tr.MaxConnsPerHost, c.tr.MaxIdleConnsPerHost, c.tr.MaxIdleConns = FreeTLSConns, FreeTLSConns, FreeTLSConns
-		c.maxConns, c.checkConn = FreeTLSConns, false
-		inner := c.tr.DialContext
-		lim := newDialLimit(redialGap/time.Duration(FreeTLSConns), FreeTLSConns)
-		// net/http dials again for a request it cannot place while the connections it has
-		// are busy, whatever MaxConnsPerHost says of HTTP/2, so the pool holds the bound
-		// itself: no dial while it has its connections, and a replacement only at the
-		// redial rate. A request that is refused a dial is tried again (limitedSlot).
-		c.tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			// The look at the pool saves a token of the limit; the bound itself is the
-			// client's, which counts the dials under way.
-			if c.poolOpen() >= FreeTLSConns || !lim.allow() {
-				return nil, errRedial
+		for i := 0; i < FreeTLSConns; i++ {
+			sl, err := newDoHSlot(rawURL, bootstrap, cfg, redialGap)
+			if err != nil {
+				return nil, errors.Join(err, p.Close())
 			}
-			conn, err := inner(ctx, network, addr)
-			if errors.Is(err, errDialBound) {
-				return nil, errRedial
-			}
-			return conn, err
+			p.slots = append(p.slots, sl)
 		}
-		p.slots = append(p.slots, &limitedSlot{x: c, cap: FreeStreamCap * FreeTLSConns, closer: c, retryDial: true})
 	case commonv1.UpstreamKind_UPSTREAM_KIND_DOQ:
 		// Our own client, not dnsproxy's: see freedoq.go.
 		tc := tlsConfig(u.Hostname(), cfg.RootCAs)
@@ -168,11 +148,42 @@ func newFreePool(cfg Config, redialGap time.Duration) (*FreePool, error) {
 		return nil, fmt.Errorf("%w: %d", ErrBadKind, cfg.Kind)
 	}
 	p.streams = FreeStreamCap * len(p.slots)
-	if cfg.Kind == commonv1.UpstreamKind_UPSTREAM_KIND_DOH {
-		// One Transport stands for both connections.
-		p.streams = FreeStreamCap * FreeTLSConns
-	}
 	return p, nil
+}
+
+// newDoHSlot is one connection of a DoH pool: a client of its own that holds at
+// most one, so the 64 free misses of 5.2a are bounded on the connection and not
+// only on the pool. One Transport with two connections does not do that: net/http
+// places a request on whichever connection has room, up to the server's own stream
+// limit (250 in Go's server), so 128 misses could ride one connection, and one
+// slow or dead connection would then hold them all.
+func newDoHSlot(rawURL string, bootstrap netip.Addr, cfg Config, redialGap time.Duration) (*limitedSlot, error) {
+	// The Transport is never replaced (D66).
+	c, err := newDoHClient(rawURL, bootstrap, cfg.RootCAs, cfg.Timeout)
+	if err != nil {
+		return nil, err
+	}
+	c.tr.MaxConnsPerHost, c.tr.MaxIdleConnsPerHost, c.tr.MaxIdleConns = 1, 1, 1
+	c.maxConns, c.checkConn = 1, false
+	inner := c.tr.DialContext
+	lim := newDialLimit(redialGap, 1)
+	// net/http dials again for a request it cannot place while the connection it has
+	// is busy, whatever MaxConnsPerHost says of HTTP/2, so the slot holds the bound
+	// itself: no dial while it has its connection, and a replacement only at the
+	// redial rate. A request that is refused a dial is tried again (limitedSlot).
+	c.tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		// The look at the slot saves a token of the limit; the bound itself is the
+		// client's, which counts the dials under way.
+		if c.poolOpen() >= 1 || !lim.allow() {
+			return nil, errRedial
+		}
+		conn, err := inner(ctx, network, addr)
+		if errors.Is(err, errDialBound) {
+			return nil, errRedial
+		}
+		return conn, err
+	}
+	return &limitedSlot{x: c, cap: FreeStreamCap, closer: c, retryDial: true}, nil
 }
 
 // admit takes a stream of the pool for one call, or says that the class of the

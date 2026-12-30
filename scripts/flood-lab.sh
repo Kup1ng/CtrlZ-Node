@@ -41,7 +41,7 @@ inner='
 set -eu
 PATH="$PATH:/usr/sbin:/sbin"
 ip link set lo up
-for a in 11.0.0.53 11.0.0.54 11.0.0.67 10.66.0.53 100.66.0.53 1.1.1.1; do ip addr add "$a/32" dev lo; done
+for a in 11.0.0.53 11.0.0.54 11.0.0.55 11.0.0.67 10.66.0.53 100.66.0.53 1.1.1.1; do ip addr add "$a/32" dev lo; done
 # As the node installer sets it: the Unbounds port ranges lie above.
 sysctl -qw net.ipv4.ip_local_port_range="10240 39999"
 ulimit -n 65536

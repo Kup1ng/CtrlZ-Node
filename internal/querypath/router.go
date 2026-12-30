@@ -210,19 +210,16 @@ func (j *Join) syncSettings() {
 
 // isolated is the node's Isolated state: no resolve path is healthy, which is what
 // the free path refuses on and isolated_synth answers for (SC 5.2a, 8). A node with
-// no Router at all is cut off in the same sense.
+// no Router at all is cut off in the same sense; one with a path not yet measured
+// is not, so a node does not refuse or synthesize for a moment after it starts or
+// takes a new NodeConfig. Called with j.mu held.
 func (j *Join) isolated() bool {
-	r := j.be.r.Load()
-	if r == nil {
-		return true
+	var hs []resolve.Health
+	if r := j.be.r.Load(); r != nil {
+		hs = r.Health()
 	}
-	hs := r.Health()
-	for _, h := range hs {
-		if h.Healthy {
-			return false
-		}
-	}
-	return len(hs) > 0
+	_, isolated := pathVerdict(hs, nil)
+	return isolated
 }
 
 // shutdown closes what the join built.
