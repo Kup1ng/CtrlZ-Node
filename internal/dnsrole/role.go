@@ -43,6 +43,9 @@ type Config struct {
 	Build HandlerFactory
 	// Observer receives the listeners' counts, optional.
 	Observer listen.Observer
+	// Cookies makes and checks the DNS cookies; nil makes a jar with a random secret,
+	// which is what a node does. A test gives one whose secret it knows.
+	Cookies *cookie.Jar
 	// Drain overrides the numbers of the drain rule; a test shortens them. Nil takes
 	// the rule's own (SC 8a.6).
 	Drain *DrainTimes
@@ -127,9 +130,11 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("dnsrole: limits: %w", err)
 	}
-	jar, err := cookie.New()
-	if err != nil {
-		return fmt.Errorf("dnsrole: cookies: %w", err)
+	jar := cfg.Cookies
+	if jar == nil {
+		if jar, err = cookie.New(); err != nil {
+			return fmt.Errorf("dnsrole: cookies: %w", err)
+		}
 	}
 	go rotateCookies(ctx, jar)
 

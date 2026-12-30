@@ -264,6 +264,11 @@ func (m *Meter) Budget(now time.Time, qps uint32) bool {
 
 // ---- miss cap
 
+// FreeInflight is free_inflight of SC 5.2a (provisional, D31), the node's miss cap.
+// The free path takes it as its default, and the free Unbound's request list is
+// held to it (internal/agent/unbound), so the two cannot part.
+const FreeInflight = 256
+
 // MissCap bounds the free cache misses in flight on the node (free_inflight).
 //
 // A slot is held for the whole lookup, which a hostile authority can stretch to

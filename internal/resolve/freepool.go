@@ -56,6 +56,15 @@ var (
 	errConnClosed   = errors.New("resolve: connection closed")
 )
 
+// errNoStream is what the dialer of a DoH slot answers once the slot has its
+// connection: net/http asks for a second one only when it cannot put the request on
+// the first, which then carries as many streams as the server allows (or is
+// draining). It is a refused dial, and is tried again like one, since a stream may
+// free in a moment; a slot that still has none then counts as full, not as a
+// failed upstream (SC 5.2a: no more in flight than the stream limit the upstream
+// announces).
+var errNoStream = fmt.Errorf("%w: %w", errSlotFull, errRedial)
+
 // slot is one connection of a pool, or one stand-in for it.
 type slot interface {
 	// exchange sends req and waits for the reply. It never blocks for room: a
@@ -172,6 +181,9 @@ func newDoHSlot(rawURL string, bootstrap netip.Addr, cfg Config, redialGap time.
 	// itself: no dial while it has its connection, and a replacement only at the
 	// redial rate. A request that is refused a dial is tried again (limitedSlot).
 	c.tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if c.connected() {
+			return nil, errNoStream
+		}
 		// The look at the slot saves a token of the limit; the bound itself is the
 		// client's, which counts the dials under way.
 		if c.poolOpen() >= 1 || !lim.allow() {
@@ -190,6 +202,11 @@ func newDoHSlot(rawURL string, bootstrap netip.Addr, cfg Config, redialGap time.
 // call has none left. release gives it back. A health check is not counted: the
 // stream it uses is the one no miss may take, and a member never has two checks
 // out, so a flood cannot make a working upstream look dark.
+//
+// The shares and the check's stream are counted from FreeStreamCap, so they hold
+// only for a server that allows that many streams on a connection. With fewer, the
+// spoofable misses can take all of them; a check then waits for one to come back
+// (Exchange) and fails if none does within its time.
 func (p *FreePool) admit(ctx context.Context) (release func(), ok bool) {
 	if isCheck(ctx) {
 		return func() {}, true
@@ -243,8 +260,35 @@ func (p *FreePool) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error)
 	}
 	defer release()
 
-	var err error
 	start := int(p.rr.Add(1))
+	for {
+		resp, full, err := p.try(ctx, out, req, start)
+		if !full {
+			return resp, err
+		}
+		// A miss is turned away at once. A health check waits for a stream as long as
+		// its time allows, on whichever connection gives one back: a server that
+		// allows fewer streams than the pool counts on must not look dark only
+		// because misses hold them all.
+		if isCheck(ctx) {
+			select {
+			case <-time.After(checkRetry):
+				continue
+			case <-ctx.Done():
+			}
+		}
+		return nil, p.turnAway(ctx)
+	}
+}
+
+// checkRetry is how often a health check that found every connection full looks
+// again.
+const checkRetry = 20 * time.Millisecond
+
+// try sends out on the first slot, from start on, that takes it. full says that no
+// slot did and at least one had no room.
+func (p *FreePool) try(ctx context.Context, out, req *dns.Msg, start int) (_ *dns.Msg, full bool, _ error) {
+	var err error
 	sawFull := false
 	for i := 0; i < len(p.slots); i++ {
 		s := p.slots[(start+i)%len(p.slots)]
@@ -253,22 +297,19 @@ func (p *FreePool) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error)
 		switch {
 		case err == nil:
 			if len(resp.Question) != 1 || !sameQuestion(resp.Question[0], req.Question[0]) {
-				return nil, ErrBadReply
+				return nil, false, ErrBadReply
 			}
 			resp.Id = req.Id
-			return resp, nil
+			return resp, false, nil
 		case errors.Is(err, errSlotFull):
 			sawFull = true
 		case errors.Is(err, errRedial):
 			// Another slot may be open.
 		default:
-			return nil, err
+			return nil, false, err
 		}
 	}
-	if sawFull {
-		return nil, p.turnAway(ctx)
-	}
-	return nil, err
+	return nil, sawFull, err
 }
 
 // Full counts the calls that found every connection full.
@@ -648,6 +689,14 @@ func (c *dohClient) poolOpen() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.conns) + c.dialing
+}
+
+// connected says whether the client holds a connection, one that is still being
+// dialled not counted.
+func (c *dohClient) connected() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.conns) > 0
 }
 
 // ---- a health check

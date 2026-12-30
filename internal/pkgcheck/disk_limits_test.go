@@ -36,10 +36,11 @@ func TestDNSDiskLimitsAreChecked(t *testing.T) {
 
 // No service that holds clients or keys is swapped, and proxy and block can write neither the
 // state disk through their temporary directories nor shared memory. Mutations caught:
-// MemorySwapMax removed or raised in a unit, the rule removed from checkUnits, and a temporary
+// MemorySwapMax removed or raised in a unit, the rule removed from checkUnits, an Unbound
+// left out of its list, and a temporary
 // directory, /dev/shm or PrivateIPC opened again in proxy or block.
 func TestNoSwapAndNoSharedMemoryIsChecked(t *testing.T) {
-	for _, n := range []string{"ctrlz-agent", "ctrlz-block", "ctrlz-dns", "ctrlz-proxy", "ctrlz-xrayctl", "ctrlz-xray@"} {
+	for _, n := range []string{"ctrlz-agent", "ctrlz-block", "ctrlz-dns", "ctrlz-proxy", "ctrlz-unbound", "ctrlz-unbound-free", "ctrlz-xrayctl", "ctrlz-xray@"} {
 		for _, to := range []string{"", "MemorySwapMax=1G\n"} {
 			root := copyTree(t)
 			mutate(t, root, "systemd/"+n+".service", "MemorySwapMax=0\n", to)

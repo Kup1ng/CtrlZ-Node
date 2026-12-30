@@ -32,6 +32,24 @@ const doqCodeCancelled = quic.StreamErrorCode(0x3)
 // doqCodeNoError is DOQ_NO_ERROR, the code of a connection we close ourselves.
 const doqCodeNoError = quic.ApplicationErrorCode(0x0)
 
+// freeStreamWait is the part of a miss's wait for a stream that does not depend on
+// the path (streamWait): the order of the 80 ms a DoH miss is tried again for.
+const freeStreamWait = 100 * time.Millisecond
+
+// streamWait is how long a miss waits for a stream of c before the slot counts as
+// full. A server may allow fewer streams than FreeStreamCap. It gives a stream back
+// only when its reply is acknowledged, so the new credit reaches us about a round
+// trip after the reply, and a burst on a healthy server has to wait up to two round
+// trips. A fixed short wait refused such a burst on a far upstream. Half of what is
+// left of the deadline is the most, so no miss holds its place until the end.
+func streamWait(ctx context.Context, c *quic.Conn) time.Duration {
+	wait := freeStreamWait + 2*c.ConnectionStats().SmoothedRTT
+	if dl, ok := ctx.Deadline(); ok {
+		wait = min(wait, time.Until(dl)/2)
+	}
+	return wait
+}
+
 // doqSlot is one QUIC connection with up to FreeStreamCap queries in flight on it,
 // one stream each.
 type doqSlot struct {
@@ -87,8 +105,20 @@ func (s *doqSlot) exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error) 
 	if err != nil {
 		return nil, fmt.Errorf("resolve: free doq: %w", ErrBadQuery)
 	}
-	st, err := c.OpenStreamSync(ctx)
+	// The server's stream limit bounds the slot as its own cap does (SC 5.2a): a miss
+	// that gets no stream finds the slot full. It does not hold its place in the pool
+	// until its deadline and then count against the upstream. A health check is not
+	// turned away for that, and waits as long as its deadline allows.
+	wctx, stop := ctx, context.CancelFunc(func() {})
+	if !isCheck(ctx) {
+		wctx, stop = context.WithTimeout(ctx, streamWait(ctx, c))
+	}
+	st, err := c.OpenStreamSync(wctx)
+	stop()
 	if err != nil {
+		if ctx.Err() == nil && wctx.Err() != nil {
+			return nil, errSlotFull
+		}
 		return nil, fmt.Errorf("resolve: free doq: opening a stream: %w", err)
 	}
 	// An error below ends this stream only. The connection stays for the queries

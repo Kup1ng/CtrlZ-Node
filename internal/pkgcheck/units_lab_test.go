@@ -430,6 +430,22 @@ func TestUnitsOnRealSystemdLab(t *testing.T) {
 	if swap := strings.TrimSpace(mustRoot(t, "", "cat", "/sys/fs/cgroup"+cgroup+"/memory.swap.max")); swap != "0" {
 		t.Errorf("memory.swap.max is %q, want 0", swap)
 	}
+
+	// The two Unbounds hold queried names too (the identified one with no memory
+	// ceiling of its own, the free one with one).
+	for _, unit := range []string{"ctrlz-unbound", "ctrlz-unbound-free"} {
+		name := "ctrlz-lab-swap-" + strings.TrimPrefix(unit, "ctrlz-") + suffix
+		limits := unitLines(t, unit, "MemorySwapMax")
+		if unit == "ctrlz-unbound-free" {
+			limits += unitLines(t, unit, "MemoryMax")
+		}
+		runtimeUnit(t, name, "[Service]\nType=exec\n"+limits+"ExecStart=/bin/sleep 60\n", "")
+		mustRoot(t, "", "systemctl", "start", name)
+		cgroup := strings.TrimSpace(mustRoot(t, "", "systemctl", "show", "-p", "ControlGroup", "--value", name))
+		if swap := strings.TrimSpace(mustRoot(t, "", "cat", "/sys/fs/cgroup"+cgroup+"/memory.swap.max")); swap != "0" {
+			t.Errorf("%s: memory.swap.max is %q, want 0", unit, swap)
+		}
+	}
 }
 
 func memTotal(t *testing.T) int64 {

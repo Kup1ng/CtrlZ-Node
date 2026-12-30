@@ -12,16 +12,13 @@ import (
 
 	"crypto/sha256"
 	commonv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/common/v1"
-	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
 	policyv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/policy/v1"
 	signv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/sign/v1"
 	"github.com/Kup1ng/CtrlZ-Shared/identity"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/Kup1ng/CtrlZ-Node/internal/store"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/apply"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/image"
-	"github.com/Kup1ng/CtrlZ-Node/internal/store/nodecfg"
 	"github.com/Kup1ng/CtrlZ-Node/internal/store/storetest"
 )
 
@@ -244,50 +241,6 @@ func TestRetryCursorSurvivesARestart(t *testing.T) {
 	_ = eps
 }
 
-// ---- secrets ----
-
-// After a full cycle of every kind of write, no file under the root holds the
-// DNS cookie secret (SC 8a.3, 7.2).
-func TestSecretsNeverReachDisk(t *testing.T) {
-	skipWindows(t)
-	e := newEnv(t)
-	cookie := storetest.RandomSecret(t, 32)
-
-	nc := nodecfg.New(e.root.Path(store.DirConfig), e.root.W)
-	nodeConfig := newNodeConfig()
-	if err := nc.Save(nodeConfig); err != nil {
-		t.Fatal(err)
-	}
-	nodeConfig.Version = 2
-	if err := nc.Save(nodeConfig); err != nil {
-		t.Fatal(err)
-	}
-
-	a, b := e.blob("a.example.com"), e.blob("b.example.com")
-	ent := putEntry([][]byte{a, b}, storetest.Endpoint(1, a), storetest.Endpoint(2, b))
-	ent.PairTable = storetest.Table(3, 0)
-	ent.PutClaims = []*policyv1.ClaimRecord{storetest.Claim(1, 1)}
-	e.mustApply(ent)
-	if r := e.push.ApplyPush(e.keys.Sign(t, withExpiry(storetest.Table(3, 99, 1), 1_001_800)), clock); !r.Accepted {
-		t.Fatalf("%+v", r)
-	}
-	snap, _ := snapshotAt50(e, a, b)
-	_ = snap
-	e.a.ApplySnapshot(context.Background(), e.hub.Snapshot)
-	e.a.Retry(context.Background())
-	e.reopen()
-
-	for name, secret := range map[string][]byte{"dns cookie secret": cookie} {
-		if storetest.Contains(t, e.dir, secret) {
-			t.Fatalf("the %s reached a file under the root", name)
-		}
-	}
-	got, err := nc.LoadServing("/nonexistent")
-	if err != nil || got.Config.Version != 2 {
-		t.Fatalf("%+v %v", got, err)
-	}
-}
-
 // ---- two tenants ----
 
 // Tenant A and tenant B share a node. A's bad blob, hard disable and deletion
@@ -431,10 +384,3 @@ func withExpiry(pt *policyv1.PairTable, at int64) *policyv1.PairTable {
 }
 
 // The argument is a leftover of the proof key that D82 removed; it is ignored.
-func newNodeConfig() *hubv1.NodeConfig {
-	return &hubv1.NodeConfig{
-		Version: 1, DnsBindIp: []byte{10, 0, 0, 5}, DnsAdvertisedIp: []byte{8, 8, 8, 8}, ProxyBindIp: []byte{10, 0, 0, 5}, ProxyAdvertisedIp: []byte{8, 8, 8, 8},
-		Zones: []string{"ctrlz.example"}, PanelHostnames: []string{"panel.example"},
-		Mode: commonv1.ResolveMode_RESOLVE_MODE_RECURSIVE,
-	}
-}

@@ -66,15 +66,12 @@ type FreeConfig struct {
 	// Now is the clock of the limits. Nil means time.Now: they are rates, not hub time.
 	Now func() time.Time
 
-	// MissCap is free_inflight; 0 means 256 (provisional, D31).
+	// MissCap is free_inflight; 0 means freelimit.FreeInflight.
 	MissCap int
 	// ResponseRate and ResponseBurst are the response limit in bytes; 0 means 64 KiB
 	// a second and 256 KiB (7.9, D31).
 	ResponseRate, ResponseBurst int
 }
-
-// DefaultMissCap is free_inflight of SC 5.2a.
-const DefaultMissCap = 256
 
 // FreeServer implements FreePath and FreeCases.
 type FreeServer struct {
@@ -92,7 +89,7 @@ func NewFreeServer(cfg FreeConfig) (*FreeServer, error) {
 		return nil, errors.New("dns: free path needs an env, a resolver, a cache and a route")
 	}
 	if cfg.MissCap <= 0 {
-		cfg.MissCap = DefaultMissCap
+		cfg.MissCap = freelimit.FreeInflight
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now

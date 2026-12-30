@@ -275,6 +275,17 @@ mutants:
       - pkg: ./internal/agent
         tests: [TestN7AgentErrorPathsLeaveNoCanary]
 
+  - id: n7-unbound-names-can-be-swapped
+    rule: N7
+    why: The two Unbounds hold queried names, those of unidentified sources included, and nothing asks that their memory stays off the disk.
+    edits:
+      - file: internal/pkgcheck/pkgcheck.go
+        old: '"ctrlz-unbound", "ctrlz-unbound-free", "ctrlz-xrayctl"'
+        new: '"ctrlz-xrayctl"'
+    must_fail:
+      - pkg: ./internal/pkgcheck
+        tests: [TestNoSwapAndNoSharedMemoryIsChecked]
+
   - id: n7-install-takes-the-token-as-an-argument
     rule: N7
     why: node.sh takes the enrolment token on its command line, where every user of the host can read it.

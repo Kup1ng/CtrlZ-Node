@@ -82,6 +82,14 @@ func NewWithClock(now func() time.Time) (*Jar, error) {
 	return &Jar{cur: cur, now: now, prevKeep: maxAge + maxSkew}, nil
 }
 
+// NewWithSecret is New with the secret given, for a test that has to search what a
+// node wrote and sent for it, which it cannot do for one it never sees. A node uses
+// New. Rotate replaces the given secret by a random one, as ever.
+func NewWithSecret(secret [32]byte) *Jar {
+	b := &secret
+	return &Jar{cur: secretKey{bytes: func() *[32]byte { return b }}, now: time.Now, prevKeep: maxAge + maxSkew}
+}
+
 // Rotate starts a new secret and keeps the one before it, so cookies made
 // just before the change still verify. Call it about once a day.
 func (j *Jar) Rotate() error {

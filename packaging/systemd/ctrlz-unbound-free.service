@@ -27,6 +27,10 @@ StateDirectoryMode=0750
 # Two threads with 512 queries each and the caches that go with them fit well under
 # this; it is a ceiling for a fault, provisional until the load test (T-374, D31).
 MemoryMax=512M
+# Its cache and request list hold the names strangers asked for: none of it is written
+# to swap. A process that reaches the ceiling is then killed at once, and the agent
+# starts it again.
+MemorySwapMax=0
 TasksMax=256
 
 CapabilityBoundingSet=

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"testing"
 )
@@ -141,5 +142,17 @@ func TestSecretSaysRedacted(t *testing.T) {
 	}
 	if b, err := k.MarshalBinary(); err != nil || string(b) != redacted {
 		t.Errorf("binary: %q %v", b, err)
+	}
+}
+
+// Mutation caught: NewWithSecret does not use the secret it is given, so that a
+// test which searches a node's files for it searches for nothing.
+func TestNewWithSecretUsesTheSecretGiven(t *testing.T) {
+	secret := [32]byte{1, 2, 3}
+	a, b, other := NewWithSecret(secret), NewWithSecret(secret), NewWithSecret([32]byte{4})
+	client, src := []byte("01234567"), netip.MustParseAddr("192.0.2.1")
+	server := a.Make(client, src)
+	if !b.Verify(client, server, src) || other.Verify(client, server, src) {
+		t.Fatal("a jar does not make its cookies with the secret it was given")
 	}
 }

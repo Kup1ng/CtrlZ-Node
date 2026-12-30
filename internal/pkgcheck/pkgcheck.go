@@ -256,7 +256,7 @@ var (
 	}
 	// noSwapUnits hold client addresses, queried names or keys in memory, and none of it may
 	// be written to the disk.
-	noSwapUnits = []string{"ctrlz-agent", "ctrlz-block", "ctrlz-dns", "ctrlz-proxy", "ctrlz-xrayctl", "ctrlz-xray@"}
+	noSwapUnits = []string{"ctrlz-agent", "ctrlz-block", "ctrlz-dns", "ctrlz-proxy", "ctrlz-unbound", "ctrlz-unbound-free", "ctrlz-xrayctl", "ctrlz-xray@"}
 	// xrayUnits are the units left out of the traceback rule. Their standard error goes to
 	// null, which the rule requires of them in its place, and their settings belong to the
 	// Xray work (p4b-proxy 7.5, 7.6).

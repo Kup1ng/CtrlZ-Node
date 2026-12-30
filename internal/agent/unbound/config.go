@@ -50,12 +50,10 @@ const (
 	// toward authoritative servers (SC 5.2a), for every zone and for com, net, org.
 	RateLimitFree       = 200
 	RateLimitDomainFree = 50
-	// FreeThreads and FreeQueriesPerThread give the free request list. free_inflight
-	// (256, SC 5.2a) may not exceed it.
+	// FreeThreads and FreeQueriesPerThread give the free request list. The miss cap,
+	// freelimit.FreeInflight, may not exceed it.
 	FreeThreads          = 2
 	FreeQueriesPerThread = 512
-	// FreeInflightCap is the node's miss cap for free queries.
-	FreeInflightCap = 256
 	// MaxSentCount, DiscardTimeoutMS and WaitLimit are Unbound's own work bounds,
 	// pinned at the values of the version floor's documentation so that a drift of
 	// a package default cannot change what one free miss costs.

@@ -29,8 +29,9 @@ package querypath_test
 //   - the proven free client is never REFUSED and at least 98 in 100 are answered
 //     (but not judged where the flood itself is of proven sources);
 //   - free misses in flight never exceed free_inflight (256);
-//   - no heartbeat reports a resolve path unhealthy or the node Isolated, which is
-//     what would set rd and move answers to the pair peer (SC 8a.6, row F2);
+//   - Heartbeats arrive in every case's window, and none reports a resolve path
+//     unhealthy or the node Isolated, which is what would set rd and move answers to
+//     the pair peer (SC 8a.6, row F2);
 //   - no upstream of the free path is ever unhealthy. The free Unbound's own probe
 //     is printed and not judged: a flood under com, net and org meets that
 //     process's rate limit for those zones, which the probe's random name is in;
@@ -816,12 +817,13 @@ func slowName(int) *dns.Msg { return q("slow-"+randomLabel()+".ctrlzlab", dns.Ty
 // ---- one case
 
 type caseResult struct {
-	idSent, idOK             int
-	idP99                    time.Duration
-	prSent, prOK             int
-	prRefused, prServfail    int
-	missesMax                int
-	unhealthy, freeUnhealthy []string
+	idSent, idOK          int
+	idP99                 time.Duration
+	prSent, prOK          int
+	prRefused, prServfail int
+	missesMax             int
+	freeUnhealthy         []string
+	hb                    beats
 	// freeLocalDown says that the free Unbound failed a probe.
 	freeLocalDown bool
 }
@@ -917,22 +919,7 @@ func (l *floodLab) measure(d time.Duration, comToo bool) caseResult {
 	})
 	wg.Wait()
 
-	for _, m := range l.s.Messages()[from:] {
-		hb := m.GetHeartbeat()
-		if hb == nil {
-			continue
-		}
-		if hb.Isolated {
-			res.unhealthy = append(res.unhealthy, "isolated")
-		}
-		for _, u := range hb.Upstreams {
-			if !u.Healthy {
-				res.unhealthy = append(res.unhealthy, hex.EncodeToString(u.Id[:2]))
-			}
-		}
-	}
-	slices.Sort(res.unhealthy)
-	res.unhealthy = slices.Compact(res.unhealthy)
+	res.hb = readBeats(l.s.Messages()[from:])
 	if len(lat) > 0 {
 		slices.Sort(lat)
 		res.idP99 = lat[min(len(lat)*99/100, len(lat)-1)]
@@ -957,9 +944,9 @@ const (
 // judge prints the case's line and fails on what the campaign does not allow.
 func judge(t *testing.T, name string, r, base caseResult, f *floodStats, want provenWant) {
 	t.Helper()
-	line := fmt.Sprintf("FLOOD case=%s identified=%d/%d p99=%s p99_limit=%s proven=%d/%d refused=%d servfail=%d misses_max=%d unhealthy=%v free_unhealthy=%v free_unbound_probe_failed=%v",
+	line := fmt.Sprintf("FLOOD case=%s identified=%d/%d p99=%s p99_limit=%s proven=%d/%d refused=%d servfail=%d misses_max=%d heartbeats=%d unhealthy=%v free_unhealthy=%v free_unbound_probe_failed=%v",
 		name, r.idOK, r.idSent, r.idP99.Round(time.Millisecond), p99Limit(base.idP99).Round(time.Millisecond),
-		r.prOK, r.prSent, r.prRefused, r.prServfail, r.missesMax, r.unhealthy, r.freeUnhealthy, r.freeLocalDown)
+		r.prOK, r.prSent, r.prRefused, r.prServfail, r.missesMax, r.hb.seen, r.hb.unhealthy, r.freeUnhealthy, r.freeLocalDown)
 	if f != nil {
 		line += fmt.Sprintf(" flood_sent=%d flood_tc=%d flood_bytes=%d flood_rcodes=%s", f.sent.Load(), f.tc.Load(), f.bytes.Load(), f.codes())
 	}
@@ -987,8 +974,8 @@ func judge(t *testing.T, name string, r, base caseResult, f *floodStats, want pr
 	if r.missesMax > 256 {
 		bad("%d free misses in flight", r.missesMax)
 	}
-	if len(r.unhealthy) != 0 {
-		bad("a heartbeat reported %v", r.unhealthy)
+	if p := r.hb.problem(); p != "" {
+		bad("%s", p)
 	}
 }
 

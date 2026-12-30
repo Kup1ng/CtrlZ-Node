@@ -15,6 +15,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/alert"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/nets"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sysx/fake"
+	"github.com/Kup1ng/CtrlZ-Node/internal/dns/freelimit"
 )
 
 func render(t *testing.T, k Kind, mut ...func(*Params)) string {
@@ -159,7 +160,7 @@ func TestPinnedValues(t *testing.T) {
 	if strings.Contains(id, "ratelimit") {
 		t.Error("identified process must not carry the free rate limits")
 	}
-	if FreeInflightCap > FreeRequestList() {
+	if freelimit.FreeInflight > FreeRequestList() {
 		t.Error("free_inflight exceeds the free request list")
 	}
 }

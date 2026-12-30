@@ -19,6 +19,8 @@ Restart=no
 StandardOutput=null
 StandardError=journal
 LimitCORE=0
+# Its cache and request list hold the names asked for: none of it is written to swap.
+MemorySwapMax=0
 # The config puts the pid file and control.sock under /run/ctrlz-unbound (mode 0750,
 # so the agent, a member of this group, reaches the socket) and works in /var/lib/ctrlz-unbound.
 RuntimeDirectory=ctrlz-unbound

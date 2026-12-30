@@ -56,6 +56,9 @@ type Options struct {
 	Logf func(format string, args ...any)
 	// Retry is the wait before the link is dialled again.
 	Retry time.Duration
+	// LinkLogEvery is the least time between two lines about a link that cannot be
+	// opened, 1 min by default: dns may be away for long, and the retry is every second.
+	LinkLogEvery time.Duration
 	// Sweep is the pass of the memory check, 1 s by default.
 	Sweep time.Duration
 	// BindRetry is the wait before a failed bind is tried again, 5 s by default.
@@ -130,6 +133,9 @@ func New(o Options) *Proxy {
 	if o.Retry == 0 {
 		o.Retry = time.Second
 	}
+	if o.LinkLogEvery == 0 {
+		o.LinkLogEvery = time.Minute
+	}
 	if o.Sweep == 0 {
 		o.Sweep = time.Second
 	}
@@ -161,11 +167,22 @@ func (p *Proxy) count(reason int) { p.refused[reason].Add(1) }
 func (p *Proxy) Run(ctx context.Context) error {
 	p.ctx = ctx
 	go p.sweepLoop(ctx)
+	// said is when a failure was last logged; it outlives a short success, so a link
+	// that comes and goes does not log more often either.
+	var said time.Time
+	told := false // a failure was logged and the link has not opened since
 	for ctx.Err() == nil {
 		c, err := p.o.DialLink(ctx)
 		if err != nil {
-			p.o.Logf("proxy: the link to dns could not be opened")
+			if said.IsZero() || time.Since(said) >= p.o.LinkLogEvery {
+				p.o.Logf("proxy: the link to dns could not be opened")
+				said, told = time.Now(), true
+			}
 		} else {
+			if told {
+				p.o.Logf("proxy: the link to dns is open again")
+				told = false
+			}
 			p.session(ctx, c)
 		}
 		select {

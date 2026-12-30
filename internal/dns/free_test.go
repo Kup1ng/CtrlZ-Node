@@ -642,6 +642,51 @@ func TestFreeMissCap(t *testing.T) {
 	wait()
 }
 
+// Point 7 at the cap a node runs with: the 256 misses of SC 5.2a are in flight,
+// half of each class, and the next one of either class is REFUSED over_miss_cap.
+//
+// Mutations: the free path's default cap, or freelimit.FreeInflight, is not 256
+// (above it the next miss is answered, below it the held ones do not all get a
+// slot).
+func TestFreeMissCapAtTheDefault(t *testing.T) {
+	w := newWorld(t)
+	r := newRig(t, w)
+	// Held long enough to be asked beside, and shorter than the resolver's deadline.
+	r.back.delay.Store(int64(1500 * time.Millisecond))
+	no := false
+	spoofed := func(i int) qopt {
+		return qopt{t: listen.UDP, src: fmt.Sprintf("100.66.%d.1", i), validated: &no, free: true}
+	}
+	const all, half = 256, 128
+	var wg sync.WaitGroup
+	for i := 0; i < all; i++ {
+		o := freeTCP(fmt.Sprintf("100.64.%d.1", i))
+		if i >= half {
+			o = spoofed(i - half)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.call(o, fmt.Sprintf("full%d.example.com", i), dns.TypeA)
+		}()
+	}
+	for deadline := time.Now().Add(time.Second); r.srv.MissesInFlight() < all && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	if got := r.srv.MissesInFlight(); got != all {
+		t.Fatalf("%d misses hold a slot, want %d", got, all)
+	}
+	for i, o := range []qopt{freeTCP("100.65.0.1"), {t: listen.UDP, src: "100.67.0.1", validated: &no, free: true}} {
+		if rep := w.call(o, fmt.Sprintf("over%d.example.com", i), dns.TypeA); rcodeOf(rep) != "REFUSED" || r.n(oMissCap) != i+1 {
+			t.Errorf("miss %d over the cap: %v counts %v", i, rcodeOf(rep), r.counts)
+		}
+	}
+	wg.Wait()
+	if r.srv.MissesInFlight() != 0 {
+		t.Fatalf("%d slots held after the misses ended", r.srv.MissesInFlight())
+	}
+}
+
 // p4n-W9-r1-4: slow misses of spoofable sources (UDP with no valid cookie, any
 // address) hold at most half the slots, and one prefix a tenth, so a real client's
 // TCP retry still gets a slot while they last.
