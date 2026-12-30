@@ -933,18 +933,37 @@ func checkDebsScript(debs string, bad func(string, ...any)) {
 			bad("apply-debs.sh: apt must run with the network sources off and nothing purged or removed on its own (%s missing)", s)
 		}
 	}
-	if strings.Count(debs, "DPkg::Lock::Timeout=300") < 2 {
+	// Each rule below names the line it is about: the script has other apt-get calls and printed
+	// commands, which must not satisfy a rule for the dry run or the real run.
+	if strings.Count(debs, "-o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=300") < 2 {
 		bad("apply-debs.sh: the dry run and the real apt run must both wait for the dpkg lock (DPkg::Lock::Timeout=300)")
 	}
-	if !strings.Contains(debs, "apt-get -s ") || !strings.Contains(debs, "would remove other packages") {
+	if !strings.Contains(debs, "sim=$(dry_run \"$@\") || {") || !strings.Contains(debs, "DEBIAN_FRONTEND=noninteractive apt-get -s -y ") || !strings.Contains(debs, "would remove other packages") {
 		bad("apply-debs.sh: a dry run that refuses a removal must come before the real run")
 	}
-	for _, s := range []string{"trap cleanup EXIT", "hold_services", "--allow-downgrades", "UNBOUND_FLOOR='1.19.2-1ubuntu3.1'", "ROOT_TAG=38696", "NEEDRESTART_MODE=l", "--before", "HANDED"} {
+	// apt refuses files alone on a host a cut run left broken, and takes an older kept set only with
+	// its pins; a real run that differs from the dry run in either would fail after it was accepted.
+	if strings.Count(debs, "$PIN_OPTS -o Dpkg::Options::=--force-confold") < 2 || strings.Count(debs, "install $NAMED \"$@\"") < 2 {
+		bad("apply-debs.sh: the dry run and the real apt run must take the same pins and name the same package beside the files")
+	}
+	for _, s := range []string{"trap cleanup EXIT", "\n[ \"$MODE\" = os ] || hold_services\n", "--allow-downgrades", "UNBOUND_FLOOR='1.19.2-1ubuntu3.1'", "ROOT_TAG=38696", "NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 $APT_SESSION apt-get -y --no-remove ", "--before", "HANDED", "apt-get check $APT_OPTS",
+		// `os`: the release the set is built for and the architecture of its files are judged first,
+		// only --repair changes an unfinished host, and its dpkg run cannot be cut by the terminal.
+		"[ \"$4\" = --repair ] && [ \"$MODE\" = os ]", "[ \"$(os_field VERSION_ID)\" = 24.04 ]", "[ \"$arch\" = \"$HOSTARCH\" ]", "if [ -z \"$REPAIR\" ]; then",
+		"$APT_SESSION dpkg --force-confold --configure -a >"} {
 		if !strings.Contains(debs, s) {
-			bad("apply-debs.sh: %q is missing", s)
+			bad("apply-debs.sh: %q is missing", strings.TrimSpace(s))
 		}
 	}
-	for _, s := range []string{"--no-download", "APT::Get::Remove=false", "dpkg --purge", "dpkg -i", "dpkg --install"} {
+	// needrestart only lists, in the real run and in the command an operator is told to run.
+	for _, v := range strings.Split(debs, "NEEDRESTART_MODE=")[1:] {
+		if !strings.HasPrefix(v, "l ") {
+			bad("apply-debs.sh: NEEDRESTART_MODE must be l wherever it is set")
+		}
+	}
+	// Nothing goes past apt's checks: neither a run nor a printed command unpacks a file with dpkg,
+	// which looks at no dependency of the host, or forces dpkg past one.
+	for _, s := range []string{"--no-download", "APT::Get::Remove=false", "dpkg --purge", "dpkg -i", "dpkg --install", "--unpack", "--auto-deconfigure", "--force-depends", "--force-all"} {
 		if strings.Contains(debs, s) {
 			bad("apply-debs.sh must not use %q", s)
 		}

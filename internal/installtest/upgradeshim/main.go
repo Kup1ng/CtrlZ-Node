@@ -5,6 +5,7 @@
 //	upgradeshim N          the operator's `ctrlz-node upgrade N`
 //	upgradeshim unit       the root one-shot behind ctrlz-upgrade.path (`ctrlz-node upgrade-unit`)
 //	upgradeshim rollback   the operator's `ctrlz-node rollback`
+//	upgradeshim sign-os DIR VERSION SEED...   signs the packages a scenario built (signos.go)
 //
 // The container has no systemd and no network. In unit mode the three things that would ask them are
 // answered from files the scenario puts in /stubcfg, so that every verdict of the judgement can be made
@@ -66,6 +67,13 @@ func unitEnv() upgrade.UnitEnv {
 
 func main() {
 	args := os.Args[1:]
+	if len(args) > 2 && args[0] == "sign-os" {
+		if err := signOS(args[1], args[2], args[3:]); err != nil {
+			os.Stderr.WriteString("upgradeshim sign-os: " + err.Error() + "\n")
+			os.Exit(1)
+		}
+		return
+	}
 	if len(args) == 1 {
 		switch args[0] {
 		case "unit":

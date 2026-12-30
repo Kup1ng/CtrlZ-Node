@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -21,7 +22,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/unbound"
 )
 
-// `sudo ctrlz-node upgrade unbound <version>` and `upgrade os <version>` (p6-ops 7.3). The
+// `sudo ctrlz-node upgrade unbound <version>` and `upgrade os <version> [--repair]` (p6-ops 7.3). The
 // steps are those of the node upgrade: the root-owned root.json moves forward through the chain the
 // agent collected (4.2 step 4), the root-owned verifier checks the manifest against it and against
 // /etc/ctrlz/versions/<kind>, only the listed files are copied into a root-owned directory, the
@@ -33,7 +34,9 @@ import (
 // resolve within a time (see debs_health.go), puts the previous set back. What it holds the new set
 // to is written down until a set is known good, so that a second run after an unfinished one does
 // not take its measure from the broken set. `os` upgrades what is installed and older, restarts
-// nothing and says whether the host asks for a reboot.
+// nothing and says whether the host asks for a reboot; when it fails, the script says what is wrong
+// and the command ends with a code of its own (debs_os.go). On a host that dpkg holds unfinished it
+// changes nothing unless `--repair` is given.
 
 // Production paths of the package upgrades.
 const (
@@ -50,7 +53,16 @@ const (
 	DefaultUnboundConf = "/etc/ctrlz/unbound"
 	// DefaultHealth is how long a restarted resolver has to run the new binary and resolve.
 	DefaultHealth = 120 * time.Second
+	// DefaultDpkgLock is the frontend lock that apt and dpkg hold for as long as they run.
+	DefaultDpkgLock = "/var/lib/dpkg/lock-frontend"
+	// DefaultDpkgWait is how long a run waits for another apt or dpkg to be done, the wait of
+	// apply-debs.sh.
+	DefaultDpkgWait = 300 * time.Second
 )
+
+// debsLock is the one lock file of both kinds, in KeepDir. It has the name that builds before this one
+// lock for `unbound`, so a run of an older binary is excluded too.
+const debsLock = "unbound.lock"
 
 // resolver is one node resolver: its unit, the loopback address it answers on and the name of its
 // configuration (package agent/unbound; a test holds the two to each other).
@@ -102,6 +114,13 @@ type DebsEnv struct {
 	Sleep  func(time.Duration)
 	// Now is the clock of the health budget; nil is time.Now.
 	Now func() time.Time
+	// DpkgBusy says whether an apt or dpkg run holds the package lock; nil is never. DpkgWait is
+	// how long such a run is waited for, 0 the default.
+	DpkgBusy func() (bool, error)
+	DpkgWait time.Duration
+	// Repair is `--repair` of this run, which only `upgrade os` takes: dpkg first finishes what it
+	// left unfinished.
+	Repair bool
 }
 
 // DefaultDebs is the production setup.
@@ -111,14 +130,22 @@ func DefaultDebs() DebsEnv {
 	return DebsEnv{Env: e, VersionsDir: DefaultVersions, KeepDir: DefaultKeep, ServingFile: DefaultServing, Proc: "/proc",
 		Probe: unbound.ProbeLocalhost, Root: unbound.ProbeRootSOA, Name: unbound.ProbeRandomName, Outside: unbound.ProbeOutside,
 		ConfDir: DefaultUnboundConf, RootHints: unbound.DefaultParams(unbound.Identified).RootHints,
-		Health: DefaultHealth, Poll: time.Second, Sleep: time.Sleep}
+		Health: DefaultHealth, Poll: time.Second, Sleep: time.Sleep,
+		DpkgBusy: func() (bool, error) { return dpkgBusy(DefaultDpkgLock) }}
 }
 
-// RunDebs is the subcommand `upgrade unbound|os <version> [--serving]` with the signal handling of
-// Run: an interrupt cancels the context, and what a step does on the way out is its own cleanup.
+// RunDebs is the subcommand `upgrade unbound|os <version> [--serving]` (`os` also `[--repair]`)
+// with the signal handling of Run: an interrupt cancels the context, and what a step does on the way
+// out is its own cleanup.
 func RunDebs(k DebsKind, args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// A dropped SSH session leaves stdout and stderr as pipes with no reader, and Go kills a process
+	// that writes to one of those two: the run would end with its apt still going. Caught, a write
+	// only fails. Notify, not Ignore, so the programs started here get the default again.
+	pipe := make(chan os.Signal, 1)
+	signal.Notify(pipe, syscall.SIGPIPE)
+	defer signal.Stop(pipe)
 	return DefaultDebs().MainDebs(ctx, k, args)
 }
 
@@ -127,22 +154,33 @@ func (e DebsEnv) MainDebs(ctx context.Context, k DebsKind, args []string) int {
 	serving := false
 	var rest []string
 	for _, a := range args {
-		if a == "--serving" {
+		switch {
+		case a == "--serving":
 			serving = true
-			continue
+		case a == "--repair" && k == KindOS:
+			e.Repair = true
+		default:
+			rest = append(rest, a)
 		}
-		rest = append(rest, a)
 	}
 	var v uint64
 	if len(rest) == 1 {
 		v, _ = strconv.ParseUint(rest[0], 10, 64)
 	}
 	if len(rest) != 1 || v == 0 || rest[0] != strconv.FormatUint(v, 10) {
-		fmt.Fprintf(e.Stderr, "usage: ctrlz-node upgrade %s <version> [--serving]   (the version is a number)\n", k.Name)
+		flags := "[--serving]"
+		if k == KindOS {
+			flags += " [--repair]"
+		}
+		fmt.Fprintf(e.Stderr, "usage: ctrlz-node upgrade %s <version> %s   (the version is a number)\n", k.Name, flags)
 		return 2
 	}
 	if err := e.DoDebs(ctx, k, v, serving); err != nil {
 		fmt.Fprintf(e.Stderr, "ctrlz-node upgrade %s: %v\n", k.Name, err)
+		var x *OSError
+		if errors.As(err, &x) {
+			return x.Code
+		}
 		return 1
 	}
 	return 0
@@ -186,23 +224,22 @@ func (e DebsEnv) DoDebs(ctx context.Context, k DebsKind, v uint64, serving bool)
 			return ErrServing
 		}
 	}
-	// `unbound` shares a stage directory and one install record with every other run of itself, so
-	// two at once could remove each other's set and leave a failed install with no way back. The lock
-	// is taken before the installed number is read, so the second run sees what the first wrote.
-	// `os` stages in its own temporary directory and keeps nothing, so it needs none.
-	if k == KindUnbound {
-		if err := os.MkdirAll(e.KeepDir, 0o700); err != nil {
-			return fmt.Errorf("the directory of the kept sets: %w", err)
-		}
-		unlock, err := lockUpgrade(filepath.Join(e.KeepDir, "unbound.lock"))
-		if err != nil {
-			if errors.Is(err, errUpgradeRunning) {
-				return err
-			}
-			return fmt.Errorf("the lock of the upgrade: %w", err)
-		}
-		defer unlock()
+	// A run of a kind shares its directory of copies with every other run of it (and `unbound` one
+	// install record too), so two at once could remove each other's set and leave a failed install with
+	// no way back. The two kinds share dpkg and policy-rc.d as well: an `os` apt that takes the package
+	// lock while `unbound` judges its resolvers would keep the put-back out. So there is one lock for
+	// both. It is taken before the installed number is read, so the second run sees what the first wrote.
+	if err := os.MkdirAll(e.KeepDir, 0o700); err != nil {
+		return fmt.Errorf("the directory of the kept sets: %w", err)
 	}
+	unlock, err := lockUpgrade(filepath.Join(e.KeepDir, debsLock))
+	if err != nil {
+		if errors.Is(err, errUpgradeRunning) {
+			return err
+		}
+		return fmt.Errorf("the lock of the upgrade: %w", err)
+	}
+	defer unlock()
 	installed, err := e.installedDebs(k)
 	if err != nil {
 		return err
@@ -216,29 +253,41 @@ func (e DebsEnv) DoDebs(ctx context.Context, k DebsKind, v uint64, serving bool)
 	}
 	defer src.Close()
 
-	// `unbound` keeps its set root-owned where the next rollback can find it; `os` keeps nothing.
-	var stage string
-	if k == KindUnbound {
-		stage = filepath.Join(e.KeepDir, "unbound", strconv.FormatUint(v, 10))
-		if err := os.MkdirAll(filepath.Dir(stage), 0o700); err != nil {
-			return fmt.Errorf("the directory of the kept sets: %w", err)
-		}
-		// A copy left by a run that did not finish is not a set that ran: replaced, never reused.
-		if err := os.RemoveAll(stage); err != nil {
-			return fmt.Errorf("an old copy of this version: %w", err)
-		}
-		if err := os.Mkdir(stage, 0o700); err != nil {
-			return fmt.Errorf("the directory of the kept set: %w", err)
-		}
-	} else {
-		e.sweepStaleStages()
-		if stage, err = os.MkdirTemp(e.StageParent, "ctrlz-upgrade-"); err != nil {
-			return fmt.Errorf("staging directory: %w", err)
-		}
-		if err := os.Chmod(stage, 0o700); err != nil {
-			_ = os.RemoveAll(stage)
-			return err
-		}
+	// The copy is under KeepDir, root-owned, for both kinds: `unbound` keeps a good set where the
+	// next rollback can find it, and `os` keeps a failed one, whose files the command of exit 12 names and
+	// which must still be there after a reboot. It is built beside the kept copies and takes its name
+	// only once it has verified: that name is what printed commands give to root and what the apt of an
+	// unfinished run may still be reading, so nothing the agent wrote ever stands there unverified, and
+	// a run whose bundle does not verify leaves the earlier copy as it was.
+	stage := filepath.Join(e.KeepDir, k.Name, strconv.FormatUint(v, 10))
+	if err := os.MkdirAll(filepath.Dir(stage), 0o700); err != nil {
+		return fmt.Errorf("the directory of the kept sets: %w", err)
+	}
+	// Before the new copy takes its room: on a small disk the leftover of a cut run would otherwise
+	// fail every run after it with "no space left".
+	sweepCopies(filepath.Dir(stage))
+	fresh, err := os.MkdirTemp(filepath.Dir(stage), freshPrefix)
+	if err != nil {
+		return fmt.Errorf("the directory of the new copy: %w", err)
+	}
+	// After the swap below nothing is left under this name.
+	defer os.RemoveAll(fresh)
+
+	m, err := e.stageBundle(ctx, src, fresh, []string{"--kind", k.Verify, "--installed", strconv.FormatUint(installed, 10), "--above", "--version", strconv.FormatUint(v, 10)})
+	if err != nil {
+		return err
+	}
+	if err := checkDebsLayout(m); err != nil {
+		return err
+	}
+	// A run that was killed (the OOM killer, a SIGKILL of this command) lets go of the lock above
+	// while its apt goes on, reading the files of its copy. No copy is replaced or removed while an
+	// apt or dpkg runs.
+	if err := e.awaitDpkg(ctx); err != nil {
+		return err
+	}
+	if err := replaceCopy(fresh, stage); err != nil {
+		return fmt.Errorf("the kept copy of this version: %w", err)
 	}
 	keep := false
 	defer func() {
@@ -246,26 +295,10 @@ func (e DebsEnv) DoDebs(ctx context.Context, k DebsKind, v uint64, serving bool)
 			_ = os.RemoveAll(stage)
 		}
 	}()
-
-	m, err := e.stageBundle(ctx, src, stage, []string{"--kind", k.Verify, "--installed", strconv.FormatUint(installed, 10), "--above", "--version", strconv.FormatUint(v, 10)})
-	if err != nil {
-		return err
-	}
-	if err := checkDebsLayout(m); err != nil {
-		return err
+	if k == KindOS {
+		return e.installOS(ctx, v, serving, stage, &keep)
 	}
 	script := filepath.Join(stage, "apply-debs.sh")
-
-	if k == KindOS {
-		var out bytes.Buffer
-		if err := e.Runner.Run(ctx, io.MultiWriter(e.Stdout, &out), e.Stderr, "sh", script, "os", "--stage", stage); err != nil {
-			return errors.New("the install of the packages failed; see the messages above")
-		}
-		if bytes.Contains(out.Bytes(), []byte("reboot_required")) {
-			fmt.Fprintln(e.Stdout, "reboot_required")
-		}
-		return e.writeNumber(k, v)
-	}
 
 	// The set to go back to is found before anything changes: a node with none cannot be given a
 	// way back, and it is told so before the resolver is touched, not after.
@@ -290,8 +323,10 @@ func (e DebsEnv) DoDebs(ctx context.Context, k DebsKind, v uint64, serving bool)
 	// interrupt (the SSH session dropping is the usual one) must not cancel the way back: a command
 	// started on a cancelled context never starts (exec.CommandContext). So the install, the
 	// restarts and the rollback run on a context that keeps ctx's values and ignores its end. They are
-	// bounded by apt's own lock timeout and by the health budget.
-	ctx = context.WithoutCancel(ctx)
+	// bounded by apt's own lock timeout and by the health budget. A context that does not end is not
+	// enough: the terminal sends its hang-up and Ctrl-C to the whole foreground group, so each command
+	// from here on also runs in a session of its own.
+	ctx = inOwnSession(context.WithoutCancel(ctx))
 	// The script records, just before it asks apt to install, the version it hands to apt for each of
 	// the three packages (see apply-debs.sh). A record left by an earlier run is never taken for this
 	// one's.
@@ -369,6 +404,78 @@ func (e DebsEnv) DoDebs(ctx context.Context, k DebsKind, v uint64, serving bool)
 	return nil
 }
 
+// awaitDpkg waits until no apt or dpkg holds the package lock, and fails, having changed nothing,
+// when one still does after DpkgWait.
+func (e DebsEnv) awaitDpkg(ctx context.Context) error {
+	wait := e.DpkgWait
+	if wait <= 0 {
+		wait = DefaultDpkgWait
+	}
+	start := e.now()
+	for waited := time.Duration(0); ; waited += e.poll() {
+		if err := ctx.Err(); err != nil || e.DpkgBusy == nil {
+			return err
+		}
+		busy, err := e.DpkgBusy()
+		switch {
+		case err != nil:
+			return fmt.Errorf("the package lock could not be tested: %w", err)
+		case !busy:
+			return nil
+		case waited >= wait || e.now().Sub(start) >= wait:
+			return fmt.Errorf("another apt or dpkg run holds the package lock (waited %s): nothing was changed, try again when it is done", wait)
+		}
+		if waited == 0 {
+			fmt.Fprintln(e.Stderr, "waiting for another apt or dpkg run to finish")
+		}
+		e.sleep(e.poll())
+	}
+}
+
+// The two names a copy has beside the numbered ones: the one being built, and the earlier copy of a
+// version while the new one takes its name. No printed command and no apt is ever given either.
+const (
+	freshPrefix = ".new-"
+	asidePrefix = ".old-"
+)
+
+// sweepCopies removes what a run that was cut left in dir. An earlier copy that was moved aside and
+// whose name nothing took goes back to it, since printed commands name its files. It runs under the
+// kind's lock. A leftover that cannot be removed only takes disk.
+func sweepCopies(dir string) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, d := range ents {
+		p := filepath.Join(dir, d.Name())
+		if version, ok := strings.CutPrefix(d.Name(), asidePrefix); ok {
+			dst := filepath.Join(dir, version)
+			if _, err := os.Lstat(dst); errors.Is(err, fs.ErrNotExist) && os.Rename(p, dst) == nil {
+				continue
+			}
+			_ = os.RemoveAll(p)
+		} else if strings.HasPrefix(d.Name(), freshPrefix) {
+			_ = os.RemoveAll(p)
+		}
+	}
+}
+
+// replaceCopy gives the verified copy in fresh the name dst. An earlier copy of the version is moved
+// aside first and removed after, so no half-removed or half-filled directory stands under dst.
+func replaceCopy(fresh, dst string) error {
+	old := filepath.Join(filepath.Dir(dst), asidePrefix+filepath.Base(dst))
+	if err := os.Rename(dst, old); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := os.Rename(fresh, dst); err != nil {
+		_ = os.Rename(old, dst)
+		return err
+	}
+	_ = os.RemoveAll(old)
+	return nil
+}
+
 // putBack runs the script's rollback onto the kept set prev, for the owned packages
 // the run that failed can have changed (the file at record says which). changed is false when the script reported
 // that there was nothing to install, so nothing needs a restart; any other success counts as a
@@ -377,7 +484,7 @@ func (e DebsEnv) DoDebs(ctx context.Context, k DebsKind, v uint64, serving bool)
 // better set to offer. A script that succeeded ends the runs' claim on what they handed to apt.
 func (e DebsEnv) putBack(ctx context.Context, script, prev, record string, was *before) (changed bool, err error) {
 	var out bytes.Buffer
-	if err := e.Runner.Run(ctx, io.MultiWriter(e.Stdout, &out), e.Stderr, "sh", script, "rollback", "--stage", prev, "--before", record); err != nil {
+	if err := e.Runner.Run(ctx, io.MultiWriter(&out, bestEffort{e.Stdout}), e.Stderr, "sh", script, "rollback", "--stage", prev, "--before", record); err != nil {
 		return false, err
 	}
 	e.forgetHanded(was, record)

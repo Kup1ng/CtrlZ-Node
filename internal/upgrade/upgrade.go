@@ -79,6 +79,15 @@ func readOnly(ctx context.Context) context.Context {
 	return context.WithValue(ctx, readOnlyKey{}, true)
 }
 
+type ownSessionKey struct{}
+
+// inOwnSession marks commands that a hang-up or Ctrl-C of the operator's terminal must not reach:
+// the kernel signals the whole foreground group, and this process surviving does not save its
+// children. Such a command and all it starts have no controlling terminal.
+func inOwnSession(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ownSessionKey{}, true)
+}
+
 // Run implements Runner.
 func (ExecRunner) Run(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) error {
 	c := exec.CommandContext(ctx, name, args...)
@@ -93,6 +102,9 @@ func (ExecRunner) Run(ctx context.Context, stdout, stderr io.Writer, name string
 	}
 	c.Stdout, c.Stderr = stdout, stderr
 	c.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C"}
+	if ctx.Value(ownSessionKey{}) != nil {
+		ownSession(c)
+	}
 	return c.Run()
 }
 

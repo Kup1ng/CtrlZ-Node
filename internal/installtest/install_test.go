@@ -29,6 +29,8 @@ var scenarios = []string{
 	"file-tampered", "file-not-listed", "lab-root-in-production", "old-unbound", "group-drift",
 	"token-arguments", "bad-addresses", "upgrade", "upgrade-tampered", "timesyncd", "planted-links", "agent-running", "account-drift", "oversized", "host-quirks", "upgrade-failure", "newer-package", "locked-library", "unbound-restart", "apt-purge", "apt-partial", "apply-debs", "resolver", "host-downloads",
 	"unit-upgrade", "unit-refusals", "unit-rollback", "unit-verdicts", "unit-manual-rollback", "unit-resume", "unit-policy",
+	// `ctrlz-node upgrade os` with real apt and dpkg, on stand-in packages the scenario builds.
+	"os-good", "os-postinst", "os-prerm", "os-deps", "os-cut", "os-cut-host", "os-repair",
 }
 
 func repoRoot(t *testing.T) string {

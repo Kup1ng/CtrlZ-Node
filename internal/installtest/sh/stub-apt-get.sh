@@ -11,10 +11,11 @@ echo "apt-get $*" >>/var/log/stub/apt.log
 [ -e /stubcfg/apt-noop ] && exit 0
 sim=0
 for a in "$@"; do
-	[ "$a" != -s ] || sim=1
+	case $a in -s | check) sim=1 ;; esac
 done
 if [ "$sim" = 1 ]; then
-	# The dry run apply.sh makes before it touches anything. It changes nothing in apt.
+	# The dry run apply.sh makes before it touches anything, and apt's look at the dependencies of
+	# the host. Neither changes anything.
 	[ ! -e /stubcfg/fail-apt-sim ] || exit 100
 	exec /usr/bin/apt-get "$@"
 fi

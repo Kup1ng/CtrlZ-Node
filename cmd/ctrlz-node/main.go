@@ -64,7 +64,7 @@ func main() {
 
 func run(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: ctrlz-node dns|proxy|agent|block|xrayctl|xray-run <slot>|upgrade <version>|upgrade-unit|rollback|upgrade xray <version>|upgrade unbound <version> [--serving]|upgrade os <version> [--serving]|grants-stats|check-policy|version")
+		fmt.Fprintln(os.Stderr, "usage: ctrlz-node dns|proxy|agent|block|xrayctl|xray-run <slot>|upgrade <version>|upgrade-unit|rollback|upgrade xray <version>|upgrade unbound <version> [--serving]|upgrade os <version> [--serving] [--repair]|grants-stats|check-policy|version")
 		return 2
 	}
 	if args[0] == "version" {

@@ -4,12 +4,34 @@ package upgrade
 
 import (
 	"errors"
+	"io"
+	"io/fs"
 	"os"
 	"syscall"
 )
 
-// errUpgradeRunning is the refusal when another `ctrlz-node upgrade unbound` holds the lock.
-var errUpgradeRunning = errors.New("another upgrade of the Unbound packages is running on this node; wait for it to finish")
+// errUpgradeRunning is the refusal when another run holds the lock.
+var errUpgradeRunning = errors.New("another package upgrade is running on this node; wait for it to finish")
+
+// dpkgBusy says whether another process holds dpkg's lock at path. apt and dpkg take it with fcntl
+// record locks, which flock does not see, so it is tried the same way; closing the file lets it go at
+// once. A missing lock file is a lock nobody holds.
+func dpkgBusy(path string) (bool, error) {
+	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_CLOEXEC, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	lk := syscall.Flock_t{Type: syscall.F_WRLCK, Whence: io.SeekStart}
+	err = syscall.FcntlFlock(f.Fd(), syscall.F_SETLK, &lk)
+	if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EACCES) {
+		return true, nil
+	}
+	return false, err
+}
 
 // lockUpgrade takes an exclusive, non-blocking flock on path (created 0600 when missing) and
 // returns what releases it. Two runs share the kept-set directory and the install record, so a

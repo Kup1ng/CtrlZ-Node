@@ -52,22 +52,23 @@ setup_host() {
 }
 
 mkdeb() { # name version [extra control fields, \n separated]
-	d=/tmp/debbuild/$1
-	rm -rf "$d"
-	mkdir -p "$d/DEBIAN" "$d/usr/share/ctrlz-test"
+	# A name of its own: callers hold other directories in short ones.
+	deb_dir=/tmp/debbuild/$1
+	rm -rf "$deb_dir"
+	mkdir -p "$deb_dir/DEBIAN" "$deb_dir/usr/share/ctrlz-test"
 	{
 		printf 'Package: %s\nVersion: %s\nArchitecture: all\nMaintainer: test <test@example.invalid>\n' "$1" "$2"
 		[ -z "${3:-}" ] || printf '%b\n' "$3"
 		printf 'Description: stand-in for the install test\n'
-	} >"$d/DEBIAN/control"
-	echo "$1" >"$d/usr/share/ctrlz-test/$1"
+	} >"$deb_dir/DEBIAN/control"
+	echo "$1" >"$deb_dir/usr/share/ctrlz-test/$1"
 	# The bundle build refuses a dns-root-data without the DS of tag 38696 (p6-ops 15), so the
 	# stand-in carries the two anchors of the real package's root.ds.
 	if [ "$1" = dns-root-data ]; then
-		mkdir -p "$d/usr/share/dns"
-		printf '. IN DS 20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D\n. IN DS 38696 8 2 683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16\n' >"$d/usr/share/dns/root.ds"
+		mkdir -p "$deb_dir/usr/share/dns"
+		printf '. IN DS 20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D\n. IN DS 38696 8 2 683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16\n' >"$deb_dir/usr/share/dns/root.ds"
 	fi
-	dpkg-deb --root-owner-group --build "$d" "/tmp/debs/$1_$2_all.deb" >/dev/null || fail "dpkg-deb $1"
+	dpkg-deb --root-owner-group --build "$deb_dir" "/tmp/debs/$1_$2_all.deb" >/dev/null || fail "dpkg-deb $1"
 }
 
 # mkhub VERSION [VERIFY_BIN] [UNBOUND_VERSION] [good|one|online]: a signed bundle of
@@ -1216,6 +1217,12 @@ sc_apt_partial() {
 # rollback that puts back only what that run can have changed (O7-r3-1, -3, -4).
 sc_apply_debs() {
 	setup_host
+	PUTBACK=
+	fail() {
+		echo "FAIL $SCEN: $*" >&2
+		[ -z "$PUTBACK" ] || putback_diag >&2 2>&1
+		exit 1
+	}
 	A="$W/packaging/install/apply-debs.sh"
 	ver() { dpkg-query -W -f='${Version}' "$1" 2>/dev/null; }
 	st() { dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null; }
@@ -1299,6 +1306,15 @@ sc_apply_debs() {
 	if run unbound --stage /tmp/bad --before /tmp/rec6; then fail 'a package whose postinst fails was installed'; fi
 	[ -s /tmp/rec6 ] || fail 'the failed run left no record'
 	case $(st libunbound8) in installed | not-installed | '') fail "libunbound8 is $(st libunbound8), expected a half installed state" ;; esac
+	# The kept output holds what dpkg wrote on standard error, which names the package and the
+	# script, and a rollback that fails too writes its own file beside it.
+	reason='libunbound8.*post-installation script'
+	grep -q "$reason" /var/log/ctrlz-apt-unbound.log || fail "the kept output lacks dpkg's reason: $(cat /var/log/ctrlz-apt-unbound.log)"
+	: >/stubcfg/fail-apt
+	if run rollback --stage /tmp/kept --before /tmp/rec6; then fail 'a rollback with a failing apt passed'; fi
+	rm -f /stubcfg/fail-apt
+	[ -e /var/log/ctrlz-apt-rollback.log ] || fail 'the failed rollback kept no output'
+	grep -q "$reason" /var/log/ctrlz-apt-unbound.log || fail "the rollback wrote over the reason of the install: $(cat /var/log/ctrlz-apt-unbound.log)"
 	run rollback --stage /tmp/kept --before /tmp/rec6 || fail "rollback of the half installed package: $(cat /tmp/out)"
 	eq "$(ver libunbound8)" "$K" 'libunbound8 after the rollback of the half installed state'
 	eq "$(st libunbound8)" installed 'state of libunbound8 after the rollback'
@@ -1335,6 +1351,67 @@ sc_apply_debs() {
 	grep -q 'could not judge the host' /tmp/out || fail "no message for the rollback: $(cat /tmp/out)"
 	eq "$(ver unbound)" "$N" 'unbound after the rollback that waited in vain'
 	wait "$holder" 2>/dev/null
+
+	# A run cut while dpkg worked leaves dpkg's journal, on which apt's real run stops and a dry run
+	# does not. The next `unbound` run records nothing and names the command; the put-back finishes
+	# dpkg itself and gets the kept set back.
+	mkset /tmp/cut "$H"
+	printf '#!/bin/sh\n%s\n' "$HANG" >/tmp/debbuild/unbound/DEBIAN/preinst
+	chmod 0755 /tmp/debbuild/unbound/DEBIAN/preinst
+	dpkg-deb --root-owner-group --build /tmp/debbuild/unbound "/tmp/cut/debs/unbound_${H}_all.deb" >/dev/null || fail 'dpkg-deb of the hanging package'
+	rm -f /tmp/rec9 /tmp/rec10
+	PUTBACK=/tmp/kept/debs
+	cut_run sh "$A" unbound --stage /tmp/cut --before /tmp/rec9
+	ls /var/lib/dpkg/updates | grep -q '^[0-9]' || fail 'the cut left no dpkg journal'
+	if run unbound --stage /tmp/cut --before /tmp/rec10; then fail 'a run over a journal went on'; fi
+	grep -qx 'ctrlz-install:   sudo dpkg --configure -a' /tmp/out || fail "the command is not named: $(cat /tmp/out)"
+	[ ! -e /tmp/rec10 ] || fail 'a run over a journal left a record'
+	run rollback --stage /tmp/kept --before /tmp/rec9 || fail "the put-back after a cut: $(cat /tmp/out)"
+	eq "$(ver unbound)" "$K" 'unbound after the put-back that followed a cut'
+	eq "$(st unbound)" installed 'state of unbound after the put-back that followed a cut'
+
+	# The same with packages that depend as the real ones do: unbound on its library at exactly its
+	# version. The cut leaves the library new and unbound to be installed again, so apt has a broken
+	# dependency beside the reinstall, and the version to go back to is the one dpkg records.
+	DK=1.19.2-1ubuntu3.6
+	DH=1.19.2-1ubuntu3.7
+	mkdepset() { # dir version [preinst]
+		mkset "$1" "$2"
+		mkdeb unbound "$2" "Depends: libunbound8 (= $2)"
+		if [ -n "${3:-}" ]; then
+			printf '#!/bin/sh\n%s\n' "$3" >/tmp/debbuild/unbound/DEBIAN/preinst
+			chmod 0755 /tmp/debbuild/unbound/DEBIAN/preinst
+		fi
+		dpkg-deb --root-owner-group --build /tmp/debbuild/unbound "$1/debs/unbound_$2_all.deb" >/dev/null || fail "dpkg-deb of unbound $2"
+	}
+	# cut_upgrade FILE: the upgrade to the newer set, cut in unbound's preinst. Whether apt had
+	# unpacked the library by then is its own choice of order, so it is made sure of.
+	cut_upgrade() {
+		rm -f "$1"
+		cut_run sh "$A" unbound --stage /tmp/dcut --before "$1"
+		[ "$(ver libunbound8)" = "$DH" ] || dpkg --unpack "/tmp/dcut/debs/libunbound8_${DH}_all.deb" >/tmp/dpkg.out 2>&1 || fail 'unpack of the new library'
+		eq "$(state unbound)" 'install half-installed reinstreq' 'unbound after the cut'
+	}
+	mkdepset /tmp/dkept "$DK"
+	mkdepset /tmp/dcut "$DH" "$HANG"
+	PUTBACK=/tmp/dkept/debs
+	run unbound --stage /tmp/dkept --before /tmp/rec11 || fail "install of the depending set: $(cat /tmp/out)"
+	cut_upgrade /tmp/rec12
+	run rollback --stage /tmp/dkept --before /tmp/rec12 || fail "the put-back over a reinstall and a broken dependency: $(cat /tmp/out)"
+	eq "$(state unbound)" 'install installed ok' 'state of unbound after that put-back'
+	eq "$(ver unbound)" "$DK" 'unbound after that put-back'
+	eq "$(ver libunbound8)" "$DK" 'libunbound8 after that put-back'
+	consistent 'after that put-back'
+
+	# The same state met by the next upgrade, after the command it names.
+	PUTBACK=/tmp/dcut/debs
+	cut_upgrade /tmp/rec13
+	dpkg --configure -a >/tmp/dpkg.out 2>&1
+	run unbound --stage /tmp/dcut --before /tmp/rec14 || fail "the upgrade over a cut one: $(cat /tmp/out)"
+	eq "$(state unbound)" 'install installed ok' 'state of unbound after the upgrade over a cut one'
+	eq "$(ver unbound)" "$DH" 'unbound after the upgrade over a cut one'
+	consistent 'after the upgrade over a cut one'
+	[ ! -e /usr/sbin/policy-rc.d ] || fail 'policy-rc.d was left behind'
 	echo "PASS $SCEN"
 }
 
@@ -1769,6 +1846,889 @@ sc_unit_resume() {
 	echo "PASS $SCEN"
 }
 
+# --- `ctrlz-node upgrade os` (p6-ops 7.3) -----------------------------------------------
+#
+# The real command, the real verifier, real apt and real dpkg: apt-get is not stubbed here. The
+# packages are stand-ins built with dpkg-deb. systemctl is the recording stub, so that a restart
+# would be seen; the upgrade must leave every service alone.
+#
+# The helpers keep their values in names of their own: a scenario holds the directory of a set in d
+# and calls them between its uses.
+
+# sim_ways OPTIONS FILE...: apt's simulation of each call apply-debs.sh could have made with these
+# files, so that one failed run decides between them: the files alone, with --fix-broken, with the
+# first of them also named, and that with --reinstall.
+sim_ways() {
+	way_opts=$1
+	shift
+	[ $# -gt 0 ] || return 0
+	way_name=$(dpkg-deb -f "$1" Package)=$(dpkg-deb -f "$1" Version)
+	for way in '' --fix-broken "$way_name" "--reinstall $way_name"; do
+		echo "----- apt-get -s install $way $way_opts $*"
+		# shellcheck disable=SC2086
+		/usr/bin/apt-get -s -y --no-install-recommends --allow-downgrades -o Dir::Etc::sourcelist=/dev/null \
+			-o Dir::Etc::sourceparts=/dev/null -o Debug::pkgProblemResolver=true $way_opts install $way "$@" 2>&1
+	done
+}
+
+# os_diag prints all that tells why apt or dpkg did something else than a scenario expected. The job
+# that runs these is the only place with a real apt, so one failed run must be enough to read.
+os_diag() {
+	echo '----- the output of the last command'
+	cat /tmp/out
+	echo '----- the whole output of apt and dpkg that the script kept'
+	cat /var/log/ctrlz-apt-os.log
+	echo '----- the last command run by hand'
+	cat /tmp/dpkg.out /tmp/repair.out
+	echo '----- dpkg states (want status flag package version)'
+	dpkg-query -W -f='${db:Status-Want} ${db:Status-Status} ${db:Status-Eflag} ${Package} ${Version}\n'
+	echo '----- dpkg journal and audit'
+	ls -l /var/lib/dpkg/updates
+	dpkg --audit
+	echo '----- the end of dpkg.log'
+	tail -n 60 /var/log/dpkg.log
+	echo '----- apt-get check'
+	apt-get check
+	if [ -n "$LAST_SET" ]; then
+		sim_ways '' "$LAST_SET"/*.deb
+		# What the script hands to apt is about the files newer than what dpkg records.
+		newer=
+		for f in "$LAST_SET"/*.deb; do
+			! dpkg --compare-versions "$(dpkg-query -W -f='${Version}' "$(dpkg-deb -f "$f" Package)" 2>/dev/null)" lt-nl "$(dpkg-deb -f "$f" Version)" || newer="$newer $f"
+		done
+		# shellcheck disable=SC2086
+		sim_ways '' $newer
+	fi
+}
+
+# putback_diag: what tells why a put-back to the set in $PUTBACK failed, with and without the pin.
+putback_diag() {
+	echo '----- the output of the last command'
+	cat /tmp/out /var/log/ctrlz-apt-rollback.log
+	echo '----- dpkg states and apt-get check'
+	dpkg-query -W -f='${db:Status-Status} ${db:Status-Eflag} ${Package} ${Version}\n' unbound libunbound8 dns-root-data
+	/usr/bin/apt-get check
+	: >/tmp/pins
+	handed=
+	for f in "$PUTBACK"/*.deb; do
+		p=$(dpkg-deb -f "$f" Package)
+		v=$(dpkg-deb -f "$f" Version)
+		[ "$(dpkg-query -W -f='${db:Status-Status} ${Version}' "$p" 2>/dev/null)" != "installed $v" ] || continue
+		handed="$handed $f"
+		printf 'Package: %s\nPin: version %s\nPin-Priority: 1001\n\n' "$p" "$v" >>/tmp/pins
+	done
+	# shellcheck disable=SC2086
+	sim_ways '' $handed
+	# shellcheck disable=SC2086
+	sim_ways '-o Dir::Etc::Preferences=/tmp/pins -o Dir::Etc::PreferencesParts=/dev/null' $handed
+}
+
+os_setup() {
+	cp "$W/sh/stub.sh" /usr/local/bin/systemctl
+	chmod 0755 /usr/local/bin/systemctl
+	mkdir -p /stubcfg /var/log/stub /etc/ctrlz/versions /tmp/debs /tmp/host
+	rm -f /usr/sbin/policy-rc.d
+	cp "$W/bin/verify-lab" /usr/local/sbin/ctrlz-verify
+	chmod 0755 /usr/local/sbin/ctrlz-verify
+	cp "$W/lab/root.json" /etc/ctrlz/root.json
+	BUILT=
+	LAST_SET=
+	fail() {
+		echo "FAIL $SCEN: $*" >&2
+		os_diag >&2 2>&1
+		exit 1
+	}
+}
+
+# osdeb DIR NAME VERSION [CONTROL_FIELDS] [SCRIPT_NAME SCRIPT_BODY]: a package in DIR. One built for
+# a set (any DIR but the host's) is noted, and os_set holds the set to it.
+osdeb() {
+	mkdeb "$2" "$3" "${4:-}"
+	if [ -n "${5:-}" ]; then
+		printf '#!/bin/sh\n%s\n' "$6" >"/tmp/debbuild/$2/DEBIAN/$5"
+		chmod 0755 "/tmp/debbuild/$2/DEBIAN/$5"
+		dpkg-deb --root-owner-group --build "/tmp/debbuild/$2" "/tmp/debs/$2_$3_all.deb" >/dev/null || fail "dpkg-deb $2"
+	fi
+	mkdir -p "$1"
+	mv "/tmp/debs/$2_$3_all.deb" "$1/" || fail "the package $2 $3 did not reach $1"
+	[ "$1" = /tmp/host ] || BUILT="$BUILT $2_$3_all.deb"
+}
+# on_host FILE...: what the host has before the upgrade.
+on_host() {
+	dpkg -i "$@" >/tmp/dpkg.out 2>&1 || fail 'the host packages did not install'
+}
+# os_dir N prints where the packages of set N go; os_set N signs what was put there, as the agent
+# would hold it after a fetch. A set that lacks a package the scenario built for it would test
+# something else than the scenario says, so that fails here.
+os_dir() { echo "/var/lib/ctrlz/bundles/os_debs/$1/debs"; }
+os_set() {
+	set_root=/var/lib/ctrlz/bundles/os_debs/$1
+	[ -n "$BUILT" ] || fail "set $1: nothing was built for it"
+	for built in $BUILT; do
+		[ -f "$set_root/debs/$built" ] || fail "set $1 lacks $built, which was built for it"
+	done
+	BUILT=
+	LAST_SET=$set_root/debs
+	cp "$W/packaging/install/apply-debs.sh" "$set_root/apply-debs.sh"
+	ls "$set_root/debs" >"$set_root/packages.txt"
+	"$W/bin/upgradeshim" sign-os "$set_root" "$1" "$W/lab/root-1.seed" "$W/lab/root-2.seed" || fail "the set $1 was not signed"
+}
+# after_upgrade: what every run of the command leaves alone.
+after_upgrade() {
+	grep -qE '^systemctl (restart|stop|start|try-restart|reload)' /var/log/stub/calls.log 2>/dev/null && fail "the upgrade touched a service: $(cat /var/log/stub/calls.log)"
+	[ ! -e /usr/sbin/policy-rc.d ] || fail 'a policy-rc.d was left behind'
+	return 0
+}
+# upgrade_os N WANT_CODE [--repair]: the command; its output is in /tmp/out.
+upgrade_os() {
+	up_set=$1
+	up_want=$2
+	shift 2
+	up_rc=0
+	"$W/bin/ctrlz-node" upgrade os "$up_set" "$@" >/tmp/out 2>&1 || up_rc=$?
+	[ "$up_rc" = "$up_want" ] || fail "upgrade os $up_set $* ended with $up_rc, want $up_want"
+	after_upgrade
+}
+# refused N CODES WHAT [--repair]: upgrade os N ends with one of CODES ("1|12") and records nothing
+# new. Where two are given, which one is apt's choice of how to say that the set does not fit.
+refused() {
+	no_set=$1
+	no_codes=$2
+	no_what=$3
+	shift 3
+	no_prev=$(cat /etc/ctrlz/versions/os_debs 2>/dev/null)
+	no_rc=0
+	"$W/bin/ctrlz-node" upgrade os "$no_set" "$@" >/tmp/out 2>&1 || no_rc=$?
+	case "|$no_codes|" in *"|$no_rc|"*) ;; *) fail "$no_what: upgrade os $no_set $* ended with $no_rc, want $no_codes" ;; esac
+	recorded "$no_prev" "$no_what: a version was recorded"
+	after_upgrade
+}
+says() { grep -qF -- "$1" /tmp/out || fail "the output lacks '$1'"; }
+# repair_named N: the run before named the command that repairs.
+repair_named() { says "sudo ctrlz-node upgrade os $1 --repair"; }
+# run_printed runs exactly the commands the script printed, in their order, as an operator would.
+run_printed() {
+	sed -n 's/^ctrlz-install:   sudo //p' /tmp/out >/tmp/repair.sh
+	[ -s /tmp/repair.sh ] || fail 'no command was printed'
+	sh -e /tmp/repair.sh >/tmp/repair.out 2>&1 || fail "a printed command failed: $(cat /tmp/repair.sh)"
+}
+pkgs() { dpkg-query -W -f='${Package} ${db:Status-Status} ${Version}\n' | sort; }
+# state PKG prints "want status flag".
+state() { dpkg-query -W -f='${db:Status-Want} ${db:Status-Status} ${db:Status-Eflag}' "$1" 2>/dev/null; }
+# hold_dpkg_lock SECONDS holds dpkg's frontend lock the way apt does, in the background.
+hold_dpkg_lock() {
+	perl -e 'use Fcntl; open(F, ">>", "/var/lib/dpkg/lock-frontend") or die; my $l = pack("ssx4qqix4", F_WRLCK, 0, 0, 0, 0); fcntl(F, F_SETLK, $l) or die "lock: $!"; sleep $ARGV[0]' "$1" &
+	holder=$!
+	sleep 1
+}
+# no_commands: the output asks the operator to run no command of the script.
+no_commands() { ! grep -q '^ctrlz-install:   sudo ' /tmp/out || fail "$1: a command was printed"; }
+at() { eq "$(dpkg-query -W -f='${db:Status-Status} ${Version}' "$1" 2>/dev/null)" "installed $2" "${3:-$1}"; }
+recorded() { eq "$(cat /etc/ctrlz/versions/os_debs 2>/dev/null)" "$1" "${2:-the recorded version of the set}"; }
+
+# A good set: what is installed and older is upgraded, with its maintainer script, and nothing else:
+# not an equal one, not one the host has newer (said, and no failure), not one the host lacks.
+sc_os_good() {
+	os_setup
+	for p in foo libfoo same; do osdeb /tmp/host "$p" 1; done
+	osdeb /tmp/host ahead 3
+	on_host /tmp/host/*.deb
+	d=$(os_dir 5)
+	# The script's own TERM must reach its children: a signal the run ignores would be inherited, and
+	# the sleep would go on for its 30 s.
+	osdeb "$d" foo 2 'Depends: libfoo (= 2)' postinst 's=$(date +%s); sleep 30 & c=$!; kill -TERM $c; wait $c; [ $(($(date +%s) - s)) -lt 15 ] || { echo "TERM was ignored"; exit 1; }; touch /var/run/reboot-required'
+	osdeb "$d" libfoo 2
+	osdeb "$d" same 1
+	osdeb "$d" ahead 2
+	osdeb "$d" absent 2
+	os_set 5
+	# On a host that is whole, --repair is a normal run.
+	upgrade_os 5 0 --repair
+	at foo 2
+	at libfoo 2
+	at same 1
+	at ahead 3 'the newer package of the host'
+	eq "$(dpkg-query -W -f='${db:Status-Status}' absent 2>/dev/null)" '' 'a package the host did not have'
+	recorded 5
+	says 'newer than the set'
+	says 'reboot_required'
+	[ -z "$(ls -A /var/lib/ctrlz-upgrade/os)" ] || fail 'a set that was installed is still kept'
+	upgrade_os 5 1
+	says 'is not above the installed version'
+	echo "PASS $SCEN"
+}
+
+# A postinst that fails: the code of its own, no success, and the script's reason kept although much
+# follows it; the second run without --repair changes nothing (the half-configured package reads as
+# not installed, so the set would have "nothing to install"); it waits for another apt before it
+# touches the kept copy, and a copy that does not verify leaves the kept one alone; --repair while the
+# script still fails records nothing; after the cause is gone the same version goes through. Then a
+# package whose script is broken for good, replaced by a newer set in which it needs a sibling at
+# exactly its new version.
+sc_os_postinst() {
+	os_setup
+	osdeb /tmp/host foo 1
+	osdeb /tmp/host bar 1
+	osdeb /tmp/host libfoo 1
+	on_host /tmp/host/*.deb
+	d=$(os_dir 5)
+	osdeb "$d" foo 2 '' postinst '[ ! -e /tmp/broken ] || { echo "foo: its database does not answer"; i=0; while [ $i -lt 60 ]; do echo "foo: cleaning up $i"; i=$((i + 1)); done; exit 1; }'
+	osdeb "$d" bar 2
+	os_set 5
+	: >/tmp/broken
+	upgrade_os 5 14
+	says 'the postinst script of foo failed'
+	says '/var/log/ctrlz-apt-os.log'
+	grep -qF 'foo: its database does not answer' /var/log/ctrlz-apt-os.log || fail 'the kept output lacks the reason'
+	eq "$(stat -c '%a %U' /var/log/ctrlz-apt-os.log)" '600 root' 'the kept output of apt'
+	says 'run this upgrade again with --repair'
+	repair_named 5
+	recorded '' 'a failed run recorded a version'
+	eq "$(dpkg-query -W -f='${db:Status-Status}' foo)" half-configured 'foo after the failed script'
+
+	# While another apt or dpkg runs, the kept copy is not replaced: an earlier run's apt can be
+	# reading it.
+	kept=/var/lib/ctrlz-upgrade/os/5
+	ino=$(stat -c %i "$kept")
+	pkgs >/tmp/before
+	hold_dpkg_lock 10
+	"$W/bin/ctrlz-node" upgrade os 5 >/tmp/out 2>&1 &
+	run=$!
+	sleep 5
+	eq "$(stat -c %i "$kept")" "$ino" 'the kept copy was replaced while the package lock was held'
+	rc=0
+	wait "$run" || rc=$?
+	wait "$holder" 2>/dev/null
+	eq "$rc" 10 'the run that waited for the package lock'
+	[ "$(stat -c %i "$kept")" != "$ino" ] || fail 'the verified copy did not take the place of the kept one'
+	says 'dpkg was interrupted before this run'
+	repair_named 5
+	no_commands 'a run without --repair'
+	recorded '' 'the second run without --repair recorded a version'
+	pkgs >/tmp/after
+	cmp -s /tmp/before /tmp/after || fail 'a run without --repair changed a package'
+
+	# The agent's copy changed after the first run: the kept files stay as they were. The last byte has
+	# its lowest bit turned, so it differs whatever it was.
+	sha256sum "$kept"/apply-debs.sh "$kept"/debs/* >/tmp/kept.sha
+	f=$(os_dir 5)/bar_2_all.deb
+	cp "$f" /tmp/bar.orig
+	last=$(tail -c 1 "$f" | od -An -tu1 | tr -d ' ')
+	printf '%b' "\\0$(printf '%o' $((last ^ 1)))" | dd of="$f" bs=1 seek=$(($(stat -c %s "$f") - 1)) conv=notrunc 2>/dev/null
+	cmp -s "$f" /tmp/bar.orig && fail 'the file was not changed'
+	upgrade_os 5 1
+	says 'did not verify'
+	sha256sum -c /tmp/kept.sha >/dev/null || fail 'a bundle that does not verify changed the kept copy'
+	eq "$(ls -A /var/lib/ctrlz-upgrade/os)" 5 'what is kept'
+	cp /tmp/bar.orig "$f"
+
+	# The script still fails: nothing of the set goes in on top of it.
+	upgrade_os 5 14 --repair
+	says 'the postinst script of foo failed'
+	says 'no newer version of foo'
+	grep -qF 'foo: its database does not answer' /var/log/ctrlz-apt-os.log || fail 'the reason of the repair run was not kept'
+	eq "$(dpkg-query -W -f='${db:Status-Status}' foo)" half-configured 'foo after a repair whose script failed'
+	recorded '' 'a repair that failed recorded a version'
+	rm -f /tmp/broken
+	upgrade_os 5 0 --repair
+	at foo 2
+	at bar 2
+	recorded 5
+
+	d=$(os_dir 7)
+	osdeb "$d" foo 3 'Depends: libfoo (= 3)' postinst 'exit 1'
+	osdeb "$d" libfoo 3
+	os_set 7
+	upgrade_os 7 14
+	at libfoo 3
+	d=$(os_dir 8)
+	osdeb "$d" foo 4 'Depends: libfoo (= 4)'
+	osdeb "$d" libfoo 4
+	os_set 8
+	upgrade_os 8 10
+	repair_named 8
+	upgrade_os 8 0 --repair
+	at foo 4
+	at libfoo 4
+	recorded 8
+
+	gone_terminal 9 5 full
+	gone_terminal 10 6 pipe
+	echo "PASS $SCEN"
+}
+
+# gone_terminal SET VERSION full|pipe: a postinst fails in a run whose terminal is gone, as a hung-up
+# one (every write fails) or as the closed pipe of a dropped SSH session (a write raises SIGPIPE).
+# The reason is kept and the exit code is that of a failed script; the run after it names the repair.
+gone_terminal() {
+	d=$(os_dir "$1")
+	if [ "$3" = pipe ]; then
+		# The reader goes while apt runs: apt's own output is in files, and everything after it is not.
+		osdeb "$d" bar "$2" '' postinst 'if [ -e /tmp/broken ]; then kill "$(cat /tmp/reader)"; sleep 1; echo "bar: no database"; exit 1; fi'
+		os_set "$1"
+		rm -f /tmp/tty
+		mkfifo /tmp/tty
+		cat /tmp/tty >/dev/null &
+		echo $! >/tmp/reader
+		: >/tmp/broken
+		rc=0
+		"$W/bin/ctrlz-node" upgrade os "$1" >/tmp/tty 2>&1 || rc=$?
+	else
+		osdeb "$d" bar "$2" '' postinst '[ ! -e /tmp/broken ] || { echo "bar: no database"; exit 1; }'
+		os_set "$1"
+		: >/tmp/broken
+		rc=0
+		"$W/bin/ctrlz-node" upgrade os "$1" >/dev/full 2>&1 || rc=$?
+	fi
+	eq "$rc" 14 "the exit code with a terminal that is gone ($3)"
+	grep -qF 'bar: no database' /var/log/ctrlz-apt-os.log || fail "$3: the reason was not kept"
+	upgrade_os "$1" 10
+	if [ "$3" = full ]; then
+		# The repair run with its terminal gone keeps the reason and the code too.
+		rm -f /var/log/ctrlz-apt-os.log
+		rc=0
+		"$W/bin/ctrlz-node" upgrade os "$1" --repair >/dev/full 2>&1 || rc=$?
+		eq "$rc" 14 'the exit code of a repair with a terminal that is gone'
+		grep -qF 'bar: no database' /var/log/ctrlz-apt-os.log || fail 'the reason of the repair was not kept'
+	fi
+	rm -f /tmp/broken
+	upgrade_os "$1" 0 --repair
+	at bar "$2"
+	recorded "$1"
+}
+
+# A prerm that fails: dpkg unwinds it, so the old version stays installed and there is nothing to
+# configure; still no success, and the next run fails the same way until the cause is gone.
+sc_os_prerm() {
+	os_setup
+	osdeb /tmp/host foo 1 '' prerm '[ ! -e /tmp/broken ] || [ "$1" != upgrade ] || exit 1'
+	on_host /tmp/host/*.deb
+	d=$(os_dir 5)
+	osdeb "$d" foo 2 '' prerm '[ ! -e /tmp/broken ] || [ "$1" != failed-upgrade ] || exit 1'
+	os_set 5
+	: >/tmp/broken
+	upgrade_os 5 14
+	says 'the prerm script of foo failed'
+	says 'dpkg holds no package half installed'
+	at foo 1 'foo after a failed prerm'
+	recorded '' 'a failed run recorded a version'
+	upgrade_os 5 14
+	recorded '' 'the second run without a repair recorded a version'
+	rm -f /tmp/broken
+	upgrade_os 5 0
+	at foo 2
+	recorded 5
+	echo "PASS $SCEN"
+}
+
+# What the dry run refuses, each with its own code and nothing changed: a dependency that nothing
+# holds, one the set holds and the host does not, a held package, and a host newer than the set; and
+# what is refused before apt is asked, another architecture and another release.
+sc_os_deps() {
+	os_setup
+	osdeb /tmp/host foo 1
+	osdeb /tmp/host bar 1
+	on_host /tmp/host/*.deb
+	unchanged() {
+		pkgs >/tmp/after
+		cmp -s /tmp/before /tmp/after || fail "$1: a package changed"
+		recorded "$2" "$1: a version was recorded"
+	}
+
+	d=$(os_dir 5)
+	osdeb "$d" foo 2 'Depends: libmissing (>= 1)'
+	osdeb "$d" bar 2
+	os_set 5
+	pkgs >/tmp/before
+	upgrade_os 5 12
+	says 'libmissing'
+	says 'the set does not hold it'
+	unchanged 'a missing dependency' ''
+
+	# The set holds what is missing, two levels deep: a second new package and a newer version of a
+	# library the host has. The command installs all of it.
+	osdeb /tmp/host libbase 1
+	on_host /tmp/host/libbase_1_all.deb
+	d=$(os_dir 6)
+	osdeb "$d" foo 2 'Depends: libnew'
+	osdeb "$d" libnew 1 'Depends: libbase (>= 2), libnew2'
+	osdeb "$d" libbase 2
+	osdeb "$d" libnew2 1
+	os_set 6
+	pkgs >/tmp/before
+	upgrade_os 6 12
+	says 'sudo NEEDRESTART_MODE=l apt-get -y --no-remove'
+	for f in libnew_1 libnew2_1 libbase_2; do says "/var/lib/ctrlz-upgrade/os/6/debs/$f""_all.deb"; done
+	unchanged 'a new dependency' ''
+	run_printed
+	upgrade_os 6 0
+	at foo 2
+	recorded 6
+
+	d=$(os_dir 7)
+	osdeb "$d" foo 3
+	osdeb "$d" bar 2
+	os_set 7
+	apt-mark hold bar >/dev/null || fail 'apt-mark hold'
+	pkgs >/tmp/before
+	upgrade_os 7 11
+	says 'sudo apt-mark unhold bar'
+	unchanged 'a held package' 6
+	upgrade_os 7 11
+	unchanged 'the second run with the hold' 6
+	run_printed
+	upgrade_os 7 0
+	at foo 3
+	at bar 2
+	recorded 7
+
+	osdeb /tmp/host libfoo 3
+	on_host /tmp/host/libfoo_3_all.deb
+	d=$(os_dir 8)
+	osdeb "$d" foo 4 'Depends: libfoo (= 2)'
+	osdeb "$d" libfoo 2
+	os_set 8
+	pkgs >/tmp/before
+	upgrade_os 8 13
+	says 'this host has libfoo 3, newer than the set allows'
+	no_commands 'a host that needs no repair'
+	unchanged 'a newer package on the host' 7
+
+	# apt writes a strict bound as "<": the host is newer also when it is at the bound itself.
+	d=$(os_dir 9)
+	osdeb "$d" foo 5 'Depends: libfoo (<< 3)'
+	os_set 9
+	pkgs >/tmp/before
+	upgrade_os 9 13
+	says 'this host has libfoo 3, newer than the set allows'
+	no_commands 'a strict bound'
+	unchanged 'a strict bound' 7
+
+	# What is missing needs something nobody has: no command that would only half install it.
+	d=$(os_dir 10)
+	osdeb "$d" foo 6 'Depends: libthing'
+	osdeb "$d" libthing 1 'Depends: libgone'
+	os_set 10
+	pkgs >/tmp/before
+	upgrade_os 10 12
+	says 'the set does not hold all'
+	no_commands 'a dependency the set cannot close'
+	unchanged 'a dependency the set cannot close' 7
+
+	d=$(os_dir 11)
+	osdeb "$d" foo 7
+	sed -i 's/^Architecture: all$/Architecture: arm64/' /tmp/debbuild/foo/DEBIAN/control
+	dpkg-deb --root-owner-group --build /tmp/debbuild/foo "$d/foo_7_all.deb" >/dev/null || fail 'dpkg-deb of an arm64 package'
+	os_set 11
+	pkgs >/tmp/before
+	upgrade_os 11 1
+	says 'built for arm64'
+	unchanged 'a package of another architecture' 7
+
+	d=$(os_dir 12)
+	osdeb "$d" foo 8
+	os_set 12
+	sed -i 's/24\.04/26.04/g' /etc/os-release
+	upgrade_os 12 1
+	says 'this host is not Ubuntu 24.04'
+	unchanged 'another release of Ubuntu' 7
+	sed -i 's/26\.04/24.04/g' /etc/os-release
+
+	# A group of alternatives of which the set holds the second: apt prints that one on a line of its
+	# own, and the command must take it.
+	d=$(os_dir 13)
+	osdeb "$d" foo 8 'Depends: liba | libb'
+	osdeb "$d" libb 1
+	os_set 13
+	pkgs >/tmp/before
+	upgrade_os 13 12
+	says '/var/lib/ctrlz-upgrade/os/13/debs/libb_1_all.deb'
+	unchanged 'an alternative of the set' 7
+	run_printed
+	upgrade_os 13 0
+	at foo 8
+	recorded 13
+
+	# What is missing is in the set, and apt cannot take it beside a package of the host. Whether it
+	# says so as a Breaks line or as a removal, no command comes of it.
+	d=$(os_dir 14)
+	osdeb "$d" foo 9 'Depends: libcut'
+	osdeb "$d" libcut 1 'Breaks: bar (<< 9)'
+	os_set 14
+	pkgs >/tmp/before
+	upgrade_os 14 12
+	says 'bar'
+	no_commands 'files that break a package of the host'
+	unchanged 'files that break a package of the host' 13
+	echo "PASS $SCEN"
+}
+
+# cut_power kills the whole upgrade at once, as a power cut does: every process is stopped first, so
+# that none of them sees another die and writes down a failure.
+cut_power() {
+	pids=
+	for p in /proc/[0-9]*; do
+		c=$(tr '\0' ' ' <"$p/cmdline" 2>/dev/null) || continue
+		case $c in *ctrlz-node* | *apply-debs.sh* | *apt-get* | *dpkg* | *'sleep 600'*) pids="$pids ${p#/proc/}" ;; esac
+	done
+	# shellcheck disable=SC2086
+	kill -STOP $pids 2>/dev/null
+	# shellcheck disable=SC2086
+	kill -KILL $pids 2>/dev/null
+}
+
+# HANG is a maintainer script that stops where cut_run cuts it.
+HANG='if [ -e /tmp/hang ]; then : >/tmp/in-script; sleep 600; fi'
+
+# cut_run CMD...: the command, cut while a maintainer script of it hangs.
+cut_run() {
+	: >/tmp/hang
+	rm -f /tmp/in-script
+	"$@" >/tmp/out 2>&1 &
+	cut_pid=$!
+	cut_wait=0
+	while [ ! -e /tmp/in-script ]; do
+		cut_wait=$((cut_wait + 1))
+		[ "$cut_wait" -lt 600 ] || fail "no maintainer script ran: $*"
+		sleep 0.1
+	done
+	cut_power
+	wait "$cut_pid" 2>/dev/null
+	rm -f /tmp/hang
+}
+
+# A run cut in the middle and repeated: once while a package is configured, once while its files are
+# about to be written, and states made by hand as such a cut leaves them. The next run finds it and
+# changes nothing; --repair brings dpkg back and finishes the set.
+sc_os_cut() {
+	os_setup
+	osdeb /tmp/host foo 1
+	osdeb /tmp/host bar 1
+	on_host /tmp/host/*.deb
+	v=1
+	for script in postinst preinst; do
+		v=$((v + 1))
+		n=$((v + 3))
+		d=$(os_dir "$n")
+		osdeb "$d" foo "$v" '' "$script" "$HANG"
+		osdeb "$d" bar "$v"
+		os_set "$n"
+		cut_run "$W/bin/ctrlz-node" upgrade os "$n"
+		prev=$(cat /etc/ctrlz/versions/os_debs 2>/dev/null)
+		pkgs >/tmp/before
+		upgrade_os "$n" 10
+		says 'dpkg was interrupted before this run'
+		repair_named "$n"
+		pkgs >/tmp/after
+		cmp -s /tmp/before /tmp/after || fail "cut in $script: the run without --repair changed a package"
+		recorded "$prev" "cut in $script: a version was recorded"
+		upgrade_os "$n" 0 --repair
+		at foo "$v" "foo after the cut in $script"
+		at bar "$v" "bar after the cut in $script"
+		recorded "$n"
+	done
+
+	# The cut between two unpacks: foo's new files are there and those of its sibling, which it needs
+	# at exactly its version, are not.
+	osdeb /tmp/host libfoo 1
+	osdeb /tmp/host libpre 1
+	on_host /tmp/host/libfoo_1_all.deb /tmp/host/libpre_1_all.deb
+	d=$(os_dir 8)
+	osdeb "$d" foo 4 'Depends: libfoo (= 4)'
+	osdeb "$d" libfoo 4
+	os_set 8
+	dpkg --unpack "$d/foo_4_all.deb" >/tmp/dpkg.out 2>&1 || fail 'unpack of foo'
+	upgrade_os 8 10
+	upgrade_os 8 0 --repair
+	at foo 4
+	at libfoo 4
+	recorded 8
+
+	# A pre-dependency at the new version has to be configured before the other can be unpacked: bar,
+	# unpacked at its new version, needs the new foo, which pre-depends on the new libpre.
+	d=$(os_dir 9)
+	osdeb "$d" bar 4 'Depends: foo (>= 5)'
+	osdeb "$d" foo 5 'Pre-Depends: libpre (= 2)'
+	osdeb "$d" libpre 2
+	os_set 9
+	dpkg --unpack "$d/bar_4_all.deb" >/tmp/dpkg.out 2>&1 || fail 'unpack of bar'
+	upgrade_os 9 10
+	upgrade_os 9 0 --repair
+	at bar 4
+	at foo 5
+	at libpre 2
+	recorded 9
+
+	# A package that is unpacked, and whose newer version in the set needs what nobody has, is
+	# configured at the version it has and stays there.
+	d=$(os_dir 10)
+	osdeb "$d" bar 5 'Depends: libgone'
+	os_set 10
+	dpkg --unpack "$(os_dir 9)/bar_4_all.deb" >/tmp/dpkg.out 2>&1 || fail 'unpack of bar'
+	upgrade_os 10 10
+	refused 10 12 'a newer version that needs what nobody has' --repair
+	says 'libgone'
+	says 'no package of the set was installed'
+	at bar 4
+	consistent 'after the refused repair'
+	echo "PASS $SCEN"
+}
+
+# consistent: apt finds no broken dependency on the host.
+consistent() {
+	apt-get check >/tmp/dpkg.out 2>&1 || fail "$1: the host has broken dependencies"
+}
+
+# The other side of a repair: the packages of the host that stay. apt judges every file against them,
+# so a repair breaks none of them and takes nothing back.
+sc_os_cut_host() {
+	os_setup
+	osdeb /tmp/host bar 1
+	osdeb /tmp/host libfoo 1
+	osdeb /tmp/host libfoo-dev 1 'Depends: libfoo (= 1)'
+	on_host /tmp/host/*.deb
+
+	# An unrelated package is left unpacked while the set holds a newer library that a package of the
+	# host, not of the set, pins. The repair configures the one and the set is refused.
+	d=$(os_dir 5)
+	osdeb "$d" bar 2
+	osdeb "$d" libfoo 2
+	os_set 5
+	dpkg --unpack "$d/bar_2_all.deb" >/tmp/dpkg.out 2>&1 || fail 'unpack of bar'
+	upgrade_os 5 10
+	refused 5 '1|12' 'a set that does not fit the host' --repair
+	at bar 2
+	at libfoo 1
+	at libfoo-dev 1
+	consistent 'after the repair beside a pinned library'
+	refused 5 '1|12' 'the same set once more'
+	at libfoo 1
+
+	# The broken package itself needs the newer library.
+	osdeb /tmp/host foo 1
+	on_host /tmp/host/foo_1_all.deb
+	d=$(os_dir 6)
+	osdeb "$d" foo 2 'Depends: libfoo (= 2)'
+	osdeb "$d" libfoo 2
+	os_set 6
+	dpkg --unpack "$d/foo_2_all.deb" >/tmp/dpkg.out 2>&1 || fail 'unpack of foo'
+	upgrade_os 6 10
+	refused 6 10 'a broken package that needs what the host pins' --repair
+	says 'libfoo-dev'
+	says 'use a set that also holds what is named'
+	at libfoo 1
+	at libfoo-dev 1
+	on_host /tmp/host/foo_1_all.deb
+	dpkg -r libfoo-dev >/tmp/dpkg.out 2>&1 || fail 'removal of libfoo-dev'
+
+	# The same with a new file that declares Breaks on a package of the host.
+	osdeb /tmp/host baz 1
+	on_host /tmp/host/baz_1_all.deb
+	d=$(os_dir 7)
+	osdeb "$d" foo 3 'Depends: libfoo (= 3)'
+	osdeb "$d" libfoo 3 'Breaks: baz (<< 2)'
+	os_set 7
+	dpkg --unpack "$d/foo_3_all.deb" >/tmp/dpkg.out 2>&1 || fail 'unpack of foo'
+	refused 7 10 'a new file that breaks a package of the host' --repair
+	says 'baz'
+	at libfoo 1
+	at baz 1
+	on_host /tmp/host/foo_1_all.deb
+	dpkg -r baz >/tmp/dpkg.out 2>&1 || fail 'removal of baz'
+
+	# The library is unpacked and a package of the host pins the old one: the set holds its new
+	# version, and the run takes it along.
+	osdeb /tmp/host foo 1 'Depends: libfoo (= 1)'
+	on_host /tmp/host/foo_1_all.deb
+	d=$(os_dir 8)
+	osdeb "$d" foo 4 'Depends: libfoo (= 4)'
+	osdeb "$d" libfoo 4
+	os_set 8
+	dpkg --unpack "$d/libfoo_4_all.deb" >/tmp/dpkg.out 2>&1 || fail 'unpack of libfoo'
+	upgrade_os 8 10
+	upgrade_os 8 0 --repair
+	consistent 'after the repair that takes the pinning package along'
+	at foo 4
+	at libfoo 4
+	recorded 8
+
+	# The host's own upgrade went past the set and was cut: nothing takes the library back.
+	osdeb /tmp/host libfoo 6
+	d=$(os_dir 9)
+	osdeb "$d" foo 5 'Depends: libfoo (= 5)'
+	osdeb "$d" libfoo 5
+	os_set 9
+	dpkg --unpack /tmp/host/libfoo_6_all.deb >/tmp/dpkg.out 2>&1 || fail 'unpack of libfoo'
+	upgrade_os 9 10
+	refused 9 1 'a set older than the host' --repair
+	says 'newer than the set'
+	says 'broken dependencies before this run'
+	at libfoo 6
+	at foo 4
+
+	# Nothing is left to install, and a package of the host still has a dependency nothing meets.
+	d=$(os_dir 10)
+	osdeb "$d" libfoo 5
+	os_set 10
+	refused 10 1 'a host with a broken dependency and nothing to install'
+	says 'apt finds broken dependencies'
+	# Once the host is whole again the same set, with still nothing to install, is recorded.
+	dpkg -r foo >/tmp/dpkg.out 2>&1 || fail 'removal of foo'
+	upgrade_os 10 0
+	recorded 10
+
+	# A pre-dependency whose script failed: it is unpacked, so it is configured before the package
+	# that pre-depends on it is unpacked.
+	osdeb /tmp/host py 1
+	osdeb /tmp/host px 1 'Depends: py (= 1)'
+	on_host /tmp/host/py_1_all.deb /tmp/host/px_1_all.deb
+	d=$(os_dir 11)
+	osdeb "$d" px 2 'Pre-Depends: py (= 2)'
+	osdeb "$d" py 2 '' postinst '[ ! -e /tmp/broken ] || exit 1'
+	os_set 11
+	: >/tmp/broken
+	dpkg --unpack "$d/py_2_all.deb" >/tmp/dpkg.out 2>&1 || fail 'unpack of py'
+	dpkg --configure py >/tmp/dpkg.out 2>&1 && fail 'the postinst of py did not fail'
+	upgrade_os 11 10
+	refused 11 14 'a pre-dependency whose script still fails' --repair
+	says 'no newer version of py'
+	at px 1
+	rm -f /tmp/broken
+	upgrade_os 11 0 --repair
+	consistent 'after the repair with a pre-dependency'
+	at px 2
+	at py 2
+	recorded 11
+	echo "PASS $SCEN"
+}
+
+# The states of --repair that the scenarios above do not make: packages that must be installed again
+# (one at exactly the version of the set, one the set does not hold), a held one, an unfinished one of
+# the host whose script fails, pending triggers, and a removal that was cut.
+sc_os_repair() {
+	os_setup
+	osdeb /tmp/host foo 2 '' preinst "$HANG"
+	osdeb /tmp/host bar 1
+	on_host /tmp/host/foo_2_all.deb /tmp/host/bar_1_all.deb
+
+	# Cut while the version that is there was installed again, and the set holds that version.
+	d=$(os_dir 5)
+	osdeb "$d" bar 2
+	cp /tmp/host/foo_2_all.deb "$d/"
+	os_set 5
+	cut_run dpkg --unpack "$d/foo_2_all.deb"
+	eq "$(state foo)" 'install half-installed reinstreq' 'foo after the cut'
+	upgrade_os 5 10
+	upgrade_os 5 0 --repair
+	eq "$(state foo)" 'install installed ok' 'foo after the repair'
+	at foo 2
+	at bar 2
+	recorded 5
+
+	# The same of a package the set does not hold: the set cannot finish it.
+	osdeb /tmp/host baz 1 '' preinst "$HANG"
+	on_host /tmp/host/baz_1_all.deb
+	cut_run dpkg --unpack /tmp/host/baz_1_all.deb
+	d=$(os_dir 6)
+	osdeb "$d" foo 3
+	os_set 6
+	upgrade_os 6 10
+	refused 6 10 'a package to reinstall that the set does not hold' --repair
+	says 'baz'
+	says 'use a set that also holds what is named'
+	at foo 2
+	on_host /tmp/host/baz_1_all.deb
+	upgrade_os 6 0 --repair
+	at foo 3
+	recorded 6
+
+	# A held package is unfinished and the set has a newer version of it.
+	broken='[ ! -e /tmp/broken ] || exit 1'
+	osdeb /tmp/host kept 1
+	on_host /tmp/host/kept_1_all.deb
+	d=$(os_dir 7)
+	osdeb "$d" kept 2 '' postinst "$broken"
+	os_set 7
+	: >/tmp/broken
+	upgrade_os 7 14
+	apt-mark hold kept >/dev/null || fail 'apt-mark hold'
+	d=$(os_dir 8)
+	osdeb "$d" kept 3
+	os_set 8
+	refused 8 11 'a held package that is unfinished' --repair
+	says 'sudo apt-mark unhold kept'
+	eq "$(state kept)" 'hold half-configured ok' 'the held package'
+	run_printed
+	upgrade_os 8 0 --repair
+	at kept 3
+	recorded 8
+
+	# A package of the host that the set does not hold, whose script fails: nothing goes in on top.
+	rm -f /tmp/broken
+	osdeb /tmp/host qux 1 '' postinst "$broken"
+	on_host /tmp/host/qux_1_all.deb
+	: >/tmp/broken
+	dpkg -i /tmp/host/qux_1_all.deb >/tmp/dpkg.out 2>&1 && fail 'the postinst of qux did not fail'
+	d=$(os_dir 9)
+	osdeb "$d" bar 3
+	os_set 9
+	upgrade_os 9 10
+	refused 9 14 'an unfinished package of the host whose script fails' --repair
+	says 'the postinst script of qux failed'
+	at bar 2
+	rm -f /tmp/broken
+	upgrade_os 9 0 --repair
+	at qux 1
+	at bar 3
+	recorded 9
+
+	# Only triggers are pending.
+	mkdeb trig 1
+	printf 'interest-noawait /usr/share/ctrlz-trig\n' >/tmp/debbuild/trig/DEBIAN/triggers
+	printf '#!/bin/sh\n[ "$1" != triggered ] || : >/tmp/triggered\n' >/tmp/debbuild/trig/DEBIAN/postinst
+	chmod 0755 /tmp/debbuild/trig/DEBIAN/postinst
+	dpkg-deb --root-owner-group --build /tmp/debbuild/trig /tmp/host/trig_1_all.deb >/dev/null || fail 'dpkg-deb trig'
+	mkdeb act 1
+	mkdir -p /tmp/debbuild/act/usr/share/ctrlz-trig
+	echo act >/tmp/debbuild/act/usr/share/ctrlz-trig/act
+	dpkg-deb --root-owner-group --build /tmp/debbuild/act /tmp/host/act_1_all.deb >/dev/null || fail 'dpkg-deb act'
+	on_host /tmp/host/trig_1_all.deb
+	dpkg --no-triggers -i /tmp/host/act_1_all.deb >/tmp/dpkg.out 2>&1 || fail 'install of act'
+	eq "$(state trig)" 'install triggers-pending ok' 'trig before the run'
+	d=$(os_dir 10)
+	osdeb "$d" bar 4
+	os_set 10
+	upgrade_os 10 10
+	says 'trig 1 is triggers-pending'
+	rm -f /tmp/triggered
+	upgrade_os 10 0 --repair
+	[ -e /tmp/triggered ] || fail 'the trigger was not processed'
+	at trig 1
+	at bar 4
+	recorded 10
+
+	# A removal that was cut: it is finished, and no file of the set brings the package back.
+	osdeb /tmp/host gone 1 '' prerm "$HANG"
+	on_host /tmp/host/gone_1_all.deb
+	cut_run dpkg -r gone
+	eq "$(state gone)" 'deinstall half-configured ok' 'the package whose removal was cut'
+	d=$(os_dir 11)
+	osdeb "$d" gone 2
+	osdeb "$d" bar 5
+	os_set 11
+	upgrade_os 11 10
+	says 'sudo dpkg --remove gone'
+	refused 11 10 'a removal that was cut' --repair
+	says 'sudo dpkg --remove gone'
+	at bar 4
+	run_printed
+	upgrade_os 11 0
+	at bar 5
+	[ "$(dpkg-query -W -f='${db:Status-Status}' gone 2>/dev/null)" != installed ] || fail 'the removed package is back'
+	recorded 11
+	echo "PASS $SCEN"
+}
+
 case $SCEN in
 happy) sc_happy ;;
 apt-purge) sc_apt_purge ;;
@@ -1808,6 +2768,13 @@ unit-rollback) sc_unit_rollback ;;
 unit-verdicts) sc_unit_verdicts ;;
 unit-manual-rollback) sc_unit_manual_rollback ;;
 unit-resume) sc_unit_resume ;;
+os-good) sc_os_good ;;
+os-postinst) sc_os_postinst ;;
+os-prerm) sc_os_prerm ;;
+os-deps) sc_os_deps ;;
+os-cut) sc_os_cut ;;
+os-cut-host) sc_os_cut_host ;;
+os-repair) sc_os_repair ;;
 *)
 	echo "unknown scenario" >&2
 	exit 2

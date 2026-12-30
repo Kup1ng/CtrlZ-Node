@@ -773,8 +773,8 @@ func TestUpgradeOSInstallsWithoutRestartingAnything(t *testing.T) {
 	if _, err := os.Stat(stage); err == nil {
 		t.Error("the staging directory was left behind")
 	}
-	if _, err := os.Stat(h.env.KeepDir); err == nil {
-		t.Error("the os upgrade kept a set")
+	if got := h.keptOS(); len(got) != 0 {
+		t.Errorf("an os upgrade that ended well kept %v", got)
 	}
 }
 
