@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -95,6 +96,11 @@ type dohClient struct {
 	checkConn bool
 	dialed    time.Time // when the last connection was added
 	closed    bool
+	// onHandshake, set by a pool before the first query, runs when a TLS handshake has
+	// succeeded. ready says that this is so for the connection added last, which is
+	// the only one a pool's client has.
+	onHandshake func()
+	ready       bool
 	// gate shares the streams out among the queries; health checks pass it by.
 	gate *streamGate
 	// refusals counts the queries and checks the dialer refused, for the tests.
@@ -202,6 +208,7 @@ func (c *dohClient) track(conn net.Conn) net.Conn {
 	c.conns[t] = struct{}{}
 	c.total++
 	c.dialed = time.Now()
+	c.ready = false
 	if len(c.conns) > c.peak {
 		c.peak = len(c.conns)
 	}
@@ -301,6 +308,16 @@ func (c *dohClient) check(ctx context.Context, wire []byte) (*dns.Msg, error) {
 
 // post is one RFC 8484 request with the packed query wire.
 func (c *dohClient) post(ctx context.Context, wire []byte) (*dns.Msg, error) {
+	if c.onHandshake != nil {
+		// net/http does the handshake after DialContext has returned, on a context that
+		// keeps the values of the request that asked for the dial.
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+				if err == nil {
+					c.onHandshake()
+				}
+			}})
+	}
 	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, bytes.NewReader(wire))
 	if err != nil {
 		return nil, errors.New("doh: cannot build the request")

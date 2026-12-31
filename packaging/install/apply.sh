@@ -27,6 +27,10 @@ set -eu
 umask 022
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
+# apt and dpkg translate the lines this script reads ("Remv", "Depends:").
+LC_ALL=C.UTF-8
+export LC_ALL
+unset LANGUAGE
 
 # The oldest Ubuntu 24.04 unbound revision that carries the DNSBomb fix; the agent
 # applies the same floor when it starts Unbound (p4-nodes 7.3). A newer revision or
@@ -421,11 +425,28 @@ mask_distribution_unbound() {
 # the packages it would take away.
 SIM=
 REMOVED=
+# apt takes the .deb files out of its command line before it looks at the host, so on a host with a
+# broken dependency (UNMET) files alone read as no package given and apt refuses before it has looked
+# at the files that would mend it. NAMED then holds the first file's own package at its version, which
+# asks for nothing more; apt still accepts only when the files mend everything (apply-debs.sh).
+UNMET=
+NAMED=
+name_first() {
+	NAMED=
+	[ -n "$UNMET" ] || return 0
+	# No file is left when the host has all the node's own packages at newer revisions than the
+	# bundle's: the second question then names nothing.
+	case ${1-} in *.deb) ;; *) return 0 ;; esac
+	np=$(dpkg-deb --field "$1" Package) && nv=$(dpkg-deb --field "$1" Version) || die 'a package of the bundle cannot be read'
+	NAMED=$np=$nv
+}
+
 dry_run() {
 	REMOVED=
+	name_first "$@"
 	# shellcheck disable=SC2086
-	SIM=$(LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -s -y --no-install-recommends \
-		$APT_OPTS -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=300 install "$@" 2>&1) || return 1
+	SIM=$(DEBIAN_FRONTEND=noninteractive apt-get -s -y --no-install-recommends \
+		$APT_OPTS -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=300 install $NAMED "$@" 2>&1) || return 1
 	# Remv and Purg both: a host that purges still prints what it would take away.
 	REMOVED=$(printf '%s\n' "$SIM" | sed -n -e 's/^Remv \([^ ]*\).*/\1/p' -e 's/^Purg \([^ ]*\).*/\1/p' | grep -vx 'systemd-timesyncd' || true)
 	[ -z "$REMOVED" ]
@@ -480,6 +501,10 @@ apply_packages() {
 			set -- "$@" systemd-timesyncd-
 		fi
 
+		# Does apt find every dependency of the host met? It reads no source.
+		# shellcheck disable=SC2086
+		apt-get check $APT_OPTS -o DPkg::Lock::Timeout=300 >/dev/null 2>&1 || UNMET=yes
+
 		# Ask apt first, changing nothing (-s): do the packages resolve, and what would
 		# it remove? Only systemd-timesyncd may go. Everything that can fail on the
 		# bundle itself (a gap in the closure, a held package, a package that depends on
@@ -509,8 +534,8 @@ apply_packages() {
 			if ! dry_run "$@"; then
 				# Without apt's reason the operator cannot tell what to install or update first.
 				printf '%s\n' "$SIM" | awk '/unmet dependencies/ {u = 1} (u || /^(E:|Remv |Purg )/) && n++ < 20 {print "ctrlz-install: apt: " $0}' >&2
-				[ -z "$REMOVED" ] || die 'the packages of the bundle would remove other packages; nothing was changed'
-				die "the packages of the bundle do not resolve; nothing was changed. Install or update the packages apt names above from Ubuntu's own archive, then run this again"
+				[ -z "$REMOVED" ] || die 'the packages of the bundle would remove other packages; no package was changed'
+				die "the packages of the bundle do not resolve; no package was changed. Install or update the packages apt names above from Ubuntu's own archive, then run this again"
 			fi
 			# `ctrlz-node upgrade os` is what updates these; until then they stay as they are.
 			printf 'ctrlz-install: the bundle holds other versions of these packages, and they stay as this host has them:%s\n' "$kept"
@@ -536,7 +561,7 @@ apply_packages() {
 		# shellcheck disable=SC2086
 		DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends \
 			$APT_OPTS -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=300 \
-			install "$@" >/dev/null || die 'the packages of the bundle did not install'
+			install $NAMED "$@" >/dev/null || die 'the packages of the bundle did not install'
 	fi
 	PRE_APT=0
 	release_services
@@ -903,6 +928,45 @@ apply_rollback_version() {
 	rm -rf "${KEEP:?}/.$LEAVING.gone"
 }
 
+# wait_dpkg_lock waits (at most DPKG_LOCK_WAIT seconds) until no other apt or dpkg holds the frontend
+# lock: a dpkg at work keeps a journal too, which must not be taken for one that was interrupted. apt
+# and dpkg take the lock with fcntl record locks, which flock(1) does not see (apply-debs.sh).
+DPKG_LOCK_WAIT=300
+wait_dpkg_lock() {
+	[ -e /var/lib/dpkg/lock-frontend ] || return 0
+	command -v perl >/dev/null 2>&1 || die 'perl is missing, so the package lock cannot be tested'
+	n=0
+	while :; do
+		rc=0
+		perl -e 'use Fcntl; open(F, ">>", $ARGV[0]) or exit 2; my $l = pack("ssx4qqix4", F_WRLCK, 0, 0, 0, 0); fcntl(F, F_SETLK, $l) and exit 0; exit(($!{EAGAIN} || $!{EACCES}) ? 1 : 2)' /var/lib/dpkg/lock-frontend 2>/dev/null || rc=$?
+		case $rc in
+		0) return 0 ;;
+		1) ;;
+		*) die 'the package lock could not be tested' ;;
+		esac
+		n=$((n + 1))
+		[ "$n" -lt "$DPKG_LOCK_WAIT" ] || die "another apt or dpkg run holds the package lock (waited ${DPKG_LOCK_WAIT} s): nothing was changed, try again later"
+		sleep 1
+	done
+}
+
+# refuse_interrupted_dpkg: a killed dpkg leaves its journal, on which apt's real run stops and a dry
+# run does not. Without this look the run would add the accounts, put chrony.conf and the masks in
+# place and only then fail.
+refuse_interrupted_dpkg() {
+	wait_dpkg_lock
+	for f in /var/lib/dpkg/updates/*; do
+		case ${f##*/} in
+		*[!0-9]*) ;;
+		*)
+			printf 'ctrlz-install: dpkg was interrupted before this run (a power cut or a killed run); nothing was changed. Finish that, then run this again:\n' >&2
+			printf 'ctrlz-install:   sudo dpkg --configure -a\n' >&2
+			exit 1
+			;;
+		esac
+	done
+}
+
 # The order matters: accounts and packages first, with the services still running (a
 # failure there leaves the node as it was); then the services stop and the agent's tree
 # is touched; accounts before the directories that name them, packages
@@ -924,6 +988,7 @@ if [ "$MODE" = rollback ]; then
 	printf 'ctrlz-install: node bundle %s rollback\n' "$VERSION"
 	exit 0
 fi
+refuse_interrupted_dpkg
 apply_accounts
 apply_packages
 keep_copy

@@ -228,6 +228,7 @@ func TestMutantsAreFound(t *testing.T) {
 		{"no restore on failure", "install/apply.sh", "trap cleanup EXIT", "trap : EXIT", "failure restore"},
 		{"no dpkg lock wait in the real run", "install/apply.sh", " -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=300 \\\n\t\t\tinstall", " -o Dpkg::Options::=--force-confold \\\n\t\t\tinstall", "wait for the dpkg lock"},
 		{"no dpkg lock wait in the dry run", "install/apply.sh", " -o DPkg::Lock::Timeout=300 install", " install", "wait for the dpkg lock"},
+		{"the real run with files alone", "install/apply.sh", "install $NAMED \"$@\" >/dev/null", "install \"$@\" >/dev/null", "name the same package"},
 		{"apt with --no-download", "install/apply.sh", "apt-get -y --no-install-recommends \\", "apt-get -y --no-download --no-install-recommends \\", "--no-download"},
 		{"no second question without the host's packages", "install/apply.sh", "! of_the_node \"$f\"", "false", "asked again"},
 		{"timesyncd purged by hand", "install/apply.sh", "set -- \"$@\" systemd-timesyncd-", "dpkg --purge systemd-timesyncd", "systemd-timesyncd"},

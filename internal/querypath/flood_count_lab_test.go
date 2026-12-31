@@ -69,7 +69,9 @@ var labPool = &labPools{in: map[labConn]int{}, seen: map[labConn]bool{}, peak: m
 
 // answer is labUpstreamAnswer, counting a free flood's query while it is in flight.
 // It is done before the reply is written, so the next query cannot be counted with it.
-func (p *labPools) answer(port int, conn any, req *dns.Msg) *dns.Msg {
+// It is done as well when ctx ends: a node that gives a DoH query up resets its stream,
+// and a slow name is held for longer than the node waits for one of two upstreams.
+func (p *labPools) answer(ctx context.Context, port int, conn any, req *dns.Msg) *dns.Msg {
 	if !freeFloodName(req) {
 		return labUpstreamAnswer(req)
 	}
@@ -90,13 +92,15 @@ func (p *labPools) answer(port int, conn any, req *dns.Msg) *dns.Msg {
 	v.queries, v.conns, v.each, v.all = v.queries+1, max(v.conns, conns), max(v.each, p.in[k]), max(v.all, all)
 	p.peak[port] = v
 	p.mu.Unlock()
-	defer func() {
+	done := sync.OnceFunc(func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if p.in[k]--; p.in[k] == 0 {
 			delete(p.in, k)
 		}
-	}()
+	})
+	defer done()
+	defer context.AfterFunc(ctx, done)()
 	return labUpstreamAnswer(req)
 }
 
@@ -126,7 +130,8 @@ func (p *labPools) take() map[int]labPoolPeak {
 // and all on the pool. The flood here is of spoofed sources, which freepool.go holds to
 // half of the pool, so these figures catch a raised cap or the loss of both bounds, not
 // the loss of one: that is for the unit tests of the pool. The count is the upstream's,
-// which still has a call the node gave up on, so the half itself cannot be judged here.
+// which hears late (DoH) or never (DoT, DoQ, TCP) that the node gave a call up, so the
+// half itself cannot be judged here.
 type labPoolLimit struct{ port, conns, each, all int }
 
 var (

@@ -34,6 +34,7 @@ rules:
   - {id: cookie, from: "p4-nodes 7.5, DNS cookies"}
   - {id: offline, from: "p4-nodes 11.3 and T-035, the query path without the panel"}
   - {id: T-359, from: "p4-nodes 11.5 and T-359, the agent fetches only from the hub"}
+  - {id: debs, from: "p6-ops 7.3, the installers of Ubuntu packages on a host a cut run or its own apt left"}
   - {id: xray, from: "p4b-proxy 7.5 to 7.7 and 15.6, the supervisor of the outbounds, its files and its gates"}
 
 mutants:
@@ -307,6 +308,40 @@ mutants:
     must_fail:
       - pkg: ./internal/pkgcheck
         tests: [TestRealPackagingIsClean]
+
+  # --- the installers of packages ---
+  - id: debs-put-back-hands-only-the-owned-packages
+    rule: debs
+    why: A package of the closure that a cut left to be installed again is not handed to apt, which then refuses the whole put-back and the resolver stays broken.
+    edits:
+      - file: packaging/install/apply-debs.sh
+        old: "case $(dpkg-query -W -f='${db:Status-Eflag}' \"$p\" 2>/dev/null) in reinstreq) ;; *) continue ;; esac"
+        new: 'continue'
+    must_fail:
+      - pkg: ./internal/installtest
+        tests: [TestApplyDebsAfterACutOverStandInTools]
+
+  - id: debs-put-back-reads-the-hosts-pins
+    rule: debs
+    why: A pin of the host outranks the put-back's, and apt then finds no file for the package it must install again.
+    edits:
+      - file: packaging/install/apply-debs.sh
+        old: ' -o Dir::Etc::PreferencesParts=/dev/null"'
+        new: '"'
+    must_fail:
+      - pkg: ./internal/installtest
+        tests: [TestApplyDebsAfterACutOverStandInTools]
+
+  - id: debs-node-install-over-an-interrupted-dpkg
+    rule: debs
+    why: The node install adds accounts and masks units before apt stops on the journal of a killed dpkg.
+    edits:
+      - file: packaging/install/apply.sh
+        old: "\nrefuse_interrupted_dpkg\n"
+        new: "\n"
+    must_fail:
+      - pkg: ./internal/installtest
+        tests: [TestApplyShBeforeAptOverStandInTools]
 
   # --- who may command the node ---
   - id: n11-agent-socket-takes-any-user
@@ -712,6 +747,101 @@ mutants:
     must_fail:
       - pkg: ./internal/dns
         tests: [TestFreeResponseLimit]
+
+  - id: free-doq-check-holds-one-connection
+    rule: free
+    finding: NL2-1
+    why: A health check waits out its deadline on a DoQ connection with no stream left, so a healthy upstream is marked down on the free path.
+    edits:
+      - file: internal/resolve/freedoq.go
+        old: "st, err := c.OpenStream()\n"
+        new: "st, err := c.OpenStreamSync(ctx)\n"
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestFreePoolDoQCheckTriesTheOtherConnection]
+
+  - id: free-doq-check-leaves-the-line
+    rule: free
+    finding: NODELOWS2-S1-1
+    why: A health check waits no longer than a miss and joins the line again behind later misses, so a flood marks a healthy DoQ upstream down.
+    edits:
+      - file: internal/resolve/freedoq.go
+        old: "case !isCheck(ctx):\n"
+        new: "case !isCheck(ctx) || true:\n"
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestFreePoolDoQCheckKeepsItsPlaceInTheLine]
+
+  - id: free-doq-closed-connection-counts-as-full
+    rule: free
+    why: A miss whose connection closed while it waited for a stream is answered as a full pool, which says nothing against the upstream.
+    edits:
+      - file: internal/resolve/freedoq.go
+        old: "return st, err != nil && ctx.Err() == nil && wctx.Err() != nil, err"
+        new: "return st, err != nil && ctx.Err() == nil, err"
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestFreePoolDoQClosedConnectionIsNotFull]
+
+  - id: free-check-dials-beside-a-full-connection
+    rule: free
+    finding: NODELOWS2-C2-1
+    why: A health check waits on the dial of a lost connection while the full one is about to give a stream back, so a healthy upstream is marked down.
+    edits:
+      - file: internal/resolve/freepool.go
+        old: "if i >= held && heldFull {"
+        new: "if i >= held && heldFull && false {"
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestFreePoolDoQCheckDoesNotWaitForALostConnection]
+
+  - id: free-check-leaves-a-lost-connection-lost
+    rule: free
+    finding: NX-2
+    why: A health check passes over a lost connection and nothing dials it, so a quiet node fails its checks on a silently dead connection until the idle timeout.
+    edits:
+      - file: internal/resolve/freepool.go
+        old: "s.redial(out)\n"
+        new: "_ = s\n"
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestFreePoolCheckDialsALostConnectionAgain]
+
+  - id: free-doh-check-waits-for-a-handshake
+    rule: free
+    finding: OS4-1
+    why: A DoH health check takes a connection whose TLS handshake hangs for one it holds and spends its time there, so a working upstream is marked down.
+    edits:
+      - file: internal/resolve/freepool.go
+        old: "return len(c.conns) > 0 && c.ready\n"
+        new: "return len(c.conns) > 0\n"
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestFreePoolDoHCheckDoesNotWaitForAHangingHandshake]
+
+  - id: free-doq-closed-connection-ends-the-walk
+    rule: free
+    finding: NODELOWS2-S2-1
+    why: A miss whose DoQ connection closes while it waits for a stream fails although the other connection is idle.
+    edits:
+      - file: internal/resolve/freepool.go
+        old: "case errors.As(err, &u):"
+        new: "case errors.As(err, &u) && false:"
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestFreePoolDoQClosedUnderAWaitingMissTriesTheOther]
+
+  - id: free-doq-stream-wait-ignores-the-deadline
+    rule: free
+    finding: NL2-3
+    why: A miss to a far upstream waits for a stream into its deadline and counts against the upstream instead of being turned away.
+    edits:
+      - file: internal/resolve/freedoq.go
+        old: "wait = min(wait, time.Until(dl)/2)"
+        new: "wait = max(wait, time.Until(dl)/2)"
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestFreePoolDoQStreamWaitIsCappedByTheDeadline]
 
   - id: free-on-while-the-agent-is-gone
     rule: free

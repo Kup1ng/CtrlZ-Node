@@ -127,7 +127,7 @@ func (s *labPlain) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		_ = w.WriteMsg(labUpstreamAnswer(r))
 		return
 	}
-	_ = w.WriteMsg(labPool.answer(labPlainPort, w.RemoteAddr().String(), r))
+	_ = w.WriteMsg(labPool.answer(context.Background(), labPlainPort, w.RemoteAddr().String(), r))
 }
 
 func startLabPlain(t *testing.T) *labPlain {

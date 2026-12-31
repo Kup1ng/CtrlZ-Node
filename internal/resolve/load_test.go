@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -183,6 +184,13 @@ func TestUpstreamLoad(t *testing.T) {
 				var open *atomic.Int64
 				cfg := Config{BootstrapIP: loopback, RootCAs: pool, Timeout: 5 * time.Second}
 				poolSize := int64(dohMaxConns)
+				// What all the judged windows together may dial. A DoT connection is kept, so
+				// one pool's worth is all there can be. For DoH, net/http dials when a burst
+				// has more in flight than the connection carries and closes the connection
+				// again if a stream came free first (http2 addConnIfNeeded): 4,000 a second at
+				// 20 ms holds 80 of 100 streams, so a pause of the runner is such a burst. It
+				// shows in a window or two; a pool that is churned shows in most of them.
+				freshMost, dialledMost := 3*poolSize, len(rates)
 				if kind == "doh" {
 					a, srv := startDoHStreams(t, cert, delay, serverStreams)
 					at, hits, open, cfg.Kind = a, &srv.hits, &srv.open, commonv1.UpstreamKind_UPSTREAM_KIND_DOH
@@ -190,6 +198,7 @@ func TestUpstreamLoad(t *testing.T) {
 					a, srv := startPipeDoT(t, cert, pipeDoTOptions{delay: delay, perConn: serverStreams})
 					at, hits, open, cfg.Kind = a, &srv.hits, &srv.open, commonv1.UpstreamKind_UPSTREAM_KIND_DOT
 					poolSize = dotMaxConns
+					freshMost, dialledMost = poolSize, math.MaxInt
 				}
 				cfg.Address = hostport(at, testHost)
 				u, err := NewUpstream(cfg)
@@ -201,6 +210,7 @@ func TestUpstreamLoad(t *testing.T) {
 				warm := drive(marks[0].ctx, u, cfg.Timeout, min(judgedRate, highest), 2*time.Second)
 				report(kind, delay, "warm", marks[0].name, min(judgedRate, highest), 2*time.Second, warm, hits.conns.Load(), open.Load())
 				warmShakes := hits.conns.Load()
+				dialled := 0 // judged windows that made a connection
 
 				for _, rate := range rates {
 					if rate > highest {
@@ -226,6 +236,9 @@ func TestUpstreamLoad(t *testing.T) {
 							if r.errs*1000 >= r.sent {
 								badWindows++
 							}
+							if rate <= judgedRate && hits.conns.Load() != before {
+								dialled++
+							}
 						}
 						if rate > judgedRate {
 							continue
@@ -249,10 +262,10 @@ func TestUpstreamLoad(t *testing.T) {
 						if p99 > delay+slack {
 							t.Errorf("%d/s, account %s: p99 %s, limit %s", rate, mark.name, p99, delay+slack)
 						}
-						// From the warm-up on, all the judged rates together may not dial
-						// more than one pool's worth: the pool is kept, not churned.
-						if fresh := hits.conns.Load() - warmShakes; fresh > poolSize {
-							t.Errorf("%d/s, account %s: %d handshakes since the warm-up, the pool holds %d", rate, mark.name, fresh, poolSize)
+						// The pool is kept, not churned.
+						if fresh := hits.conns.Load() - warmShakes; fresh > freshMost || dialled > dialledMost {
+							t.Errorf("%d/s, account %s: %d handshakes in %d windows since the warm-up, limit %d in %d",
+								rate, mark.name, fresh, dialled, freshMost, dialledMost)
 						}
 						// A server counts a connection the client gave up a moment later.
 						time.Sleep(100 * time.Millisecond)

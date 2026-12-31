@@ -893,8 +893,12 @@ func checkScripts(node, apply string, bad func(string, ...any)) {
 	// The dry run and the real run both wait for the dpkg lock, and the real run takes
 	// systemd-timesyncd out in the transaction that installs chrony (r5-1, r5-3, r5-8).
 	checkRollbackMode(apply, bad)
-	if strings.Count(apply, "DPkg::Lock::Timeout=300") < 2 {
+	// apt-get check waits for the lock too and must not stand in for either of the two.
+	if strings.Count(apply, "-o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=300") < 2 {
 		bad("apply.sh: the dry run and the real apt run must both wait for the dpkg lock (DPkg::Lock::Timeout=300)")
+	}
+	if strings.Count(apply, "install $NAMED \"$@\"") < 2 {
+		bad("apply.sh: the dry run and the real apt run must name the same package beside the files")
 	}
 	if !strings.Contains(apply, "set -- \"$@\" systemd-timesyncd-\n") {
 		bad("apply.sh: systemd-timesyncd must be removed inside the apt transaction that installs chrony")

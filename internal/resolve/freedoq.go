@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -41,13 +42,46 @@ const freeStreamWait = 100 * time.Millisecond
 // only when its reply is acknowledged, so the new credit reaches us about a round
 // trip after the reply, and a burst on a healthy server has to wait up to two round
 // trips. A fixed short wait refused such a burst on a far upstream. Half of what is
-// left of the deadline is the most, so no miss holds its place until the end.
+// left of the deadline is the most for this one connection, so no miss holds its
+// place until the end. The pool then tries the other connection, which waits the
+// same way, so a miss that finds both full has waited up to three quarters of what
+// it had.
 func streamWait(ctx context.Context, c *quic.Conn) time.Duration {
 	wait := freeStreamWait + 2*c.ConnectionStats().SmoothedRTT
 	if dl, ok := ctx.Deadline(); ok {
 		wait = min(wait, time.Until(dl)/2)
 	}
 	return wait
+}
+
+// openStream takes a stream of c for one query. The server's stream limit bounds the
+// slot as its own cap does (SC 5.2a): full says that the query got none for that
+// reason. Any other error is the connection's own.
+//
+// A miss waits in the server's line for streamWait. It does not hold its place in
+// the pool until its deadline and then count against the upstream.
+//
+// A health check first only looks: held on a full connection it would never try the
+// other one, which may be idle, and a healthy upstream would look dark (NL2-1). Once
+// every connection has been asked (inLine) it waits in the line of one of them for
+// all the time it has. quic-go serves that line first in, first out, so a check that
+// left it would start again behind every later miss, and a flood could keep it from
+// ever reaching a stream on a server that is still answering.
+func openStream(ctx context.Context, c *quic.Conn) (_ *quic.Stream, full bool, _ error) {
+	switch {
+	case !isCheck(ctx):
+		wctx, stop := context.WithTimeout(ctx, streamWait(ctx, c))
+		defer stop()
+		st, err := c.OpenStreamSync(wctx)
+		return st, err != nil && ctx.Err() == nil && wctx.Err() != nil, err
+	case !waitsInLine(ctx):
+		st, err := c.OpenStream()
+		var limit *quic.StreamLimitReachedError
+		return st, errors.As(err, &limit), err
+	default:
+		st, err := c.OpenStreamSync(ctx)
+		return st, err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded), err
+	}
 }
 
 // doqSlot is one QUIC connection with up to FreeStreamCap queries in flight on it,
@@ -105,21 +139,17 @@ func (s *doqSlot) exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error) 
 	if err != nil {
 		return nil, fmt.Errorf("resolve: free doq: %w", ErrBadQuery)
 	}
-	// The server's stream limit bounds the slot as its own cap does (SC 5.2a): a miss
-	// that gets no stream finds the slot full. It does not hold its place in the pool
-	// until its deadline and then count against the upstream. A health check is not
-	// turned away for that, and waits as long as its deadline allows.
-	wctx, stop := ctx, context.CancelFunc(func() {})
-	if !isCheck(ctx) {
-		wctx, stop = context.WithTimeout(ctx, streamWait(ctx, c))
+	st, full, err := openStream(ctx, c)
+	if full {
+		return nil, errSlotFull
 	}
-	st, err := c.OpenStreamSync(wctx)
-	stop()
 	if err != nil {
-		if ctx.Err() == nil && wctx.Err() != nil {
-			return nil, errSlotFull
+		err = fmt.Errorf("resolve: free doq: opening a stream: %w", err)
+		if ctx.Err() != nil {
+			return nil, err
 		}
-		return nil, fmt.Errorf("resolve: free doq: opening a stream: %w", err)
+		// The connection failed under the wait, and no byte of the query is out.
+		return nil, unsentError{err}
 	}
 	// An error below ends this stream only. The connection stays for the queries
 	// that are still answering on it; a connection that is really gone shows in its
@@ -159,6 +189,12 @@ func (s *doqSlot) exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, error) 
 	return resp, nil
 }
 
+func (s *doqSlot) up() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.conn != nil && s.conn.Context().Err() == nil
+}
+
 // connection returns the live connection, dialling one when there is none and the
 // last dial is at least gap old. Queries that arrive while a dial is out wait for
 // it; queries that find a failed dial inside the gap get errRedial at once. As for
@@ -180,9 +216,7 @@ func (s *doqSlot) connection(ctx context.Context) (*quic.Conn, error) {
 				s.mu.Unlock()
 				return nil, errRedial
 			}
-			d, started = &dialAttempt{done: make(chan struct{})}, true
-			s.dialing, s.lastDial = d, time.Now()
-			go s.dialOne(d)
+			d, started = s.startDial(), true
 		}
 		s.mu.Unlock()
 		select {
@@ -196,12 +230,28 @@ func (s *doqSlot) connection(ctx context.Context) (*quic.Conn, error) {
 	}
 }
 
-func (s *doqSlot) dialOne(d *dialAttempt) {
+// startDial needs s.mu, and no dial under way.
+func (s *doqSlot) startDial() *dialAttempt {
+	ctx, stop := context.WithTimeout(context.Background(), s.timeout)
+	d := &dialAttempt{done: make(chan struct{}), stop: stop}
+	s.dialing, s.lastDial = d, time.Now()
+	go s.dialOne(ctx, d)
+	return d
+}
+
+func (s *doqSlot) redial(*dns.Msg) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed && s.dialing == nil && (s.conn == nil || s.conn.Context().Err() != nil) && time.Since(s.lastDial) >= s.gap {
+		s.startDial()
+	}
+}
+
+func (s *doqSlot) dialOne(ctx context.Context, d *dialAttempt) {
+	defer d.stop()
 	if s.dialHook != nil {
 		s.dialHook()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
-	defer cancel()
 	c, err := quic.DialAddr(ctx, s.addr, s.tc, &quic.Config{MaxIdleTimeout: 30 * time.Second, KeepAlivePeriod: 10 * time.Second})
 
 	s.mu.Lock()
@@ -222,10 +272,11 @@ func (s *doqSlot) dialOne(d *dialAttempt) {
 func (s *doqSlot) Close() error {
 	s.mu.Lock()
 	s.closed = true
-	c := s.conn
+	c, d := s.conn, s.dialing
 	s.mu.Unlock()
 	if c != nil {
 		_ = c.CloseWithError(doqCodeNoError, "")
 	}
+	d.end()
 	return nil
 }

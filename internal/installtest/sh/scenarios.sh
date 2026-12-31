@@ -196,6 +196,10 @@ check_layout() {
 			grep -qx "$l" "/etc/systemd/system/ctrlz-$u.service" || fail "ctrlz-$u lacks $l"
 		done
 	done
+	# The two Unbounds hold queried names, so they are never swapped either.
+	for u in unbound unbound-free; do
+		grep -qx 'MemorySwapMax=0' "/etc/systemd/system/ctrlz-$u.service" || fail "ctrlz-$u lacks MemorySwapMax=0"
+	done
 
 	# Directories: owner, group, mode and setgid exactly as dirs.conf says.
 	while read -r p o g m; do
@@ -210,7 +214,7 @@ check_layout() {
 	[ -e /usr/local/bin/ctrlz-verify ] && fail 'ctrlz-verify is in the agent-reachable bin dir'
 
 	# Packages came from the bundle, with apt's sources off, and nothing else ran.
-	eq "$(grep -c 'install' /var/log/stub/apt.log)" "$(wc -l </var/log/stub/apt.log)" 'apt-get is only asked to install'
+	eq "$(grep -cvE 'install|^apt-get check ' /var/log/stub/apt.log)" 0 'apt-get is only asked to install, or to check'
 	grep -q 'Dir::Etc::sourcelist=/dev/null' /var/log/stub/apt.log || fail 'apt: sourcelist not disabled'
 	grep -q 'Dir::Etc::sourceparts=/dev/null' /var/log/stub/apt.log || fail 'apt: sourceparts not disabled'
 	# Real apt refuses --no-download together with local .deb files (p4n-W5c-r5-1).
@@ -708,8 +712,9 @@ sc_timesyncd() {
 	grep -q '^systemctl unmask unbound.service' /var/log/stub/calls.log || fail 'the masks were not undone'
 	grep -q 'no time daemon' /tmp/out && fail 'a message about a missing time daemon'
 
-	# The dpkg lock is held for a few seconds: apt waits for it, in the same run that
-	# removes timesyncd (a purge by hand did not wait, p4n-W5c-r5-3).
+	# The dpkg lock is held for a few seconds: the install waits for it (before it looks at dpkg's
+	# journal, and apt again in the run that removes timesyncd; a purge by hand did not wait,
+	# p4n-W5c-r5-3).
 	perl -e 'use Fcntl; open(F, ">>", "/var/lib/dpkg/lock-frontend") or die; my $l = pack("ssx4qqix4", F_WRLCK, 0, 0, 0, 0); fcntl(F, F_SETLK, $l) or die "lock: $!"; sleep 6' &
 	holder=$!
 	sleep 1
@@ -1165,7 +1170,7 @@ sc_locked_library() {
 		cat /tmp/out
 		fail 'the install passed on a host without the library, whose language locks an older common part'
 	fi
-	grep -q 'do not resolve; nothing was changed' /tmp/out || fail "no message: $(cat /tmp/out)"
+	grep -q 'do not resolve; no package was changed' /tmp/out || fail "no message: $(cat /tmp/out)"
 	grep -q '^ctrlz-install: apt: .*lang-embed .*lang-lib (= 2)' /tmp/out || fail "apt's reason is not named: $(cat /tmp/out)"
 	eq "$(dpkg-query -W -f='${db:Status-Status}' unbound 2>/dev/null)" '' 'unbound after the refusal'
 	eq "$(dpkg-query -W -f='${Version}' lang-lib)" 1 'the common part after the refusal'
@@ -1209,6 +1214,42 @@ sc_apt_partial() {
 		fail 'the repeated install'
 	}
 	eq "$(cat /etc/chrony/chrony.conf.ctrlz-orig)" 'pool ntp.example.invalid iburst' 'ctrlz-orig after the repeat'
+	echo "PASS $SCEN"
+}
+
+# broken_bundle: the bundle holds a newer library than the host, which a package of the host needs.
+broken_bundle() {
+	mkdeb resolver-lib 2 'Source: unbound'
+}
+
+# A host with a broken dependency that the bundle mends. apt refuses files alone on such a host, so
+# apply.sh names one package beside them. An interrupted dpkg is refused first, before any change.
+sc_apt_broken() {
+	setup_host
+	EXTRA_DEBS=broken_bundle mkhub 3
+	mkdeb resolver-lib 1
+	mkdeb hostpkg 1 'Depends: resolver-lib (>= 2)'
+	dpkg -i --force-depends /tmp/debs/resolver-lib_1_all.deb /tmp/debs/hostpkg_1_all.deb >/tmp/out 2>&1 || {
+		cat /tmp/out
+		fail 'the packages of the host did not install'
+	}
+	if /usr/bin/apt-get check >/tmp/out 2>&1; then fail 'the host has no broken dependency: the scenario shows nothing'; fi
+
+	: >/var/lib/dpkg/updates/0000
+	if run_install >/tmp/out 2>&1; then fail 'the install ran over an interrupted dpkg'; fi
+	grep -qx 'ctrlz-install:   sudo dpkg --configure -a' /tmp/out || fail "the command is not named: $(cat /tmp/out)"
+	[ ! -e /var/log/stub/apt.log ] || fail 'apt-get ran over an interrupted dpkg'
+	getent passwd ctrlz-agent >/dev/null && fail 'an account was added over an interrupted dpkg'
+	[ ! -e /etc/chrony/chrony.conf ] || fail 'the chrony.conf was written over an interrupted dpkg'
+	rm -f /var/lib/dpkg/updates/0000
+
+	run_install >/tmp/out 2>&1 || {
+		cat /tmp/out
+		fail 'the install on a host with a broken dependency that the bundle mends'
+	}
+	eq "$(dpkg-query -W -f='${Version}' resolver-lib)" 2 'the library after the install'
+	/usr/bin/apt-get check >/tmp/out 2>&1 || fail "the host is still broken: $(cat /tmp/out)"
+	grep -q ' install chrony=4.5-1ubuntu4 ' /var/log/stub/apt.log || fail 'no package was named beside the files'
 	echo "PASS $SCEN"
 }
 
@@ -1370,9 +1411,10 @@ sc_apply_debs() {
 	eq "$(ver unbound)" "$K" 'unbound after the put-back that followed a cut'
 	eq "$(st unbound)" installed 'state of unbound after the put-back that followed a cut'
 
-	# The same with packages that depend as the real ones do: unbound on its library at exactly its
-	# version. The cut leaves the library new and unbound to be installed again, so apt has a broken
-	# dependency beside the reinstall, and the version to go back to is the one dpkg records.
+	# The same with a broken dependency beside the reinstall. The dependency is built for this, the
+	# harder case: unbound on its library at exactly its version, which Ubuntu's unbound does not have
+	# (what can break so on a node is between packages of the closure). The cut leaves the library new
+	# and unbound to be installed again, and the version to go back to is the one dpkg records.
 	DK=1.19.2-1ubuntu3.6
 	DH=1.19.2-1ubuntu3.7
 	mkdepset() { # dir version [preinst]
@@ -1411,6 +1453,61 @@ sc_apply_debs() {
 	eq "$(state unbound)" 'install installed ok' 'state of unbound after the upgrade over a cut one'
 	eq "$(ver unbound)" "$DH" 'unbound after the upgrade over a cut one'
 	consistent 'after the upgrade over a cut one'
+
+	# The host's own apt took a revision newer than the kept set, and the upgrade over it is cut. The
+	# way back is then a downgrade of a package that must be installed again, which apt takes only with
+	# the pin of 1001.
+	DU=1.19.2-1ubuntu3.6.1
+	mkdepset /tmp/dhost "$DU"
+	dpkg -i "/tmp/dhost/debs/unbound_${DU}_all.deb" "/tmp/dhost/debs/libunbound8_${DU}_all.deb" >/tmp/dpkg.out 2>&1 || fail 'the host update of both packages'
+	PUTBACK=/tmp/dkept/debs
+	cut_upgrade /tmp/rec15
+	# Real apt refuses the same files without a pin, so the put-back below is decided by it.
+	if /usr/bin/apt-get -s -y --no-remove --no-install-recommends --allow-downgrades -o Dir::Etc::sourcelist=/dev/null \
+		-o Dir::Etc::sourceparts=/dev/null -o Dir::Etc::Preferences=/dev/null -o Dir::Etc::PreferencesParts=/dev/null \
+		install "unbound=$DK" "/tmp/dkept/debs/unbound_${DK}_all.deb" "/tmp/dkept/debs/libunbound8_${DK}_all.deb" >/tmp/dpkg.out 2>&1; then
+		fail 'apt takes the older set without a pin: this round shows nothing about the pin'
+	fi
+	grep -q 'needs to be reinstalled' /tmp/dpkg.out || fail "apt refused for another reason: $(cat /tmp/dpkg.out)"
+	# A fragment of the host pins what it holds above the put-back's pins. It is not read for that call.
+	mkdir -p /etc/apt/preferences.d
+	printf 'Package: unbound\nPin: version %s\nPin-Priority: 1002\n\nPackage: libunbound8\nPin: version %s\nPin-Priority: 1002\n' "$DU" "$DU" >/etc/apt/preferences.d/99-host
+	run rollback --stage /tmp/dkept --before /tmp/rec15 || fail "the put-back to a set older than the host: $(cat /tmp/out)"
+	rm -f /etc/apt/preferences.d/99-host
+	eq "$(state unbound)" 'install installed ok' 'state of unbound after the put-back to an older set'
+	eq "$(ver unbound)" "$DK" 'unbound after the put-back to an older set'
+	eq "$(ver libunbound8)" "$DK" 'libunbound8 after the put-back to an older set'
+	consistent 'after the put-back to an older set'
+
+	# The cut falls in a package of the closure, which the put-back does not own: dpkg holds it to be
+	# installed again at the version the kept set has, and apt accepts nothing until it has that file.
+	CK=1.19.2-1ubuntu3.8
+	CH=1.19.2-1ubuntu3.9
+	mkclosureset() { # dir unbound-version closure-version [preinst]
+		mkset "$1" "$2"
+		mkdeb ctrlz-closure "$3"
+		if [ -n "${4:-}" ]; then
+			printf '#!/bin/sh\n%s\n' "$4" >/tmp/debbuild/ctrlz-closure/DEBIAN/preinst
+			chmod 0755 /tmp/debbuild/ctrlz-closure/DEBIAN/preinst
+			dpkg-deb --root-owner-group --build /tmp/debbuild/ctrlz-closure "/tmp/debs/ctrlz-closure_$3_all.deb" >/dev/null || fail 'dpkg-deb of the closure package'
+		fi
+		mkdeb unbound "$2" "Depends: libunbound8 (= $2), ctrlz-closure"
+		cp /tmp/debs/*.deb "$1/debs/"
+	}
+	mkclosureset /tmp/ckept "$CK" 1
+	mkclosureset /tmp/ccut "$CH" 2 "$HANG"
+	PUTBACK=/tmp/ckept/debs
+	run unbound --stage /tmp/ckept --before /tmp/rec16 || fail "install of the set with a closure package: $(cat /tmp/out)"
+	rm -f /tmp/rec17
+	cut_run sh "$A" unbound --stage /tmp/ccut --before /tmp/rec17
+	[ "$(ver libunbound8)" = "$CH" ] || dpkg --unpack "/tmp/ccut/debs/libunbound8_${CH}_all.deb" >/tmp/dpkg.out 2>&1 || fail 'unpack of the new library'
+	eq "$(state ctrlz-closure)" 'install half-installed reinstreq' 'the closure package after the cut'
+	run rollback --stage /tmp/ckept --before /tmp/rec17 || fail "the put-back over a closure package to be installed again: $(cat /tmp/out)"
+	eq "$(state ctrlz-closure)" 'install installed ok' 'state of the closure package after the put-back'
+	eq "$(ver ctrlz-closure)" 1 'the closure package after the put-back'
+	eq "$(ver unbound)" "$CK" 'unbound after the put-back over the closure package'
+	eq "$(ver libunbound8)" "$CK" 'libunbound8 after the put-back over the closure package'
+	consistent 'after the put-back over the closure package'
 	[ ! -e /usr/sbin/policy-rc.d ] || fail 'policy-rc.d was left behind'
 	echo "PASS $SCEN"
 }
@@ -2360,6 +2457,21 @@ sc_os_deps() {
 	says 'bar'
 	no_commands 'files that break a package of the host'
 	unchanged 'files that break a package of the host' 13
+
+	# What is missing is a virtual name that only a package of the set provides.
+	d=$(os_dir 15)
+	osdeb "$d" foo 10 'Depends: ctrlz-virtual'
+	osdeb "$d" libprov 1 'Provides: ctrlz-virtual'
+	os_set 15
+	pkgs >/tmp/before
+	upgrade_os 15 12
+	says '/var/lib/ctrlz-upgrade/os/15/debs/libprov_1_all.deb'
+	unchanged 'a virtual name of the set' 13
+	run_printed
+	upgrade_os 15 0
+	at foo 10
+	at libprov 1
+	recorded 15
 	echo "PASS $SCEN"
 }
 
@@ -2733,6 +2845,7 @@ case $SCEN in
 happy) sc_happy ;;
 apt-purge) sc_apt_purge ;;
 apt-partial) sc_apt_partial ;;
+apt-broken) sc_apt_broken ;;
 apply-debs) sc_apply_debs ;;
 os-release) sc_os_release ;;
 wrong-root) sc_wrong_root ;;

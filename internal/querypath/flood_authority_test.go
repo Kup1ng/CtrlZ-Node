@@ -641,6 +641,8 @@ func startLabUpstreams(t *testing.T, cert tls.Certificate) {
 		return &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: alpn, MinVersion: tls.VersionTLS12}
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
 	doh, err := net.Listen("tcp", at(labDoHPort))
 	if err != nil {
 		t.Fatal(err)
@@ -652,7 +654,7 @@ func startLabUpstreams(t *testing.T, cert tls.Certificate) {
 			http.Error(w, "bad", http.StatusBadRequest)
 			return
 		}
-		out, err := labPool.answer(labDoHPort, r.RemoteAddr, req).Pack()
+		out, err := labPool.answer(r.Context(), labDoHPort, r.RemoteAddr, req).Pack()
 		if err != nil {
 			http.Error(w, "pack", http.StatusInternalServerError)
 			return
@@ -683,7 +685,7 @@ func startLabUpstreams(t *testing.T, cert tls.Certificate) {
 						return
 					}
 					go func() {
-						out := frameMsg(labPool.answer(labDoTPort, c, req))
+						out := frameMsg(labPool.answer(ctx, labDoTPort, c, req))
 						mu.Lock()
 						defer mu.Unlock()
 						_, _ = c.Write(out)
@@ -697,8 +699,7 @@ func startLabUpstreams(t *testing.T, cert tls.Certificate) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(func() { cancel(); _ = doq.Close() })
+	t.Cleanup(func() { _ = doq.Close() })
 	go func() {
 		for {
 			c, err := doq.Accept(ctx)
@@ -716,7 +717,7 @@ func startLabUpstreams(t *testing.T, cert tls.Certificate) {
 						if err != nil {
 							return
 						}
-						_, _ = st.Write(frameMsg(labPool.answer(labDoQPort, c, req)))
+						_, _ = st.Write(frameMsg(labPool.answer(ctx, labDoQPort, c, req)))
 						_ = st.Close()
 					}()
 				}

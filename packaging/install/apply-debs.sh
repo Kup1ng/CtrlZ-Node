@@ -14,7 +14,10 @@
 # record and so puts nothing back. A package at any other version is not the run's work (the host's
 # own apt brought it to a newer revision while this run waited for the dpkg lock) and is never taken
 # down to the kept set. The command may add lines for what earlier runs of an unfinished upgrade
-# handed to apt, and any of a package's versions then counts.
+# handed to apt, and any of a package's versions then counts. A package of the set that `rollback`
+# does not own (the closure) is handed over only when dpkg holds it half written or to be installed
+# again at exactly the version of the file: apt accepts nothing until it has that file, and writing
+# the same version again moves nothing.
 #
 # DIR is a root-owned copy of the bundle whose every file matched the signed manifest. The script is
 # in the bundle, so it is itself under the signature, as apply.sh is for the node bundle.
@@ -293,6 +296,26 @@ set_entry() {
 	return 1
 }
 
+# provider NAME OP WANT prints "package version path" of the first file of the set that provides the
+# virtual package NAME and meets the need: a need with a version is met only by a Provides with one.
+provider() {
+	while read -r pp pv pf; do
+		provides=$(dpkg-deb --field "$pf" Provides) || die 'a package of the bundle cannot be read'
+		[ -n "$provides" ] || continue
+		# "a, b (= 1)": one entry a line, so that read splits it into name, relation and version.
+		while read -r name _ version; do
+			[ "${name%%:*}" = "$1" ] || continue
+			version=${version%)}
+			[ -z "$3" ] || { [ -n "$version" ] && dpkg --compare-versions "$version" "$2" "$3"; } || continue
+			printf '%s %s %s\n' "$pp" "$pv" "$pf"
+			return 0
+		done <<EOF
+$(printf '%s\n' "$provides" | tr ',' '\n')
+EOF
+	done <"$SET"
+	return 1
+}
+
 # pkg_want PKG prints dpkg's selection word for PKG (install, hold, deinstall, purge).
 pkg_want() {
 	dpkg-query -W -f='${db:Status-Want}' "$1" 2>/dev/null || true
@@ -502,6 +525,17 @@ classify_unmet() {
 					# Only a file that meets the need and is no step back.
 					{ [ -n "$want" ] && ! dpkg --compare-versions "$ev" "$op" "$want"; } ||
 						{ [ -n "$hv" ] && ! dpkg --compare-versions "$ev" gt "$hv"; } || fits=${entry#* }
+				elif [ -z "$fits" ] && entry=$(provider "$d" "$op" "$want"); then
+					# A virtual name: the package of the set that provides it is what has to go in.
+					pp=${entry%% *}
+					entry=${entry#* }
+					ev=${entry%% *}
+					iv=$(installed_version "$pp")
+					if [ "$(pkg_want "$pp")" = hold ]; then
+						holds="$holds $pp"
+					elif [ -z "$iv" ] || dpkg --compare-versions "$ev" gt "$iv"; then
+						fits=${entry#* }
+					fi
 				fi
 			done
 			if [ -n "$fits" ]; then
@@ -543,9 +577,10 @@ classify_unmet() {
 				exit "$EXIT_MISSING"
 			fi
 			say 'upgrade os installs no new package. The set holds what is missing; to install it from the set:'
-			# apt, not dpkg: the host is whole, so apt orders what it has just accepted, and --no-remove
-			# keeps it from taking anything away if the host has changed since.
-			fix "NEEDRESTART_MODE=l apt-get -y --no-remove --no-install-recommends $APT_OPTS -o Dpkg::Options::=--force-confold${AGAIN:+ $AGAIN} install${NAMED:+ $NAMED} $*$extra"
+			# apt, not dpkg: the host is whole (checked above, so the files alone are enough), so apt
+			# orders what it has just accepted, and --no-remove keeps it from taking anything away if
+			# the host has changed since.
+			fix "NEEDRESTART_MODE=l apt-get -y --no-remove --no-install-recommends $APT_OPTS -o Dpkg::Options::=--force-confold install $*$extra"
 			exit "$EXIT_MISSING"
 		fi
 		unmet_deps
@@ -797,6 +832,13 @@ if [ "$MODE" = os ]; then
 	fi
 fi
 
+# Asked before the host is judged, not after: apt-get check takes the package lock and can wait 300 s
+# for it, and whatever another apt did meanwhile must be what the loop below reads.
+UNMET=
+if [ "$MODE" != os ] || [ -n "$REPAIR" ]; then
+	host_consistent 2>/dev/null || UNMET=yes
+fi
+
 HELD=
 NEWER=
 # FIRST is "package=version" of the first file that goes to apt.
@@ -805,16 +847,22 @@ while read -r p v f; do
 	iv=$(installed_version "$p")
 	case $MODE in
 	rollback)
-		is_owned "$p" || continue
-		[ "$iv" != "$v" ] || continue
-		if [ -n "$BEFORE" ] && [ -f "$BEFORE" ]; then
-			# Left alone by the failed run.
-			changed_by_run "$p" || continue
-			if ! was_handed "$p" "${iv:--}"; then
-				# Not at the version the run handed to apt: the host's own version stays, newer or
-				# not, unless dpkg holds the package half installed (a failed postinst leaves it
-				# unpacked or half-configured, and then it has no installed version to compare).
-				case $(pkg_state "$p") in installed | not-installed | config-files | '') continue ;; esac
+		if ! is_owned "$p"; then
+			# The closure moves no version. But one the cut run left to be installed again is a
+			# package apt must be given the file of, or it refuses the whole call.
+			case $(dpkg-query -W -f='${db:Status-Eflag}' "$p" 2>/dev/null) in reinstreq) ;; *) continue ;; esac
+			[ "$(held_version "$p")" = "$v" ] || continue
+		else
+			[ "$iv" != "$v" ] || continue
+			if [ -n "$BEFORE" ] && [ -f "$BEFORE" ]; then
+				# Left alone by the failed run.
+				changed_by_run "$p" || continue
+				if ! was_handed "$p" "${iv:--}"; then
+					# Not at the version the run handed to apt: the host's own version stays, newer
+					# or not, unless dpkg holds the package half installed (a failed postinst leaves
+					# it unpacked or half-configured, and then it has no installed version to compare).
+					case $(pkg_state "$p") in installed | not-installed | config-files | '') continue ;; esac
+				fi
 			fi
 		fi
 		HANDED="$HANDED $p "
@@ -855,6 +903,32 @@ while read -r p v f; do
 	FIRST=${FIRST:-"$p=$v"}
 done <"$SET"
 
+# handed_states: what dpkg holds of each package `rollback` hands to apt, as it was judged.
+handed_states() {
+	for hp in $HANDED; do
+		dpkg-query -W -f='${Package} ${db:Status-Status} ${db:Status-Eflag} ${Version}\n' "$hp" 2>/dev/null || true
+	done
+}
+JUDGED=$(handed_states)
+
+# left_to_reinstall names the packages that must be installed again and were not handed to apt.
+left_to_reinstall() {
+	dpkg-query -W -f='${db:Status-Eflag} ${Package}\n' 2>/dev/null | while read -r le lp; do
+		[ "$le" = reinstreq ] || continue
+		case $HANDED in *" $lp "*) ;; *) printf ' %s' "$lp" ;; esac
+	done
+}
+
+# forward_way: the put-back moves no version of the closure, so what it cannot write again from the
+# kept set, or cannot fit to it, is mended only by going forward: the next `unbound` run hands apt
+# the whole newer set.
+forward_way() {
+	left=$(left_to_reinstall)
+	[ -z "$left" ] || say "the kept set cannot write these again:$left"
+	say 'the put-back could not mend the host. Going forward may: finish dpkg with the command below, then run sudo ctrlz-node upgrade unbound N (N: the set that was not finished, or a newer one)'
+	fix 'dpkg --configure -a'
+}
+
 # A newer package on the host is not a failure: it is the host's own update, and it stays.
 [ -z "$NEWER" ] || printf 'ctrlz-install: this host is newer than the set in these packages, and they stay as they are:%s\n' "$NEWER" || true
 # A held package is one: to report success while its update is left out would be false, and apt
@@ -878,6 +952,7 @@ if [ ! -s "$TODO" ]; then
 		fi
 		host_consistent || die "apt finds broken dependencies on this host: the set is not recorded as installed. Repair them, with a set that holds the packages or from Ubuntu's archive, then run the upgrade again"
 	fi
+	[ "$MODE" != rollback ] || [ -z "$(left_to_reinstall)" ] || forward_way
 	printf 'ctrlz-install: nothing to install\n' || true
 	if [ "$MODE" = os ] && [ -e /var/run/reboot-required ]; then
 		printf 'ctrlz-install: reboot_required\n' || true
@@ -903,9 +978,7 @@ fi
 # the files mend all of it. The name is the first file's own package at its version, so it asks for
 # nothing more. A whole host gets the files alone, and `os` without --repair mends nothing.
 NAMED=
-if [ "$MODE" != os ] || [ -n "$REPAIR" ]; then
-	host_consistent 2>/dev/null || NAMED=$FIRST
-fi
+[ -z "$UNMET" ] || NAMED=$FIRST
 sim=$(dry_run "$@") || {
 	# Without apt's reason the operator cannot tell what is missing.
 	printf '%s\n' "$sim" | apt_says
@@ -917,6 +990,7 @@ sim=$(dry_run "$@") || {
 		host_consistent || die "this host had broken dependencies before this run, and this set does not repair them; $NOTHING"
 		classify_unmet "$@"
 	fi
+	[ "$MODE" != rollback ] || forward_way
 	die "the packages of the bundle do not resolve; $NOTHING"
 }
 removed=$(removals)
@@ -924,6 +998,8 @@ if [ -n "$removed" ]; then
 	# shellcheck disable=SC2086
 	say 'apt would remove:' $removed
 	[ -z "$REPAIRED" ] || ! unfinished || cannot_finish "$EXIT_INTERRUPTED"
+	# A broken pair of the closure can make apt answer with a removal instead of an error.
+	[ "$MODE" != rollback ] || forward_way
 	die "the packages of the bundle would remove other packages; $NOTHING"
 fi
 
@@ -933,6 +1009,13 @@ if [ "$MODE" = unbound ] && [ -n "$BEFORE" ]; then
 	rm -f "$BEFORE"
 	cp "$TARGETS" "$BEFORE.new"
 	mv -f "$BEFORE.new" "$BEFORE"
+fi
+
+# The dry run takes no lock and the real run may wait for one: an apt run by hand can have moved a
+# package since it was judged, and the pins and --allow-downgrades would take that back.
+if [ "$MODE" = rollback ]; then
+	wait_dpkg_lock
+	[ "$(handed_states)" = "$JUDGED" ] || die 'another apt or dpkg run changed the host while the put-back was prepared: nothing was put back'
 fi
 
 [ "$MODE" = os ] || hold_services
@@ -959,6 +1042,7 @@ else
 	[ "$rc" = 0 ] || {
 		keep_log
 		show_apt
+		[ "$MODE" != rollback ] || forward_way
 		die 'the packages of the bundle did not install'
 	}
 fi
@@ -972,7 +1056,12 @@ while read -r p v f; do
 	esac
 	iv=$(installed_version "$p")
 	case $MODE in
-	rollback) [ "$iv" = "$v" ] || die "$p is $iv after the rollback, expected $v" ;;
+	rollback)
+		[ "$iv" = "$v" ] || {
+			forward_way
+			die "$p is $iv after the rollback, expected $v"
+		}
+		;;
 	*) [ -n "$iv" ] && dpkg --compare-versions "$iv" ge "$v" || die "$p is not at the version of the bundle after the install" ;;
 	esac
 done <"$SET"
