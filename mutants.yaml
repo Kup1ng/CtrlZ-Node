@@ -1,0 +1,3538 @@
+# Mutants of the Node: small edits of the source that break what a rule protects, and the
+# tests that must fail under each. A test that has never been seen failing proves nothing.
+#
+#   go run ./tools/mutants              apply each in a scratch copy and run its tests (CI)
+#   go run ./tools/mutants -only id     one of them
+#   go test ./internal/mutant           the registry itself: every edit still applies once,
+#                                       every test exists, every rule has a mutant
+#
+# Entry: id, rule (one of the rules below), why, edits (file, old, new; old occurs exactly
+# once in the file at its turn), must_fail (package and top-level tests). `linux: true`
+# marks tests that skip on other systems; the runner leaves those out there and says so.
+# The form is that of mutants.yaml of CtrlZ-Panel. Mutants of shared/ are registered in
+# the Panel, whose copy is canonical.
+#
+# The list is ordered by what a user would feel first.
+
+rules:
+  - {id: a1, from: "p5-analytics 11.2 A1, the analytics level of a query"}
+  - {id: N5, from: "p4-nodes 11.2 N5 and 7.5, step-1 limits, listeners and the firewall table"}
+  - {id: N6, from: "p4-nodes 11.2 N6, upstreams are built in one place"}
+  - {id: N7, from: "p4-nodes 11.2 N7 and SC 5.2a, no trace of names, addresses or secrets"}
+  - {id: N10, from: "p4-nodes 11.2 N10, the node glue between the cache and Post"}
+  - {id: N11, from: "p4-nodes 11.2 N11 and 7.1, who may use the agent socket and what the agent may do"}
+  - {id: N14, from: "p4-nodes 11.2 N14, the cost of a message before the limits and of a reply"}
+  - {id: pair-id, from: "SC 8a.2 step 2, which pair an Endpoint belongs to"}
+  - {id: cut, from: "p4-nodes 7.6a, an Endpoint with no usable policy gets no unfiltered answer"}
+  - {id: claims, from: "p4-nodes 11.5 and T-355, a deleted claim and a spoofed source identify nobody"}
+  - {id: state, from: "p4-nodes 7.2, the state and the config on disk survive damage"}
+  - {id: failover, from: "SC 8a.4 and 8a.5, the push, its version floor and the panel going away"}
+  - {id: refused, from: "p4-nodes 7.2a, refused blobs and the blob window"}
+  - {id: peer, from: "p4-nodes 4.5, the peer channel"}
+  - {id: free, from: "SC 5.2a and 5.2b, the free path"}
+  - {id: gate, from: "SC 5.2 step 8 and SC 11, the Sanity Gate"}
+  - {id: cookie, from: "p4-nodes 7.5, DNS cookies"}
+  - {id: offline, from: "p4-nodes 11.3 and T-035, the query path without the panel"}
+  - {id: T-359, from: "p4-nodes 11.5 and T-359, the agent fetches only from the hub"}
+  - {id: debs, from: "p6-ops 7.3, the installers of Ubuntu packages on a host a cut run or its own apt left"}
+  - {id: xray, from: "p4b-proxy 7.5 to 7.7 and 15.6, the supervisor of the outbounds, its files and its gates"}
+  - {id: proxy, from: "p4b-proxy 5.1 to 5.6, 15.2 and 15.3, the proxy process, its link and the rules around Xray"}
+  - {id: blockpage, from: "p4b-proxy 10, 15.1 and 15.11, the block process, the agent's part of it and their two sockets"}
+  - {id: grants, from: "p4b-proxy 4.1 to 4.6, 15.1 and 15.11 to 15.13, the Grant table and the table of open connections"}
+
+mutants:
+  # --- analytics levels: what is recorded about a tenant's queries ---
+  - id: a1-client-override-ignored
+    rule: a1
+    why: A query is recorded at its Endpoint's level whatever its client's override says (P5 11.2 A1 'the override ignored').
+    edits:
+      - file: internal/dns/recorder.go
+        old: 'if l, ok := st.clientLevels[client]; ok {'
+        new: 'if l, ok := st.clientLevels[client]; ok && l == commonv1.AnalyticsLevel_ANALYTICS_LEVEL_UNSPECIFIED {'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestRecorderLevelsAndOutcomes, TestAnUnknownAnalyticsLevelRecordsNothing]
+
+  - id: a1-levels-read-from-compiled-stacks
+    rule: a1
+    why: The override of a client with no stack is dropped, as it would be if levels were read from the compiled view (P5 4.2, 11.2 A1).
+    edits:
+      - file: internal/dns/recorder.go
+        old: 'if !c.GetHasAnalyticsOverride() || len(c.GetClientHash()) != 16 {'
+        new: 'if !c.GetHasAnalyticsOverride() || len(c.GetClientHash()) != 16 || c.GetStack() == nil {'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestRecorderLevelsAndOutcomes]
+
+  - id: a1-do-not-log-read-after-the-counter
+    rule: a1
+    why: A query that matched a Do Not Log rule is counted before the flag is read (P5 3.1, 11.2 A1 'the flag read after the counter').
+    edits:
+      - file: internal/telemetry/telemetry.go
+        old: "if e.Flags&sharedpolicy.FlagDoNotLog != 0 {\n\t\treturn\n\t}\n\tif e.Action"
+        new: "if e.Action"
+      - file: internal/telemetry/telemetry.go
+        old: "s.mu.Unlock()\n\tif !admitted {"
+        new: "s.mu.Unlock()\n\tif !admitted || e.Flags&sharedpolicy.FlagDoNotLog != 0 {"
+    must_fail:
+      - pkg: ./internal/telemetry
+        tests: [TestLevelsWriteWhatTheContractSays]
+
+  # --- which pair an Endpoint belongs to (SC 8a.2 step 2) ---
+  - id: pairid-only-an-empty-id-is-the-global-pair
+    rule: pair-id
+    why: The 16 zero bytes the Panel writes for every Endpoint name no pair, so no Redirect to a location works and no Grant reaches the peer.
+    edits:
+      - file: internal/pairid/pairid.go
+        old: "\treturn global\n}"
+        new: "\tif len(pairID) != 0 {\n\t\treturn nil\n\t}\n\treturn global\n}"
+    must_fail:
+      - pkg: ./internal/pairid
+        tests: [TestOfReadsAPairIDAsStep2Says]
+      - pkg: ./internal/dns
+        tests: [TestAZeroPairIDRedirectsToALocationAndReachesThePeer]
+      - pkg: ./internal/peer
+        tests: [TestViewPairs]
+
+  - id: pairid-a-named-pair-read-as-the-global-pair
+    rule: pair-id
+    why: An Endpoint of another pair counts as one of this pair, so its Grant is placed on a node that does not serve it.
+    edits:
+      - file: internal/pairid/pairid.go
+        old: 'if len(pairID) != 0 && bytes.Equal(p.GetPairId(), pairID) {'
+        new: 'if len(pairID) == 0 && bytes.Equal(p.GetPairId(), pairID) {'
+    must_fail:
+      - pkg: ./internal/pairid
+        tests: [TestOfReadsAPairIDAsStep2Says]
+      - pkg: ./internal/dns
+        tests: [TestAnEndpointOfAnotherPairIsStillRefusedByThePeer]
+      - pkg: ./internal/peer
+        tests: [TestViewPairs, TestReceiverRefusesAnEndpointOfAnotherPair, TestEndpointOfAnotherPairIsNotForwarded]
+
+  - id: pairid-a-pair-with-no-fallback-is-no-pair
+    rule: pair-id
+    why: The Endpoint of a pair with no fallback is moved to the global pair, whose nodes then take its Grants.
+    edits:
+      - file: internal/pairid/pairid.go
+        old: 'if len(pairID) != 0 && bytes.Equal(p.GetPairId(), pairID) {'
+        new: 'if len(pairID) != 0 && len(p.GetFallback()) != 0 && bytes.Equal(p.GetPairId(), pairID) {'
+    must_fail:
+      - pkg: ./internal/pairid
+        tests: [TestOfReadsAPairIDAsStep2Says]
+      - pkg: ./internal/dns
+        tests: [TestAnEndpointOfAnotherPairIsStillRefusedByThePeer]
+      - pkg: ./internal/peer
+        tests: [TestViewPairs]
+
+  - id: pairid-a-pair-invented-without-a-global-one
+    rule: pair-id
+    why: A table with no global pair still gives every Endpoint some pair, so Grants travel between nodes nothing made a pair for it.
+    edits:
+      - file: internal/pairid/pairid.go
+        old: 'var global *policyv1.Pair'
+        new: "var global *policyv1.Pair\n\tif all := pt.GetPairs(); len(all) != 0 {\n\t\tglobal = all[len(all)-1]\n\t}"
+    must_fail:
+      - pkg: ./internal/pairid
+        tests: [TestOfReadsAPairIDAsStep2Says]
+      - pkg: ./internal/peer
+        tests: [TestViewPairs]
+
+  - id: pairid-compile-takes-only-the-named-pair
+    rule: pair-id
+    why: dns compiles an Endpoint with the Panel's zeros with no location, so a Redirect to one answers the true address.
+    edits:
+      - file: internal/dns/serving.go
+        old: 'if p := pairid.Of(s.img.PairTable(), e.Record.PairId); p != nil {'
+        new: 'if p := pairid.Of(s.img.PairTable(), e.Record.PairId); p != nil && (len(e.Record.PairId) == 0 || string(p.PairId) == string(e.Record.PairId)) {'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAZeroPairIDRedirectsToALocationAndReachesThePeer]
+
+  - id: pairid-answer-takes-only-the-named-pair
+    rule: pair-id
+    why: An answer for an Endpoint with the Panel's zeros never names the pair peer, so its clients have one proxy and no failover.
+    edits:
+      - file: internal/dns/grants.go
+        old: "p := pairid.Of(sv.img.PairTable(), rec.PairId)\n\tif p == nil ||"
+        new: "p := pairid.Of(sv.img.PairTable(), rec.PairId)\n\tif p == nil || len(rec.PairId) != 0 && string(p.PairId) != string(rec.PairId) ||"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAZeroPairIDRedirectsToALocationAndReachesThePeer]
+
+  - id: pairid-judge-takes-only-the-named-pair
+    rule: pair-id
+    why: The next pass ends the copy a node holds for its peer, for every Endpoint with the Panel's zeros.
+    edits:
+      - file: internal/dns/grants.go
+        old: 'if p := pairid.Of(pt, rec.PairId); p != nil && len(p.Primary) == 16'
+        new: 'if p := pairid.Of(pt, rec.PairId); p != nil && (len(rec.PairId) == 0 || string(p.PairId) == string(rec.PairId)) && len(p.Primary) == 16'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAZeroPairIDRedirectsToALocationAndReachesThePeer]
+
+  - id: pairid-forward-takes-only-the-named-pair
+    rule: pair-id
+    why: The peer refuses every forwarded Grant of an Endpoint with the Panel's zeros, so a client that reaches the peer is closed out.
+    edits:
+      - file: internal/dns/grantfwd.go
+        old: "p := pairid.Of(pt, rec.PairId)\n\tif p == nil ||"
+        new: "p := pairid.Of(pt, rec.PairId)\n\tif p == nil || len(rec.PairId) != 0 && string(p.PairId) != string(rec.PairId) ||"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAZeroPairIDRedirectsToALocationAndReachesThePeer]
+
+  - id: pairid-peer-takes-only-the-named-pair
+    rule: pair-id
+    why: The peer part refuses to carry the Grant of an Endpoint with the Panel's zeros, on the sending and the receiving side.
+    edits:
+      - file: internal/peer/view.go
+        old: 'if p == nil || len(p.Primary) != 16'
+        new: 'if p == nil || len(pairID) != 0 && string(p.PairId) != string(pairID) || len(p.Primary) != 16'
+    must_fail:
+      - pkg: ./internal/peer
+        tests: [TestViewPairs, TestForwardRoundTripAccepted]
+
+  # --- an answer a tenant's policy does not allow ---
+  - id: cut-degraded-endpoint-answered-without-filters
+    rule: cut
+    why: An Endpoint whose profile cannot be used is answered by the path with no profile, so what it blocks resolves.
+    edits:
+      - file: internal/dns/handler.go
+        old: 'soft := id.st.rec.AdminState == commonv1.AdminState_ADMIN_STATE_SOFT_DISABLED'
+        new: 'soft := id.st.rec.AdminState == commonv1.AdminState_ADMIN_STATE_SOFT_DISABLED || id.st.degraded'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestDegradedEndpointIsCut, TestACutEndpointIsServfailOnEveryTransportAndType]
+
+  - id: claims-deleted-claim-still-identifies
+    rule: claims
+    why: The prefix table of the old image is handed to the new one, so a source whose claim was deleted still gets the tenant's policy.
+    edits:
+      - file: internal/dns/serving.go
+        old: 's.cuts = old.cuts'
+        new: 's.cuts, s.prefixes = old.cuts, old.prefixes'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestADeletedClaimStopsIdentifying]
+
+  - id: claims-image-keeps-a-deleted-claim
+    rule: claims
+    linux: true
+    why: The image the agent builds still lists a claim the panel deleted, so its old source goes on getting that tenant's policy (p4-nodes 11.5 'the image keeps the claim').
+    edits:
+      - file: internal/store/apply/apply.go
+        old: 'imgName, err = image.Build(a.cfg.Root.W, a.cfg.Root.Path(store.DirImage), inputOf(work, tagOf(stateBytes)))'
+        new: "in := inputOf(work, tagOf(stateBytes))\n\t\tall := map[[16]byte]*policyv1.ClaimRecord{}\n\t\tmaps.Copy(all, a.cur.Q.Claims)\n\t\tmaps.Copy(all, work.Q.Claims)\n\t\tin.Claims = all\n\t\timgName, err = image.Build(a.cfg.Root.W, a.cfg.Root.Path(store.DirImage), in)"
+    must_fail:
+      - pkg: ./internal/querypath
+        tests: [TestDeletedClaimIsNotServedAsItsTenant]
+
+  - id: claims-spoofed-udp-uses-a-claim
+    rule: claims
+    why: A UDP query with no valid cookie is answered on a claim nobody validated lately, so a spoofed source gets the tenant's answers.
+    edits:
+      - file: internal/dns/handler.go
+        old: 'if req.Transport == listen.UDP && !req.Validated {'
+        new: 'if req.Transport == listen.UDP && !req.Validated && req.Free {'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestUnvalidatedUDPOfAStaleClaimGetsTC]
+
+  - id: offline-expiry-ignores-the-clock
+    rule: offline
+    why: A query is judged at time zero, so an expired rule and a lapsed Disable stay in force for as long as the panel is away.
+    edits:
+      - file: internal/dns/handler.go
+        old: 'Name: qn, QType: qtype, Now: now.Unix(), Src: req.Source.Addr().Unmap(),'
+        new: 'Name: qn, QType: qtype, Now: 0, Src: req.Source.Addr().Unmap(),'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestExpiryAndDisableLapseOnTheNodeClockOnEveryTransport]
+
+  # --- names, addresses and keys in logs, files and command lines ---
+  - id: n7-dns-logs-the-query-name
+    rule: N7
+    why: The DNS process writes every queried name to its log.
+    edits:
+      - file: internal/dns/handler.go
+        old: "\t\"errors\"\n\t\"net/netip\""
+        new: "\t\"errors\"\n\t\"log/slog\"\n\t\"net/netip\""
+      - file: internal/dns/handler.go
+        old: "\tif opt := q.IsEdns0(); opt != nil {\n\t\tin.DO = opt.Do()"
+        new: "\tslog.Debug(\"query\", \"name\", qn.String())\n\tif opt := q.IsEdns0(); opt != nil {\n\t\tin.DO = opt.Do()"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestN7NoTraceOfCanariesOnEveryTransport]
+
+  - id: n7-agent-logs-the-node-config
+    rule: N7
+    linux: true
+    why: A NodeConfig that does not validate is printed whole, with the key an old hub puts in it.
+    edits:
+      - file: internal/agent/hub.go
+        old: "\t\"errors\"\n\t\"slices\""
+        new: "\t\"errors\"\n\t\"fmt\"\n\t\"slices\""
+      - file: internal/agent/hub.go
+        old: 'a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: "a NodeConfig did not validate"})'
+        new: 'a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: fmt.Sprintf("a NodeConfig did not validate: %+v", c)})'
+    must_fail:
+      - pkg: ./internal/agent
+        tests: [TestN7AgentErrorPathsLeaveNoCanary]
+
+  - id: n7-unbound-names-can-be-swapped
+    rule: N7
+    why: The two Unbounds hold queried names, those of unidentified sources included, and nothing asks that their memory stays off the disk.
+    edits:
+      - file: internal/pkgcheck/pkgcheck.go
+        old: '"ctrlz-unbound", "ctrlz-unbound-free", "ctrlz-xrayctl"'
+        new: '"ctrlz-xrayctl"'
+    must_fail:
+      - pkg: ./internal/pkgcheck
+        tests: [TestNoSwapAndNoSharedMemoryIsChecked]
+
+  - id: n7-install-takes-the-token-as-an-argument
+    rule: N7
+    why: node.sh takes the enrolment token on its command line, where every user of the host can read it.
+    edits:
+      - file: packaging/install/node.sh
+        old: "\t--token-stdin)"
+        new: "\t--token=*) TOKEN=${1#--token=} ;;\n\t--token-stdin)"
+    must_fail:
+      - pkg: ./internal/pkgcheck
+        tests: [TestRealPackagingIsClean]
+
+  - id: n7-install-puts-the-token-in-curls-arguments
+    rule: N7
+    why: node.sh hands the enrolment token to curl as an argument, where every user of the host can read it.
+    edits:
+      - file: packaging/install/node.sh
+        old: '-H "@$TOK/token.hdr"'
+        new: '-H "X-Enrol: $TOKEN"'
+    must_fail:
+      - pkg: ./internal/pkgcheck
+        tests: [TestRealPackagingIsClean]
+
+  # --- the installers of packages ---
+  - id: debs-put-back-hands-only-the-owned-packages
+    rule: debs
+    why: A package of the closure that a cut left to be installed again is not handed to apt, which then refuses the whole put-back and the resolver stays broken.
+    edits:
+      - file: packaging/install/apply-debs.sh
+        old: "case $(dpkg-query -W -f='${db:Status-Eflag}' \"$p\" 2>/dev/null) in reinstreq) ;; *) continue ;; esac"
+        new: 'continue'
+    must_fail:
+      - pkg: ./internal/installtest
+        tests: [TestApplyDebsAfterACutOverStandInTools]
+
+  - id: debs-put-back-reads-the-hosts-pins
+    rule: debs
+    why: A pin of the host outranks the put-back's, and apt then finds no file for the package it must install again.
+    edits:
+      - file: packaging/install/apply-debs.sh
+        old: ' -o Dir::Etc::PreferencesParts=/dev/null"'
+        new: '"'
+    must_fail:
+      - pkg: ./internal/installtest
+        tests: [TestApplyDebsAfterACutOverStandInTools]
+
+  - id: debs-node-install-over-an-interrupted-dpkg
+    rule: debs
+    why: The node install adds accounts and masks units before apt stops on the journal of a killed dpkg.
+    edits:
+      - file: packaging/install/apply.sh
+        old: "\nrefuse_interrupted_dpkg\n"
+        new: "\n"
+    must_fail:
+      - pkg: ./internal/installtest
+        tests: [TestApplyShBeforeAptOverStandInTools]
+
+  # --- who may command the node ---
+  - id: n11-agent-socket-takes-any-user
+    rule: N11
+    why: The peer check of the node's sockets accepts whatever uid the kernel reports.
+    edits:
+      - file: internal/agent/sock/peers.go
+        old: 'if _, ok := allowed[uid]; !ok {'
+        new: 'if _, ok := allowed[uid]; !ok && false {'
+    must_fail:
+      - pkg: ./internal/agent/sock
+        tests: [TestPeerChecks]
+
+  - id: n11-polkit-grants-every-unit
+    rule: N11
+    why: The agent may start and stop any unit of the host, not only the node's own.
+    edits:
+      - file: packaging/polkit/50-ctrlz-agent.rules
+        old: "units.indexOf(action.lookup(\"unit\")) >= 0 &&\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/pkgcheck
+        tests: [TestRealPackagingIsClean]
+
+  - id: t-359-agent-accepts-a-url
+    rule: T-359
+    why: A bundle reference that is a URL or an absolute path is passed on instead of being refused.
+    edits:
+      - file: internal/agent/bundledl/bundledl.go
+        old: 'if strings.Contains(ref, ":") || strings.HasPrefix(ref, "/") || strings.HasPrefix(ref, `\`) {'
+        new: 'if strings.HasPrefix(ref, `\`) {'
+    must_fail:
+      - pkg: ./internal/agent/bundledl
+        tests: [TestRefusesAnythingOutsideTheHub]
+
+  # --- the state and the config on disk ---
+  - id: state-damaged-config-kept-as-previous
+    rule: state
+    why: A damaged current config is copied over the previous one, so both generations are lost and the node falls to Plain only.
+    edits:
+      - file: internal/store/nodecfg/nodecfg.go
+        old: 'if _, derr := decode(old); derr == nil {'
+        new: 'if _, derr := decode(old); derr == nil || derr != nil {'
+    must_fail:
+      - pkg: ./internal/store/nodecfg
+        tests: [TestACorruptCurrentIsNotPromotedToPrevious]
+
+  - id: state-exit-credentials-reach-the-disk
+    rule: state
+    why: The Xray fragments, which hold the credentials of the exits, are written into config/ and handed to dns.
+    edits:
+      - file: internal/store/nodecfg/nodecfg.go
+        old: 'x.FragmentJson = nil'
+        new: '_ = x'
+    must_fail:
+      - pkg: ./internal/store/nodecfg
+        tests: [TestSaveAndStripHoldNoXrayFragment]
+
+  # --- the push that moves clients between the nodes of a pair ---
+  - id: failover-floor-lost-with-the-used-file
+    rule: failover
+    why: A node that lost its used-push file forgets the highest version, so an older push moves clients back to a withdrawn primary.
+    edits:
+      - file: internal/store/push/push.go
+        old: "if pushVersion > w.highest {\n\t\t// The used file is written before the push"
+        new: "if pushVersion < w.highest {\n\t\t// The used file is written before the push"
+    must_fail:
+      - pkg: ./internal/store/push
+        tests: [TestAMissingUsedFileKeepsTheVersionFloor]
+
+  - id: failover-push-withdraws-nothing
+    rule: failover
+    why: A push that withdraws a dead primary changes nothing, so clients are still sent to it.
+    edits:
+      - file: internal/store/push/push.go
+        old: 't, err = buildTable(w.member, pt.Version, next)'
+        new: 't, err = buildTable(w.member, pt.Version, zone.FlagMap{})'
+    must_fail:
+      - pkg: ./internal/store/push
+        tests: [TestAcceptsAPushAndPutsItsFlagsInTheTable]
+
+  - id: failover-older-push-accepted
+    rule: failover
+    why: A push below the highest version seen is applied, so a replay undoes a withdrawal.
+    edits:
+      - file: internal/store/push/push.go
+        old: 'if pt.Version < w.highest {'
+        new: 'if pt.Version < w.highest && pt.Version == 0 {'
+    must_fail:
+      - pkg: ./internal/store/push
+        tests: [TestRefusals]
+
+  - id: failover-damaged-push-kept
+    rule: failover
+    why: A push on disk that fails its check is ignored and the flags of the used file are served anyway.
+    edits:
+      - file: internal/store/push/push.go
+        old: "if err := w.checkPersistedPush(now, &envBytes, &expires, &pushVersion); err != nil {\n\t\tres.Dropped = err\n\t\tw.dropFiles()\n\t\tw.rebuild()\n\t\treturn res\n\t}"
+        new: "_ = w.checkPersistedPush(now, &envBytes, &expires, &pushVersion)"
+    must_fail:
+      - pkg: ./internal/store/push
+        tests: [TestAPersistedPushThatFailsItsCheckIsDropped]
+
+  - id: failover-dns-never-finds-the-panel-gone
+    rule: failover
+    why: With its agent gone, dns keeps answering from the last table and never turns to its own view of the peers.
+    edits:
+      - file: internal/dnsrole/env.go
+        old: 'st.Local.PanelStale = true'
+        new: '_ = st.Local'
+    must_fail:
+      - pkg: ./internal/dnsrole
+        tests: [TestPanelIsStaleOnceTheAgentIsGoneFor30Seconds]
+
+  # --- refused blobs and the files dns still reads (Linux only) ---
+  - id: refused-profile-not-judged-again
+    rule: refused
+    linux: true
+    why: A new build does not look again at a profile the old one refused, so its Endpoint stays cut until the hub sends it anew.
+    edits:
+      - file: internal/store/apply/refused.go
+        old: 'if ref.Kind == policyv1.BlobKind_BLOB_KIND_BLOCK_PAGE || bound[h] {'
+        new: 'if ref.Kind == policyv1.BlobKind_BLOB_KIND_BLOCK_PAGE || bound[h] && ref.Kind != policyv1.BlobKind_BLOB_KIND_PROFILE {'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestANewBuildRecoversRefusedBlobsWithTheHubGone]
+
+  - id: refused-verdicts-dropped-on-a-full-disk
+    rule: refused
+    linux: true
+    why: The second look saves although a blob could not be staged, which ends a verdict for a file nobody looked at.
+    edits:
+      - file: internal/store/apply/refused.go
+        old: 'if rec.stageErr != nil {'
+        new: 'if rec.stageErr != nil && len(again) == 0 {'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestASecondLookThatCannotStageKeepsTheVerdicts]
+
+  - id: refused-old-image-binding-over-a-newer-state
+    rule: refused
+    linux: true
+    why: A start whose state is at the image's seq takes the image's binding for every Endpoint, undoing a newer policy.
+    edits:
+      - file: internal/store/apply/apply.go
+        old: 'return a.takeServed(a.cur, im, slices.Collect(maps.Keys(a.cur.Q.Degraded)))'
+        new: 'return a.takeServed(a.cur, im, slices.Collect(maps.Keys(a.cur.Q.Endpoints)))'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAStateAheadOfItsImageKeepsItsOwnBinding]
+
+  - id: refused-file-deleted-while-dns-reads-it
+    rule: refused
+    linux: true
+    why: A profile file is deleted as soon as dns acknowledges a later image, with no grace, so a query still on the old one fails.
+    edits:
+      - file: internal/store/apply/blobgc.go
+        old: 'for l.waiting.set && now.Sub(l.waiting.at) >= grace {'
+        new: 'for l.waiting.set && now.Sub(l.waiting.at) >= grace-grace {'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestABlobFileWaitsForDnsToServeAnImageWithoutIt]
+
+  - id: refused-held-put-forgotten
+    rule: refused
+    linux: true
+    why: The record of an Endpoint whose profile was refused is not kept, so no later look can bring its policy back (p4-nodes 11.5 'no Blocked').
+    edits:
+      - file: internal/store/apply/refused.go
+        old: 'w.Blocked = blocked'
+        new: 'w.Blocked = map[[16]byte]*policyv1.EndpointRecord{}'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAStillBadBlobStaysRefusedAndIsNotReadAgain, TestAPutRefusedByARetryIsKept]
+
+  - id: refused-kind-not-kept
+    rule: refused
+    linux: true
+    why: What kind of blob was refused is not stored, so a later build has to guess it from bytes it may no longer have.
+    edits:
+      - file: internal/store/apply/refused.go
+        old: 'w.Refused = refused'
+        new: 'w.Refused = map[[32]byte]*policyv1.BlobRef{}'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAStillBadBlobStaysRefusedAndIsNotReadAgain]
+
+  - id: refused-all-judged-again-at-the-start
+    rule: refused
+    linux: true
+    why: A new build switches every Endpoint at its start, so a rollback inside the upgrade watch loses the bindings the old build had (p4-nodes 11.5 'all of it at the start').
+    edits:
+      - file: internal/store/apply/refused.go
+        old: "if a.cfg.RejudgeAfter > 0 {\n\t\tlook = a.judgedCut\n\t}"
+        new: "if a.cfg.RejudgeAfter < 0 {\n\t\tlook = a.judgedCut\n\t}"
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestTheSecondLookWaitsForTheUpgradeWatch]
+
+  - id: refused-nothing-judged-again-at-the-start
+    rule: refused
+    linux: true
+    why: A cut Endpoint waits out the whole upgrade watch without DNS although this build can read its profile (p4-nodes 11.5 'none of it at the start').
+    edits:
+      - file: internal/store/apply/refused.go
+        old: "if a.cfg.RejudgeAfter > 0 {\n\t\tlook = a.judgedCut\n\t}"
+        new: "if a.cfg.RejudgeAfter > 0 {\n\t\treturn loaded, nil\n\t}"
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestACutEndpointDoesNotWaitForTheUpgradeWatch]
+
+  - id: refused-failed-second-look-given-up
+    rule: refused
+    linux: true
+    why: A second look that could not save is not owed any more, so its blobs stay refused until the next start.
+    edits:
+      - file: internal/store/apply/refused.go
+        old: 'look, a.judgeAt, ran = a.judged, now.Add(a.cfg.RejudgeAfter), true'
+        new: 'look, a.judgeOwed, ran = a.judged, false, true'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestALaterSecondLookThatCannotSaveKeepsTheVerdicts]
+
+  - id: refused-no-early-look-for-the-cut
+    rule: refused
+    linux: true
+    why: After a failed look a cut Endpoint waits an hour for DNS, long after the disk takes writes again.
+    edits:
+      - file: internal/store/apply/refused.go
+        old: 'const cutLookAgain = 30 * time.Second'
+        new: 'const cutLookAgain = 30 * time.Hour'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAFailedSecondLookIsMadeAgain]
+
+  - id: refused-whole-look-made-early
+    rule: refused
+    linux: true
+    why: The early retry for the cut Endpoints also switches the others, before the upgrade watch is over.
+    edits:
+      - file: internal/store/apply/refused.go
+        old: 'look := a.judgedCut'
+        new: 'look := a.judged'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAFailedSecondLookIsMadeAgain]
+
+  - id: refused-build-name-kept-over-a-new-verdict
+    rule: refused
+    linux: true
+    why: A verdict given during the wait is filed under the build before, so that build never looks at it again after a rollback (p4-nodes 11.5 'the name kept').
+    edits:
+      - file: internal/store/apply/refused.go
+        old: "if w.Decoder != a.cfg.Decoder {\n\t\t\t\tw.Decoder = \"\"\n\t\t\t}"
+        new: ""
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAVerdictOfTheWaitIsNotTheOlderBuilds]
+
+  - id: refused-nothing-noted-after-a-failed-look
+    rule: refused
+    linux: true
+    why: A start whose second look failed notes no stray file, so they fill the disk that made the look fail.
+    edits:
+      - file: internal/store/apply/apply.go
+        old: 'rep.Orphans = a.noteOrphans(promotable)'
+        new: "if rep.RejudgeErr == nil {\n\t\trep.Orphans = a.noteOrphans(promotable)\n\t}"
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAFailedSecondLookStillFreesWhatItCannotHavePromoted]
+
+  - id: refused-everything-noted-after-a-failed-look
+    rule: refused
+    linux: true
+    why: A start whose second look failed also notes the blobs that look had put into blobs/, which are deleted before the look is made again.
+    edits:
+      - file: internal/store/apply/apply.go
+        old: 'promotable = cur.Q.Quarantined'
+        new: 'promotable = nil'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAFailedSecondLookStillFreesWhatItCannotHavePromoted]
+
+  - id: refused-image-of-a-failed-retry-not-sent
+    rule: refused
+    linux: true
+    why: A Retry that builds the image owed and then fails to save does not tell dns, which goes on serving the older one.
+    edits:
+      - file: internal/agent/logwork.go
+        old: "res := a.app.Retry(ctx)\n\ta.unsaid(&res.Report)"
+        new: "res := a.app.Retry(ctx)\n\tif res.Err != nil {\n\t\tres.Image = \"\"\n\t}\n\ta.unsaid(&res.Report)"
+    must_fail:
+      - pkg: ./internal/agent
+        tests: [TestAFailedRetryStillSendsTheImageItBuilt]
+
+  - id: refused-released-files-deleted-only-after-a-commit
+    rule: refused
+    linux: true
+    why: On a full disk the released files are the room the entry needs, and they are only deleted once it has applied, so it never does.
+    edits:
+      - file: internal/store/apply/apply.go
+        old: "a call that fails must not be what keeps them.\n\ta.deleteReleased()\n"
+        new: "a call that fails must not be what keeps them.\n"
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAFullDiskIsFreedByTheCallThatNeedsTheRoom]
+
+  - id: refused-released-files-deleted-after-the-rebuild
+    rule: refused
+    linux: true
+    why: The image a failed swap owes is built before the released files are deleted, so on a full disk it fails again.
+    edits:
+      - file: internal/store/apply/apply.go
+        old: "that the image and the state below have the room.\n\ta.deleteReleased()\n\ta.fixImage(&res)"
+        new: "that the image and the state below have the room.\n\ta.fixImage(&res)\n\ta.deleteReleased()"
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAReleasedFileMakesRoomForTheImageStillToBuild]
+
+  - id: refused-notes-kept-past-a-failed-state-write
+    rule: refused
+    linux: true
+    why: A file that a state write named before it reported an error is deleted, and the next start reads a state whose blob is gone.
+    edits:
+      - file: internal/store/apply/blobgc.go
+        old: "delete(a.doomed, h)\n\t\t\ta.unsure[h] = struct{}{}"
+        new: "a.unsure[h] = struct{}{}"
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestAFailedStateWriteKeepsTheBlobsItNames]
+
+  - id: refused-held-back-files-never-noted-again
+    rule: refused
+    linux: true
+    why: A file held back for a failed state write is never noted again, so it stays on the disk for ever.
+    edits:
+      - file: internal/store/apply/apply.go
+        old: "if _, ok := open[h]; !ok {\n\t\t\ta.doomed[h] = since"
+        new: "if _, ok := open[h]; !ok {\n\t\t\t_ = since"
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestTheNextStateWriteReleasesWhatTheFailedOneHeld]
+
+  - id: refused-file-deleted-one-commit-later
+    rule: refused
+    linux: true
+    why: A file is deleted one commit after it left the state, whatever dns serves, so a query on the older image fails (p4-nodes 11.5 'the delete one commit later').
+    edits:
+      - file: internal/store/apply/blobgc.go
+        old: 'upTo, ok := a.acks.released(a.cfg.Mono(), a.cfg.BlobGrace)'
+        new: 'upTo, ok := a.currentID()'
+      - file: internal/store/apply/blobgc.go
+        old: 'if upTo.before(since) {'
+        new: 'if !since.before(upTo) {'
+    must_fail:
+      - pkg: ./internal/store/apply
+        tests: [TestABlobFileWaitsForDnsToServeAnImageWithoutIt]
+      - pkg: ./internal/querypath
+        tests: [TestBlobStaysWhileDNSServesTheOldImage]
+
+  # --- the Grant table and the open connections: one lock for every tenant ---
+  - id: grants-admission-walks-every-hold
+    rule: grants
+    why: Every admission, a refused one too, walks all held places under the lock that DNS answers with a Grant wait for, so one tenant delays every other (T404-SEC-1).
+    edits:
+      - file: internal/grant/holds.go
+        old: 'if now.Before(c.holdClock) {'
+        new: 'if now.Before(c.holdClock) || len(c.holds) > 0 {'
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestARefusedAdmissionLooksAtOnlyTheDueHolds]
+
+  - id: grants-caps-judged-before-the-due-holds
+    rule: grants
+    why: A connection is refused for a place that a hold has already given up.
+    edits:
+      - file: internal/grant/conns.go
+        old: "// connection.\n\tc.tickLocked(now)"
+        new: "// connection.\n\tdefer c.tickLocked(now)"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAHoldThatIsDueRefusesNeitherAnAdmissionNorAMove]
+
+  - id: grants-move-judged-before-the-due-holds
+    rule: grants
+    why: A connection that moves to its next exit is ended for a place that a hold has already given up.
+    edits:
+      - file: internal/grant/conns.go
+        old: "c.dropHoldsLocked(now)\n\tif left {"
+        new: 'if left {'
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAHoldThatIsDueRefusesNeitherAnAdmissionNorAMove]
+
+  - id: grants-holds-ordered-by-when-taken
+    rule: grants
+    why: A connection that closes long after its dial began waits behind younger holds, so the pools count places that are free.
+    edits:
+      - file: internal/grant/holds.go
+        old: 'return q[i].until.Before(q[j].until)'
+        new: 'return q[i].made.Before(q[j].made)'
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestHoldsOfMixedEndsKeepEveryCountExact]
+
+  - id: grants-unchanged-width-takes-the-lock
+    rule: grants
+    why: Every DNS answer with a Grant waits twice behind the verdicts for the node-wide lock, to write what is already there (T404-SEC-1).
+    edits:
+      - file: internal/grant/share.go
+        old: 'if c.widthKey.Load() == key {'
+        new: 'if c.widthKey.Load() == key && key == 0 {'
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAnUnchangedWidthTakesNoLock]
+
+  # --- what the pair peer holds is memory of one dns process on one node (T404-HARD-1) ---
+  - id: grants-peer-memory-never-forgotten
+    rule: grants
+    why: After the peer's dns restarted, this node goes on naming its address for a site whose Grant it lost, and every connection there is closed.
+    edits:
+      - file: internal/grant/peermem.go
+        old: 'if h.epoch == epoch {'
+        new: 'if true {'
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestANewRunOfThePeerMakesAHolderNewAgain]
+      - pkg: ./internal/dns
+        tests: [TestARestartedPeerGetsTheCopyAtTheNextQuery]
+
+  - id: grants-new-peer-node-takes-the-old-memory
+    rule: grants
+    why: A node that takes the peer's place is believed to hold what the one before it held.
+    edits:
+      - file: internal/grant/peermem.go
+        old: "if m.paired {\n\t\tm.epoch.Add(1)\n\t}"
+        new: "if false {\n\t\tm.epoch.Add(1)\n\t}"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAnotherNodeInThePeersPlaceHoldsNothing]
+      - pkg: ./internal/dns
+        tests: [TestANewPairPeerGetsTheCopyAtTheNextQuery]
+
+  - id: grants-every-peer-run-is-a-new-memory
+    rule: grants
+    why: Each stream that opens again offers every holder again, though the peer's process never changed.
+    edits:
+      - file: internal/grant/peermem.go
+        old: 'if m.run != ([16]byte{}) && m.run != run {'
+        new: 'if true {'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestOnlyAnotherMemoryOfThePairPeerOffersAgain]
+
+  - id: grants-unvalidated-answer-keeps-the-lost-peer
+    rule: grants
+    why: A UDP query with no proof of its source is answered with the address of a peer that lost the Grant.
+    edits:
+      - file: internal/grant/table.go
+        old: 'res = PutResult{Verdict: Ok, Alone: true, Holder: h, Out: e.out}'
+        new: 'res = PutResult{Verdict: Ok, Holder: h, Out: e.out}'
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAnUnvalidatedQueryNamesNoPeerThatLostItsCopy]
+
+  - id: grants-own-blocked-address-never-asks-the-peer
+    rule: grants
+    why: With our own proxy address blocked the answer rests on the peer, and an old acceptance is believed for ever.
+    edits:
+      - file: internal/dns/grants.go
+        old: '(s.ProxyDown || s.ProxyBlocked || c.real == nil'
+        new: '(s.ProxyDown || c.real == nil'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestWithOurProxyBlockedAnOldAcceptanceIsAskedAgain]
+
+  # --- one tenant's lookups and names against another's ---
+  - id: grants-turned-away-lookup-marks-the-name
+    rule: grants
+    why: A name that was never asked about is remembered as having no A, and its connections leave by name past the check of the address (T404-SEC-2).
+    edits:
+      - file: internal/dns/grants.go
+        old: "if turned {\n\t\tg.mu.Unlock()"
+        new: "if turned && !turned {\n\t\tg.mu.Unlock()"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestOneAccountsLookupNeverDecidesAnothers]
+
+  - id: grants-no-a-mark-of-every-account
+    rule: grants
+    why: One account's failed lookup decides where every other account's connections to the same name go (T404-SEC-2).
+    edits:
+      - file: internal/dns/grants.go
+        old: 'if m, bad := g.noA.get(acct, key); bad && now.Sub(m.at) < aRetry {'
+        new: 'if m, bad := g.noA.get([16]byte{}, key); bad && now.Sub(m.at) < aRetry {'
+      - file: internal/dns/grants.go
+        old: 'g.noA.put(acct, key, noAMark{at: now, gated: gated})'
+        new: 'g.noA.put([16]byte{}, key, noAMark{at: now, gated: gated})'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestOneAccountsLookupNeverDecidesAnothers]
+
+  - id: grants-warm-lookups-with-no-share
+    rule: grants
+    why: One account whose names never answer holds every place of the lookup that new holders of every account share (T404-SEC-3).
+    edits:
+      - file: internal/dns/grants.go
+        old: 'if g.warmBy[acct] >= warmPerAccount {'
+        new: 'if g.warmBy[acct] >= cap(g.warm) {'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestOneAccountCannotTakeEveryWarmLookup]
+
+  - id: grants-put-without-the-host-rule
+    rule: grants
+    why: A name our frames cannot carry gets PROXY_IP, and every connection for it is closed with nothing (T404-SEC-4).
+    edits:
+      - file: internal/dns/grants.go
+        old: 'return !carried(qn, dial) || out.Kind == grant.KindRedirect && g.unsafe(dial, p)'
+        new: 'return out.Kind == grant.KindRedirect && g.unsafe(dial, p)'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestOnlyANameTheFramesCarryGetsOurAddress]
+
+  - id: grants-domain-test-without-the-name-rules
+    rule: grants
+    why: The domain test shows our address for a name that a query gets nothing of ours for.
+    edits:
+      - file: internal/dns/domaintest.go
+        old: 'h.grants.refusedName(qn, outcomeOf(&final), d.pre.Params) {'
+        new: 'h.grants.refusedName(qn, outcomeOf(&final), d.pre.Params) && qn.IsRoot() {'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestOnlyANameTheFramesCarryGetsOurAddress]
+
+  - id: grants-two-turned-away-fetches-of-another
+    rule: grants
+    why: A tenant whose share of the streams is full decides that another tenant's connection to the same name is closed (T404-SEC-2).
+    edits:
+      - file: internal/policy/glue.go
+        old: "if a.RCode == rcodeShed && !mine {\n\t\t// Two fetches"
+        new: "if a.RCode == rcodeShed && !mine && mine {\n\t\t// Two fetches"
+    must_fail:
+      - pkg: ./internal/policy
+        tests: [TestTwoRefusedFetchesOfAnotherAccountInARow]
+
+  # --- the peer channel ---
+  - id: peer-key-not-in-the-table-accepted
+    rule: peer
+    why: Any certificate of the node CA with a live node's name is trusted, whatever its key, so a replaced key still speaks for the node.
+    edits:
+      - file: internal/peer/view.go
+        old: 'return n != nil && n.live && n.spki == spki'
+        new: 'return n != nil && n.live && (n.spki == spki || spki != [32]byte{})'
+    must_fail:
+      - pkg: ./internal/peer
+        tests: [TestCertificateChecks]
+
+  - id: peer-former-peer-connection-kept
+    rule: peer
+    why: A node that stopped being the pair peer keeps the connections it was admitted with.
+    edits:
+      - file: internal/peer/trust.go
+        old: 'if pl == nil || pl.id != c.node || (has && !v.trusts(c.node, spki)) {'
+        new: 'if pl == nil || (has && !v.trusts(c.node, spki)) {'
+    must_fail:
+      - pkg: ./internal/peer
+        tests: [TestFormerPairPeerConnectionIsClosedWhenThePairMoves]
+
+  - id: peer-stream-kept-over-a-new-dns
+    rule: peer
+    why: The sender is not told that the peer's dns restarted, and goes on naming the peer for Grants that are gone.
+    edits:
+      - file: internal/peer/run.go
+        old: 'if st.run != run {'
+        new: 'if st.run != run && st.run == run {'
+    must_fail:
+      - pkg: ./internal/peer
+        tests: [TestARestartOfThePeersDNSIsToldWithoutAForward]
+
+  - id: peer-run-told-after-the-answer
+    rule: peer
+    why: dns takes an acceptance from the new process before it learns of it, and then throws the acceptance away.
+    edits:
+      - file: internal/peer/client.go
+        old: "p.tellRun(oc)\n\tfor {"
+        new: "told := false\n\tfor {"
+      - file: internal/peer/client.go
+        old: "p.sent(a.GrantId, sock.GrantRefused)\n\t\t}\n\t}"
+        new: "p.sent(a.GrantId, sock.GrantRefused)\n\t\t}\n\t\tif !told {\n\t\t\ttold = true\n\t\t\tp.tellRun(oc)\n\t\t}\n\t}"
+    must_fail:
+      - pkg: ./internal/peer
+        tests: [TestTheStreamTellsThePeersRunBeforeItsFirstAnswer]
+
+  - id: peer-pace-starts-over-at-each-stream
+    rule: peer
+    why: A peer that ends every stream at once is dialled every second for as long as it does.
+    edits:
+      - file: internal/peer/run.go
+        old: 'if p.cfg.Now().Sub(oc.opened) >= maxBackoff {'
+        new: 'if p.cfg.Now().Sub(oc.opened) >= 0 {'
+    must_fail:
+      - pkg: ./internal/peer
+        tests: [TestAServerThatEndsEveryStreamIsDialledAtAPace]
+
+  - id: peer-forwards-dial-through-the-pace
+    rule: peer
+    why: A peer that ends each stream at its first forward gets a new TLS handshake for every forward, one after another.
+    edits:
+      - file: internal/peer/client.go
+        old: '|| p.cfg.Now().Before(p.fwdAt) {'
+        new: '|| p.cfg.Now().Before(p.fwdAt) && p.backoff < 0 {'
+    must_fail:
+      - pkg: ./internal/peer
+        tests: [TestAServerThatEndsEveryStreamIsDialledAtAPace]
+
+  - id: peer-dial-weighed-before-the-pace
+    rule: peer
+    why: A dial started between the end of a stream and its pacing goes at once, so a peer that ends streams is dialled with no wait.
+    edits:
+      - file: internal/peer/run.go
+        old: 'if p.cur != nil || last == nil {'
+        new: 'if p.cur != nil || last == nil || last != nil {'
+    must_fail:
+      - pkg: ./internal/peer
+        tests: [TestTheNextDialIsWeighedAfterTheEndedStreamIsPaced]
+
+  - id: peer-run-of-a-connection
+    rule: peer
+    why: Every restart of the agent looks like a restart of dns, and the peer offers everything again.
+    edits:
+      - file: internal/agent/sock/run_linux.go
+        old: 'cred, gerr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)'
+        new: "cred, gerr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)\n\t\tif cred != nil {\n\t\t\tcred.Pid += int32(fd) << 22\n\t\t}"
+    linux: true
+    must_fail:
+      - pkg: ./internal/agent/sock
+        tests: [TestEachDNSProcessHasItsOwnRun]
+
+  # --- the free path: an open resolver ---
+  - id: free-hop-guard-skips-free-ip
+    rule: free
+    why: A query from another node's address is served on FREE_IP, so two nodes can forward to each other without end.
+    edits:
+      - file: internal/dns/handler.go
+        old: "if sv.nodeIPs[req.Source.Addr().Unmap()] {\n\t\t\tif counts && req.Free {"
+        new: "if sv.nodeIPs[req.Source.Addr().Unmap()] && !req.Free {\n\t\t\tif counts && req.Free {"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestNodeSourcesGetNoReplyOnEitherListener]
+
+  - id: free-no-response-limit
+    rule: free
+    why: UDP with no cookie is answered in full above the response rate, so the node amplifies a flood at a spoofed victim.
+    edits:
+      - file: internal/dns/free.go
+        old: 'if unvalidated && f.rl.Over(prefix) {'
+        new: 'if unvalidated && f.rl.Over(prefix) && prefix.Bits() < 0 {'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestFreeResponseLimit]
+
+  - id: free-doq-check-holds-one-connection
+    rule: free
+    finding: NL2-1
+    why: A health check waits out its deadline on a DoQ connection with no stream left, so a healthy upstream is marked down on the free path.
+    edits:
+      - file: internal/resolve/freedoq.go
+        old: "st, err := c.OpenStream()\n"
+        new: "st, err := c.OpenStreamSync(ctx)\n"
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestFreePoolDoQCheckTriesTheOtherConnection]
+
+  - id: free-doq-check-leaves-the-line
+    rule: free
+    finding: NODELOWS2-S1-1
+    why: A health check waits no longer than a miss and joins the line again behind later misses, so a flood marks a healthy DoQ upstream down.
+    edits:
+      - file: internal/resolve/freedoq.go
+        old: "case !isCheck(ctx):\n"
+        new: "case !isCheck(ctx) || true:\n"
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestFreePoolDoQCheckKeepsItsPlaceInTheLine]
+
+  - id: free-doq-closed-connection-counts-as-full
+    rule: free
+    why: A miss whose connection closed while it waited for a stream is answered as a full pool, which says nothing against the upstream.
+    edits:
+      - file: internal/resolve/freedoq.go
+        old: "return st, err != nil && ctx.Err() == nil && wctx.Err() != nil, err"
+        new: "return st, err != nil && ctx.Err() == nil, err"
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestFreePoolDoQClosedConnectionIsNotFull]
+
+  - id: free-check-dials-beside-a-full-connection
+    rule: free
+    finding: NODELOWS2-C2-1
+    why: A health check waits on the dial of a lost connection while the full one is about to give a stream back, so a healthy upstream is marked down.
+    edits:
+      - file: internal/resolve/freepool.go
+        old: "if i >= held && heldFull {"
+        new: "if i >= held && heldFull && false {"
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestFreePoolDoQCheckDoesNotWaitForALostConnection]
+
+  - id: free-check-leaves-a-lost-connection-lost
+    rule: free
+    finding: NX-2
+    why: A health check passes over a lost connection and nothing dials it, so a quiet node fails its checks on a silently dead connection until the idle timeout.
+    edits:
+      - file: internal/resolve/freepool.go
+        old: "s.redial(out)\n"
+        new: "_ = s\n"
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestFreePoolCheckDialsALostConnectionAgain]
+
+  - id: free-doh-check-waits-for-a-handshake
+    rule: free
+    finding: OS4-1
+    why: A DoH health check takes a connection whose TLS handshake hangs for one it holds and spends its time there, so a working upstream is marked down.
+    edits:
+      - file: internal/resolve/freepool.go
+        old: "return len(c.conns) > 0 && c.ready\n"
+        new: "return len(c.conns) > 0\n"
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestFreePoolDoHCheckDoesNotWaitForAHangingHandshake]
+
+  - id: free-doq-closed-connection-ends-the-walk
+    rule: free
+    finding: NODELOWS2-S2-1
+    why: A miss whose DoQ connection closes while it waits for a stream fails although the other connection is idle.
+    edits:
+      - file: internal/resolve/freepool.go
+        old: "case errors.As(err, &u):"
+        new: "case errors.As(err, &u) && false:"
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestFreePoolDoQClosedUnderAWaitingMissTriesTheOther]
+
+  - id: free-doq-stream-wait-ignores-the-deadline
+    rule: free
+    finding: NL2-3
+    why: A miss to a far upstream waits for a stream into its deadline and counts against the upstream instead of being turned away.
+    edits:
+      - file: internal/resolve/freedoq.go
+        old: "wait = min(wait, time.Until(dl)/2)"
+        new: "wait = max(wait, time.Until(dl)/2)"
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestFreePoolDoQStreamWaitIsCappedByTheDeadline]
+
+  - id: free-on-while-the-agent-is-gone
+    rule: free
+    why: dns keeps the free path open on the last facts after its agent went away, so switching free DNS off has no effect.
+    edits:
+      - file: internal/dnsrole/env.go
+        old: 'if !e.linkUp.Load() || f == nil {'
+        new: 'if f == nil {'
+    must_fail:
+      - pkg: ./internal/dnsrole
+        tests: [TestFreeGateSplitsTheFactsAndIsOffWhileTheLinkIsDown]
+
+  # --- answers nobody should get ---
+  - id: gate-injected-answer-reaches-the-client
+    rule: gate
+    why: An injected block-page or private address for a public name is handed to the client.
+    edits:
+      - file: internal/policy/glue.go
+        old: 'if !v.OK {'
+        new: 'if !v.OK && a == nil {'
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestSanityGateRejectsInjectedAnswers]
+
+  - id: cookie-not-bound-to-the-source
+    rule: cookie
+    why: A server cookie made for one address verifies for any other, so a spoofed source passes as validated.
+    edits:
+      - file: internal/dns/cookie/cookie.go
+        old: "a := src.Unmap().As16()\n\th.Write(a[:])"
+        new: "_ = src"
+    must_fail:
+      - pkg: ./internal/dns/cookie
+        tests: [TestMakeVerify]
+
+  # --- step-1 limits and listeners (N5): each of these turns real users away or lets one user take the node ---
+  - id: n5-tcp53-limit-per-source
+    rule: N5
+    why: New TCP connections to port 53 are limited per source, so users behind one carrier address are turned away.
+    edits:
+      - file: internal/dns/limits/registry.go
+        old: 'Key: Key{Kind: KeyNone}, Rate: tcpNewPerSecond, Burst: tcpNewBurst},'
+        new: 'Key: Key{Kind: KeySource, V4Bits: 32, V6Bits: 128}, Rate: tcpNewPerSecond, Burst: tcpNewBurst},'
+    must_fail:
+      - pkg: ./internal/dns/limits
+        tests: [TestDefaultRegistryIsValidAndCheckedClean]
+
+  - id: n5-encrypted-limit-per-ipv6-address
+    rule: N5
+    why: The limit of encrypted transports is keyed on a single IPv6 address, which one host has no end of.
+    edits:
+      - file: internal/dns/limits/registry.go
+        old: '{"v6-56", 0, 56, 4},'
+        new: '{"v6-56", 0, 128, 4},'
+    must_fail:
+      - pkg: ./internal/dns/limits
+        tests: [TestDefaultRegistryIsValidAndCheckedClean]
+
+  - id: n5-no-48-aggregate
+    rule: N5
+    why: Nothing limits a whole /48, so one customer with a /48 takes the node's connections.
+    edits:
+      - file: internal/dns/limits/registry.go
+        old: "{\"v6-48\", 0, 48, 16},\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/dns/limits
+        tests: [TestDefaultRegistryNumbers]
+
+  - id: n5-udp-socket-keeps-the-default-buffer
+    rule: N5
+    why: A Plain DNS socket holds about 212 KB, so the kernel drops a burst of every tenant's queries before the node reads them.
+    edits:
+      - file: internal/dns/listen/server.go
+        old: "\t\t\tc.askReadBuffer(conn)\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestPlainUDPAsksForItsReadBuffer]
+
+  - id: n5-udp-buffer-above-rmem-max
+    rule: N5
+    why: The node asks for more than the shipped sysctl allows and gets less than it says it has.
+    edits:
+      - file: internal/dns/listen/sockbuf.go
+        old: 'const UDPReadBuffer = 2 << 20'
+        new: 'const UDPReadBuffer = 8 << 20'
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestTheUDPBufferFitsTheShippedSysctl]
+
+  - id: n5-udp-buffer-holds-seconds-of-queries
+    rule: N5
+    why: A flood keeps the queue full, and on a two-core node every client's answer comes after its stub gave up.
+    edits:
+      - file: internal/dns/listen/sockbuf.go
+        old: 'const UDPReadBuffer = 2 << 20'
+        new: 'const UDPReadBuffer = 7 << 20'
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestAFullUDPBufferIsReadWithinHalfASecond]
+
+  - id: n5-short-udp-buffer-not-said
+    rule: N5
+    why: A host that cuts the receive buffer loses queries in a burst and nothing says why.
+    edits:
+      - file: internal/dns/listen/sockbuf.go
+        old: 'got < UDPReadBuffer &&'
+        new: 'got < 0 &&'
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestAShortReadBufferIsSaidAndServes]
+
+  - id: n5-short-udp-buffer-said-per-bind
+    rule: N5
+    why: A free bind that is retried every minute writes the same warning every time.
+    edits:
+      - file: internal/dnsrole/drops.go
+        old: 'd.short.Do(func() {'
+        new: 'new(sync.Once).Do(func() {'
+    must_fail:
+      - pkg: ./internal/dnsrole
+        tests: [TestDropCountsAreOneLineAndAShortBufferIsSaidOnce]
+
+  - id: n5-full-query-path-not-counted
+    rule: N5
+    why: Queries turned away because the query path is full look like dropped junk, so an overloaded node says nothing about it.
+    edits:
+      - file: internal/dns/listen/udp.go
+        old: 's.overloaded()'
+        new: 's.dropped()'
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestOnlyTheFullQueryPathIsOverload]
+
+  - id: n5-role-drops-counted-nowhere
+    rule: N5
+    why: A query the node drops shows in no log, so a flood or an overload is invisible.
+    edits:
+      - file: internal/dnsrole/role.go
+        old: 'Observer: unanswered.observer(cfg.Observer)}'
+        new: 'Observer: cfg.Observer}'
+    must_fail:
+      - pkg: ./internal/dnsrole
+        tests: [TestADroppedDatagramIsInTheRolesLog]
+
+  - id: n5-drop-report-repeats
+    rule: N5
+    why: The same drops are written again every minute, so one burst reads as a flood that never ends.
+    edits:
+      - file: internal/dnsrole/drops.go
+        old: "\td.seenAll, d.seenFull = all, d.seenFull+overload\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/dnsrole
+        tests: [TestDropCountsAreOneLineAndAShortBufferIsSaidOnce]
+
+  - id: n5-doq-limit-counts-initials
+    rule: N5
+    why: The DoQ connection limit counts packets whose address is not proven, so spoofed Initials use up a victim's share.
+    edits:
+      - file: internal/dns/listen/quic.go
+        old: 'if err != nil || !ci.AddrVerified {'
+        new: 'if err != nil {'
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestNewTokenDoesNotValidateAnAddress]
+
+  - id: n5-query-cap-per-connection
+    rule: N5
+    why: A TCP or DoT connection is closed after a fixed number of queries, which breaks a client that keeps it open.
+    edits:
+      - file: internal/dns/listen/stream.go
+        old: "br := bufio.NewReaderSize(conn, 4096)\n\tfor {"
+        new: "br := bufio.NewReaderSize(conn, 4096)\n\tfor served := 0; served < 100; served++ {"
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestPipelinedOutOfOrderAndNoQueryCap]
+
+  - id: n5-write-deadline-fires-with-a-query-unread
+    rule: N5
+    why: The write deadline runs for a query that arrived after the write began, which cuts a slow but working client.
+    edits:
+      - file: internal/dns/listen/quiet.go
+        old: 'wantStall := len(q.active) > 0 && q.oldOpen == 0 && q.stallAfter > 0'
+        new: 'wantStall := len(q.active) > 0 && q.stallAfter > 0'
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestQuietHoldOffIsOnlyForQueriesThatWereOpenFirst]
+
+  - id: n5-doh-with-no-idle-deadline
+    rule: N5
+    why: An idle DoH connection is never closed, so idle connections collect until the node has none left.
+    edits:
+      - file: internal/dns/limits/registry.go
+        old: '{Transport: DoH, Port: 443, IdleTimeout: idle,'
+        new: '{Transport: DoH, Port: 443, IdleTimeout: 0,'
+    must_fail:
+      - pkg: ./internal/dns/limits
+        tests: [TestDefaultRegistryIsValidAndCheckedClean]
+
+  - id: n5-doh-with-no-handshake-deadline
+    rule: N5
+    why: A client that opens a DoH connection and never finishes the TLS handshake holds it for ever (p4-nodes 11.2 N5).
+    edits:
+      - file: internal/dns/limits/registry.go
+        old: "WriteStallOnlyWhenQuiet: true,\n\t\t\tHandshakeTimeout: hs, ReadHeaderTimeout: hs, BodyTimeout: body,\n\t\t\tMaxHeaderBytes: 16 << 10, MaxBodyBytes: MaxQuery, MaxStreams: 100, HandlerTimeout: hto, MaxInFlight: infl,\n\t\t\tH2MaxFrame"
+        new: "WriteStallOnlyWhenQuiet: true,\n\t\t\tHandshakeTimeout: 0, ReadHeaderTimeout: hs, BodyTimeout: body,\n\t\t\tMaxHeaderBytes: 16 << 10, MaxBodyBytes: MaxQuery, MaxStreams: 100, HandlerTimeout: hto, MaxInFlight: infl,\n\t\t\tH2MaxFrame"
+    must_fail:
+      - pkg: ./internal/dns/limits
+        tests: [TestDefaultRegistryIsValidAndCheckedClean]
+
+  - id: n5-doh-body-read-with-no-cap
+    rule: N5
+    why: A DoH request body of any size is read into memory (p4-nodes 11.2 N5).
+    edits:
+      - file: internal/dns/listen/doh.go
+        old: 'if r.ContentLength < 0 || r.ContentLength > max {'
+        new: "_ = max\n\tif r.ContentLength < 0 {"
+      - file: internal/dns/listen/doh.go
+        old: 'b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, max))'
+        new: 'b, err := io.ReadAll(r.Body)'
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestDoHSizeCaps, TestDoHQueryCap]
+
+  - id: n5-doh-body-cap-above-the-query-limit
+    rule: N5
+    why: A DoH request body is read up to a cap above the largest query.
+    edits:
+      - file: internal/dns/listen/doh.go
+        old: "max = int64(h.set.MaxBodyBytes)\n\t}"
+        new: "max = int64(h.set.MaxBodyBytes) * 4\n\t}"
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestDoHQueryCap]
+
+  - id: n5-doh-default-header-limit
+    rule: N5
+    why: The DoH server keeps the library's header limit of 1 MiB.
+    edits:
+      - file: internal/dns/listen/doh.go
+        old: "IdleTimeout:                  c.set.IdleTimeout,\n\t\tMaxHeaderBytes:               c.set.MaxHeaderBytes,"
+        new: "IdleTimeout:                  c.set.IdleTimeout,"
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestListenerSettingsInForce]
+
+  - id: n5-firewall-rate-limits-port-53
+    rule: N5
+    why: The firewall table drops queries above a rate, which the limits of 7.5 are the only place for.
+    edits:
+      - file: internal/agent/nft/nft.go
+        old: "{{.Fam}} daddr {{.DNSIP}} udp dport 53 notrack\n"
+        new: "{{.Fam}} daddr {{.DNSIP}} udp dport 53 limit rate 100/second accept\n\t\t{{.Fam}} daddr {{.DNSIP}} udp dport 53 notrack\n"
+    must_fail:
+      - pkg: ./internal/agent/nft
+        tests: [TestNothingRatesOrMeters]
+
+  # --- the supervisor of the outbounds (internal/xray) ---
+  - id: xray-refusal-text-echoes-the-fragment
+    rule: xray
+    why: What the binary says of a refused fragment goes to the panel as it is, with the credential of the exit in it.
+    edits:
+      - file: internal/xray/manager.go
+        old: 'return redact(ce.Text, fragment)'
+        new: 'return ce.Text'
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestRefusedConfigsDoNotStopOthersAndErrorsHoldNoValue]
+
+  - id: xray-credential-file-open-to-others
+    rule: xray
+    why: The slot file holds the credentials of the exits and every local user can read it.
+    edits:
+      - file: internal/xray/apply.go
+        old: 'return m.files.write(m.opt.Layout.SlotJSON(slot), cfg, 0o640)'
+        new: 'return m.files.write(m.opt.Layout.SlotJSON(slot), cfg, 0o644)'
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestEveryFileWithACredentialIsClosedToOthers]
+
+  - id: xray-release-outside-the-allow-list-runs
+    rule: xray
+    why: A release the node's admin does not allow, an old one with a known hole included, is started.
+    edits:
+      - file: internal/xrayrun/run.go
+        old: 'if !Allowed(allow, version) {'
+        new: 'if !Allowed(allow, version) && len(allow) == 0 {'
+    must_fail:
+      - pkg: ./internal/xrayrun
+        tests: [TestRunRefusals]
+
+  - id: xray-disk-fault-does-not-shut-the-gate
+    rule: xray
+    why: Changes go into Xray while state.json cannot be saved, so after a restart the agent does not know what runs.
+    edits:
+      - file: internal/xray/replace.go
+        old: 'case m.st.Stale || m.stateBad:'
+        new: 'case m.st.Stale:'
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestNothingGoesInWhileTheStateCannotBeSaved]
+
+  - id: xray-silent-systemd-does-not-shut-the-gate
+    rule: xray
+    why: Changes go in while the unit cannot be read, so an end of the process they cause is never seen.
+    edits:
+      - file: internal/xray/replace.go
+        old: "case m.unread:\n\t\treturn systemdText"
+        new: "case false:\n\t\treturn systemdText"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestARebuildWaitsWhileTheUnitCannotBeRead]
+
+  - id: xray-set-being-decided-goes-on-record
+    rule: xray
+    why: A set that is only being decided is saved, so an agent that dies there takes an undecided set for the running one.
+    edits:
+      - file: internal/xray/store.go
+        old: 'if m.staged {'
+        new: 'if false && m.staged {'
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestASetBeingDecidedIsNotOnRecord]
+
+  - id: xray-replaced-set-listed-after-the-start
+    rule: xray
+    why: The list of locations is not renewed before the new process listens, so dns can send a location into the exit of another one.
+    edits:
+      - file: internal/xray/replace.go
+        old: "m.refreshView()\n\tm.publish()\n\tm.startActive(ctx)"
+        new: 'm.startActive(ctx)'
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestTheNewListIsPublishedBeforeTheReplacedSetStarts]
+
+  - id: xray-third-end-is-not-acted-on
+    rule: xray
+    why: A fragment that keeps ending Xray stays in the set past the third end, and every location of the node goes down with it again and again.
+    edits:
+      - file: internal/xray/apply.go
+        old: 'if m.ends++; m.ends < 3 {'
+        new: 'if m.ends++; m.ends < 30 {'
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestThreeEndsPutTheLastGoodSetBack]
+
+  - id: xray-saved-good-fragment-runs-untested
+    rule: xray
+    why: A saved good fragment goes back without -test by the release now installed; one it refuses fails the start and takes every exit down.
+    edits:
+      - file: internal/xray/apply.go
+        old: 'verdict = m.testRestored(ctx, rr, wantedHash)'
+        new: 'verdict = restoreOK'
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestRestoredGoodFragmentIsTestedBeforeItIsWritten]
+
+  - id: xray-slot-started-with-the-guard-off
+    rule: xray
+    why: A slot is started while the firewall guard is off, so the node is an open way out.
+    edits:
+      - file: internal/xray/apply.go
+        old: "if m.slotUp || !m.guardOn || m.guardLost() || m.socketsMissing() {\n\t\treturn"
+        new: "if m.slotUp || m.socketsMissing() {\n\t\treturn"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestNoSlotStartsWhileTheGuardIsOff]
+
+  - id: xray-control-service-binds-the-list-itself
+    rule: xray
+    why: ctrlz-xrayctl sees the allow file that was there at its start, or none, so it refuses every release listed after it and no config is applied until it is restarted by hand.
+    edits:
+      - file: packaging/systemd/ctrlz-xrayctl.service
+        old: "\nBindReadOnlyPaths=/etc/ctrlz/versions"
+        new: "\nBindReadOnlyPaths=-/etc/ctrlz/versions/xray.allow"
+    must_fail:
+      - pkg: ./internal/pkgcheck
+        tests: [TestRealPackagingIsClean]
+
+  - id: xray-bind-of-one-file-unnoticed
+    rule: xray
+    why: A unit may bind a single file, which then never shows a rename over it, and no check says so.
+    edits:
+      - file: internal/pkgcheck/pkgcheck.go
+        old: 'if dirOf(dirs, src).Path != ""'
+        new: 'if true || dirOf(dirs, src).Path != ""'
+    must_fail:
+      - pkg: ./internal/pkgcheck
+        tests: [TestMutantsAreFound]
+
+  - id: xray-release-not-proved-to-the-control-service
+    rule: xray
+    why: With no config wanted `upgrade xray` asks ctrlz-xrayctl nothing and reports success for a release it refuses.
+    edits:
+      - file: internal/upgrade/xray.go
+        old: 'if err := xray.CheckRelease(ctx, e.Ctl, e.Layout, e.Unbound, tag); err != nil {'
+        new: 'if err := error(nil); err != nil {'
+    must_fail:
+      - pkg: ./internal/upgrade
+        tests: [TestUpgradeXrayProvesTheControlServiceWithNoConfigWanted]
+
+  - id: xray-unknown-release-called-no-answer
+    rule: xray
+    why: The panel says that the control service gave no answer when it answered that it does not know the release, which sends the admin after the wrong cause.
+    edits:
+      - file: internal/xray/replace.go
+        old: 'if m.unknownRelease {'
+        new: 'if false {'
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestAReleaseTheControlServiceDoesNotKnowIsNamed]
+
+  - id: xray-wireguard-endpoint-asked-of-the-host
+    rule: xray
+    why: An exit given by name never comes up, and where the host's resolver is public its name leaves the node in clear (XCB-1).
+    edits:
+      - file: internal/xray/render.go
+        old: 'ss, _ := o["streamSettings"].(map[string]any)'
+        new: "if p, _ := o[\"protocol\"].(string); p == \"wireguard\" {\n\t\treturn nil\n\t}\n\tss, _ := o[\"streamSettings\"].(map[string]any)"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestAWireGuardExitAsksTheBuiltInResolver]
+
+  - id: xray-download-half-asks-the-host
+    rule: xray
+    why: The download half of an xhttp exit is dialled through the host's resolver, so it fails or shows its name on the path (XCB-2).
+    edits:
+      - file: internal/xray/render.go
+        old: 'if strings.EqualFold(k, "downloadSettings") {'
+        new: 'if strings.EqualFold(k, "downloadSettings") && false {'
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestTheDownloadHalfOfXHTTPAsksTheBuiltInResolver]
+
+  - id: xray-agent-restart-forgets-the-health
+    rule: xray
+    why: A restart of the agent alone shows the page for every location and cuts every answer, although Xray never stopped (T404-HARD-2).
+    edits:
+      - file: internal/xray/rebuild.go
+        old: 'm.takeUpHealth(kept)'
+        new: '_ = kept'
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestARestartOfTheAgentPublishesNoHealthyLocationAsDown]
+
+  - id: xray-health-taken-up-for-another-process
+    rule: xray
+    why: A new process of Xray has reached no exit yet, so devices are sent into locations that may be dark.
+    edits:
+      - file: internal/xray/keep.go
+        old: ' || m.watch.pid != k.PID {'
+        new: ' {'
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestHealthIsKeptForTheVeryProcessAlone]
+
+  - id: xray-down-exits-kept-as-healthy
+    rule: xray
+    why: A restart of the agent calls an exit healthy that has never answered.
+    edits:
+      - file: internal/xray/keep.go
+        old: '; h != nil && m.effectiveHealthy(r.ID) {'
+        new: '; h != nil {'
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestARestartOfTheAgentPublishesNoHealthyLocationAsDown]
+
+  # --- upstreams and parsing ---
+  - id: n6-upstream-built-past-the-constructor
+    rule: N6
+    why: A second file builds upstream clients, past the check for a bootstrap address and a timeout.
+    edits:
+      - file: internal/querypath/router.go
+        old: "import (\n"
+        new: "import (\n\t_ \"github.com/AdguardTeam/dnsproxy/upstream\"\n"
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestOnlyNewUpstreamBuildsClients]
+
+  - id: n14-library-parser-on-a-client-message
+    rule: N14
+    why: A stream message is parsed by the library before it is priced, so one small message costs megabytes.
+    edits:
+      - file: internal/dns/listen/stream.go
+        old: 'if wiresafe.Query(m, buf) != nil {'
+        new: 'if m.Unpack(buf) != nil || wiresafe.Query(m, buf) != nil {'
+    must_fail:
+      - pkg: ./internal/dns/listen
+        tests: [TestListenersNeverUnpackThemselves]
+
+  - id: n14-hip-back-in-the-library
+    rule: N14
+    why: The one record type that expands without bound is parsed again.
+    edits:
+      - file: internal/dns/wiresafe/reply.go
+        old: 'func init() { delete(dns.TypeToRR, dns.TypeHIP) }'
+        new: 'func init() {}'
+    must_fail:
+      - pkg: ./internal/dns/wiresafe
+        tests: [TestNoTypeExpandsItsRData]
+
+  # --- what a forged reply leaves behind (SC 11) ---
+  - id: free-unwanted-replies-never-printed
+    rule: free
+    why: Unbound prints unwanted.replies only under extended statistics, so with them off nobody hears that replies are being forged.
+    edits:
+      - file: internal/agent/unbound/config.go
+        old: "    extended-statistics: yes\n"
+        new: "    extended-statistics: no\n"
+    must_fail:
+      - pkg: ./internal/agent/unbound
+        tests: [TestUnwantedRepliesAlert, TestPinnedValues]
+
+  # --- the node glue of the query path ---
+  - id: n10-cache-holds-what-post-made
+    rule: N10
+    why: The answer is shaped for one client before it is cached, so the next client, of any tenant, gets that one's view of it (p4-nodes 11.2 N10, Post before the cache).
+    edits:
+      - file: internal/policy/glue.go
+        old: '_ = r.Cache.PutGen(r.Segment, key, n, a, gen)'
+        new: "kept := *a\n\tpost := sharedpolicy.PostDefault(&sharedpolicy.Input{Name: n, QType: qtype}, a)\n\tkept.Answer, kept.Authority = post.Answer.Answer, post.Answer.Authority\n\tif !post.Answer.AD {\n\t\tkept.Validation = sharedpolicy.Insecure\n\t}\n\t_ = r.Cache.PutGen(r.Segment, key, n, &kept, gen)"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestTheCacheHoldsTheTrueAnswer]
+
+  - id: grants-grant-from-a-bypass
+    rule: grants
+    why: "A name the tenant does not redirect writes a Grant, so the address of our proxy works for a site nobody asked us to carry (15.1)."
+    edits:
+      - file: internal/dns/handler.go
+        old: "case final.WantGrant && h.grants != nil:"
+        new: "case (final.WantGrant || final.Action == sharedpolicy.ActionBypass) && h.grants != nil:"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestGrantsAnswerFollowsThePeersState, TestGrantsHandlerVerdicts, TestADownDefaultRuleLeavesIranianAndOwnNamesAlone]
+
+  - id: grants-newest-decision-wins
+    rule: grants
+    why: "The last tenant to ask takes an entry another one holds, so the first one leaves through a location it did not choose (15.1)."
+    edits:
+      - file: internal/grant/table.go
+        old: "case allMine || p.moves(e):"
+        new: "case allMine || !allMine || p.moves(e):"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestPutTwoTenants, TestEditLeavesAndOthersStay, TestSilentHolderLeavesOnlyOfSameAccount]
+      - pkg: ./internal/dns
+        tests: [TestGrantsCrossingForwardsAreRefusedAndBothAlone, TestGrantsTwoTenantsOneSource, TestGrantsBrandedBlocks]
+
+  - id: grants-refused-block-becomes-bypass
+    rule: grants
+    why: "A Branded block whose Grant is refused is answered with the true address, so the blocked site opens (15.1)."
+    edits:
+      - file: internal/dns/handler.go
+        old: "f2.Flags |= sharedpolicy.FlagGrantRefused\n\treturn f2"
+        new: "if f2.Action == sharedpolicy.ActionBlock {\n\t\tif a, err := d.look.Lookup(ctx, in.Name, in.QType, d.pre.Params); err == nil && a != nil {\n\t\t\tf2.Action, f2.Answer.Answer = sharedpolicy.ActionBypass, a.Answer\n\t\t}\n\t}\n\tf2.Flags |= sharedpolicy.FlagGrantRefused\n\treturn f2"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestGrantsBrandedBlocks, TestADownAnswerIsNotedAndItsPageConnectionIsInNoReuseRule]
+
+  - id: grants-join-without-the-effective-check
+    rule: grants
+    why: "A holder joins a live location its own rule does not have, so its connections leave through a location of another tenant (15.1)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "f, ok := sharedpolicy.AcceptGrant(in, stack, env, r, offer)\n"
+        new: "f, ok := sharedpolicy.AcceptGrant(in, stack, env, r, offer)\n\t\tok = ok || live.Kind == grant.KindRedirect\n"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestGrantsCrossingForwardsAreRefusedAndBothAlone, TestGrantsTwoTenantsOneSource, TestADownGrantDoesNotSendAnotherTenantDirect]
+
+  - id: grants-holder-without-its-client
+    rule: grants
+    why: "Two devices of one Endpoint are one holder, so the second changes what the first was given (15.1)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "h.Client = client\n"
+        new: "h.Client = [16]byte{}\n"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestASecondClientOfOneEndpointDoesNotChangeTheFirstsOutcome]
+
+  - id: grants-refresh-before-the-validation
+    rule: grants
+    why: "A spoofed UDP query of a claim renews or replaces the Grant of the real client (15.1)."
+    edits:
+      - file: internal/grant/table.go
+        old: "if !p.Validated {"
+        new: "if !p.Validated && (e == nil || e.find(id) < 0) {"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAnUnvalidatedQueryNamesNoPeerThatLostItsCopy, TestUnvalidatedWritesNothing, TestAPeersAcceptanceIsAskedAgainWhileTheLocationIsDown]
+      - pkg: ./internal/dns
+        tests: [TestAnUnvalidatedQueryWithAnOldAcceptanceGoesToTCP, TestAnAloneHolderIsOfferedAgainWhenOnlyThePeerCanServe, TestAnUnvalidatedQueryNamesNoRestartedPeer]
+
+  - id: grants-refused-holder-stays
+    rule: grants
+    why: "A holder that decided otherwise stays in the entry, so its new location is never reached for as long as it keeps the old one alive (15.1)."
+    edits:
+      - file: internal/grant/table.go
+        old: "if mine || stale {"
+        new: "if mine && false || stale {"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestEditLeavesAndOthersStay, TestGrantVectorsThroughTheNodeTable]
+
+  - id: grants-a-put-removes-another-accounts-silent-holder
+    rule: grants
+    why: "An edit of one tenant removes the holder of another (15.1)."
+    edits:
+      - file: internal/grant/table.go
+        old: "h.Account == p.Holder.Account && now-h.LastDecide"
+        new: "now-h.LastDecide"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestSilentHolderLeavesOnlyOfSameAccount, TestGrantVectorsThroughTheNodeTable]
+
+  - id: grants-local-decision-takes-a-forwarded-holder
+    rule: grants
+    why: "A query of this node takes over the copy the pair node sent, so the device that is at the peer reaches this node's outcome (15.1)."
+    edits:
+      - file: internal/grant/grant.go
+        old: "return holderID{h.Endpoint, h.Client, h.Origin} }"
+        new: "return holderID{h.Endpoint, h.Client, [16]byte{}} }"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestGrantVectorsThroughTheNodeTable]
+      - pkg: ./internal/dns
+        tests: [TestGrantsForwardIsDecidedAgainAtTheSendersSeq, TestGrantsTwoNodesForwardToEachOther]
+
+  - id: grants-replacement-ends-the-connections
+    rule: grants
+    why: "Editing a rule from one location to another cuts the open connections, a download among them (15.1)."
+    edits:
+      - file: internal/grant/conns.go
+        old: "if all {\n\t\t\tend = append(end, cn.ID)"
+        new: "if out, ok := live(nb, cn.EntrySrc); ok && out != want {\n\t\t\tall = true\n\t\t}\n\t\tif all {\n\t\t\tend = append(end, cn.ID)"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAReplacedOutcomeEndsNoOpenConnection]
+
+  - id: grants-alone-ignored
+    rule: grants
+    why: "The answer names the pair peer although the peer holds no copy, so a connection there is closed (15.1)."
+    edits:
+      - file: internal/dns/handler.go
+        old: "case res.Alone:"
+        new: "case res.Alone && false:"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestGrantsCrossingForwardsAreRefusedAndBothAlone, TestGrantsForwards, TestADownAnswerNamesOneNode]
+
+  - id: grants-ninth-holder-not-counted-as-more
+    rule: grants
+    why: "When the eight recorded holders end, the connections of a ninth tenant are cut (15.1)."
+    edits:
+      - file: internal/grant/table.go
+        old: "hs, h.More = hs[:8], true"
+        new: "hs = hs[:8]"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestGrantVectorsThroughTheNodeTable]
+
+  - id: grants-page-of-the-old-holder-after-a-restart
+    rule: grants
+    why: "Right after a restart of dns, a device still holding another tenant's answer is shown that the newest holder's page (15.1)."
+    edits:
+      - file: internal/dns/grants.go
+        old: ">= grant.MaxProxyTTL*time.Second {"
+        new: ">= 0 {"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestGrantsBrandedBlocks]
+
+  - id: grants-shared-entry-charged-to-one-account
+    rule: grants
+    why: "The connections of an entry several accounts hold are charged to the newest, so one tenant fills the Endpoint cap of another (15.1, 15.4 G2)."
+    edits:
+      - file: internal/grant/conns.go
+        old: "kind: h.Out.Kind, shared: h.Accounts > 1}"
+        new: "kind: h.Out.Kind, shared: false}"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestChargeSingleAndShared, TestSharedConnectionOfOneSourceFollowsTheShareRule, TestGrantVectorsThroughTheNodeTable]
+
+  - id: grants-shared-means-several-endpoints
+    rule: grants
+    why: "One account that uses two of its Endpoints for one name is taken for two, and gets the shared part beside its own (15.4 G2)."
+    edits:
+      - file: internal/grant/conns.go
+        old: "kind: h.Out.Kind, shared: h.Accounts > 1}"
+        new: "kind: h.Out.Kind, shared: h.Endpoints > 1}"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestGrantVectorsThroughTheNodeTable]
+
+  - id: grants-width-unique-by-entries
+    rule: grants
+    why: "A width match is refused to a tenant whose own entries are several, or given where two tenants share one entry (15.1)."
+    edits:
+      - file: internal/grant/table.go
+        old: "if b == nil || len(b.sum) != 1 {"
+        new: "if b == nil || len(b.ents) != 1 {"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestWidenedLookupPicksTheLowestSource, TestGrantVectorsThroughTheNodeTable]
+
+  - id: grants-wildcard-rule-widens
+    rule: grants
+    why: "A Grant of a wildcard rule opens for every address of the /24 or the operator (15.1)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "Widenable: f.Widenable}"
+        new: "Widenable: true}"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAWildcardRuleNeverWidensItsGrant]
+
+  - id: grants-forwarded-put-judged-as-unvalidated
+    rule: grants
+    why: "The peer writes no forwarded Grant, so a device that moves to it is closed (T-053, 15.1)."
+    edits:
+      - file: internal/dns/grantfwd.go
+        old: "client, sender), Validated: true,"
+        new: "client, sender), Validated: false,"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestGrantsForwardExpiryCrossesInHubTime, TestGrantsPeerRemovedOrEmptiedIsRefusedAndLeftOut, TestGrantsForwardIsDecidedAgainAtTheSendersSeq]
+
+  - id: grants-forwarded-holder-with-no-origin
+    rule: grants
+    why: "A copy of the peer counts as a decision of this node, so revoking the peer does not end it (15.1)."
+    edits:
+      - file: internal/dns/grantfwd.go
+        old: "holderFor(st, &fin, claim, client, sender)"
+        new: "holderFor(st, &fin, claim, client, [16]byte{})"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestGrantsPeerRemovedOrEmptiedIsRefusedAndLeftOut, TestGrantsForwardIsDecidedAgainAtTheSendersSeq, TestGrantsTwoNodesForwardToEachOther]
+
+  - id: grants-forwarded-holders-take-the-whole-cap
+    rule: grants
+    why: "Grants planted by the peer fill an Endpoint and its own queries get none (15.1)."
+    edits:
+      - file: internal/grant/table.go
+        old: "case h.forwarded() && c.fwd >= max(capE/t.lim.EndpointForwardDiv, 1):\n\t\treturn ReasonEndpointCap\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestForwardedHolderUsesItsOwnRoom, TestGrantVectorsThroughTheNodeTable]
+
+  - id: grants-forwards-leave-one-account-at-a-time-to-the-end
+    rule: grants
+    why: "One account that floods forwards delays the first Grant of every other to the peer (15.4 G2)."
+    edits:
+      - file: internal/grant/forward.go
+        old: "} else {\n\t\tc.next++\n\t}"
+        new: "}"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestFwdQueueServesAccountsInTurn, TestARestartOfThePeerOffersEachAskedHolderOnce]
+
+  - id: grants-forwarded-room-with-no-share
+    rule: grants
+    why: "One account that the peer forwards for takes the whole forwarded room of the node (15.4 G2)."
+    edits:
+      - file: internal/grant/table.go
+        old: "if h.forwarded() && !t.nodeFw.add(h.Account) {\n\t\tt.node.sub(h.Account)\n\t\tt.fullAt.Store(t.now().Unix())\n\t\treturn ReasonNodeCap\n\t}"
+        new: "if h.forwarded() {\n\t\tif t.nodeFw.total >= t.nodeFw.cap {\n\t\t\tt.node.sub(h.Account)\n\t\t\tt.fullAt.Store(t.now().Unix())\n\t\t\treturn ReasonNodeCap\n\t\t}\n\t\tt.nodeFw.force(h.Account)\n\t}"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestOneAccountCannotTakeTheForwardedRoom]
+
+  - id: grants-down-location-opens-directly
+    rule: grants
+    why: "A site whose chosen location is down opens directly, from the address the customer wanted to hide (15.11)."
+    edits:
+      - file: internal/dns/locdown.go
+        old: "env := *d.env\n\tenv.Locs = allUp{}"
+        new: "if h != nil {\n\t\treturn false\n\t}\n\tenv := *d.env\n\tenv.Locs = allUp{}"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestGrantsHandlerVerdicts, TestTheDownPageThroughTheRealProxyAndBlockProcess, TestADownLocationKeepsItsRedirectAndGetsThePage]
+
+  - id: grants-down-answer-keeps-its-ttl
+    rule: grants
+    why: "A down answer is cached for its whole TTL, so the peer's address stays or stays away long after a change (15.11)."
+    edits:
+      - file: internal/dns/locdown.go
+        old: "rr.TTL = min(rr.TTL, downTTL)\n\t\tanswer"
+        new: "answer"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestADownLocationKeepsItsRedirectAndGetsThePage, TestADownAnswerNamesOneNode, TestTheDomainTestOfADownLocationSaysWhatAQueryGets]
+
+  - id: grants-down-verdict-keeps-a-target
+    rule: grants
+    why: "The verdict of a down location still names a SOCKS target, so the connection is dialled instead of getting our page (15.11)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "Account: nh.Account[:], Down: true}"
+        new: "Account: nh.Account[:], Down: true,\n\t\tTargets: []sock.Target{{Socks: \"127.0.0.20:20001\", Host: \"pub.example.com\", Port: 443}}}"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestTheDownPageThroughTheRealProxyAndBlockProcess, TestADownLocationKeepsItsRedirectAndGetsThePage, TestALocationNotYetUpShowsThePageUntilItIs]
+
+  - id: grants-down-route-ignores-the-bitmap
+    rule: grants
+    why: "A location that left the pair's set is shown as temporarily down, although nothing brings it back (15.11)."
+    edits:
+      - file: internal/dns/locdown.go
+        old: "up := routed{env: &env, look: once, real: d.real, down: true}"
+        new: "all := *stack\n\tall.PairLocs = []uint64{^uint64(0), ^uint64(0), ^uint64(0), ^uint64(0)}\n\tstack = &all\n\tup := routed{env: &env, look: once, real: d.real, down: true}"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestALocationThatIsNotUsableBypassesAndWritesNoGrant]
+
+  - id: grants-no-exit-is-no-verdict
+    rule: grants
+    why: "While no exit is listed the connection gets no verdict, so the visitor sees a broken site and no page (15.11)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "return g.downVerdict(gen, id, src, hit)\n\t}\n\texits"
+        new: "return none()\n\t}\n\texits"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestTheDownPageThroughTheRealProxyAndBlockProcess, TestADownLocationKeepsItsRedirectAndGetsThePage, TestALocationNotYetUpShowsThePageUntilItIs]
+
+  - id: grants-outcome-follows-health
+    rule: grants
+    why: "A change of health rewrites the Grant, so a flapping location churns every holder and its forwards (15.11)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "out := outcomeOf(f)\n\tif g.grantsRevoked"
+        new: "out := outcomeOf(f)\n\tif c.real != nil && out.Kind == grant.KindRedirect && !c.real.Healthy(out.Location) {\n\t\tout = grant.Outcome{Kind: grant.KindBlockPage}\n\t}\n\tif g.grantsRevoked"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestGrantsHandlerVerdicts, TestTheDownPageThroughTheRealProxyAndBlockProcess, TestADownLocationKeepsItsRedirectAndGetsThePage]
+
+  - id: grants-page-before-the-other-exits
+    rule: grants
+    why: "Auto and Random show the page although another location of their set works (15.11)."
+    edits:
+      - file: internal/dns/locdown.go
+        old: "early := !pre.Walk && !pre.Deferred && bypassedForLocation(&pre.Final)"
+        new: "early := !pre.Walk && !pre.Deferred"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestADownLocationKeepsItsRedirectAndGetsThePage, TestOtherExitsComeBeforeThePage, TestADownSetKeepsTheLocationOfItsGrant]
+
+  - id: grants-down-answer-with-both-addresses
+    rule: grants
+    why: "A down answer names both nodes, and the client that picks the one with no copy of the Grant is closed (15.11)."
+    edits:
+      - file: internal/dns/locdown.go
+        old: "if a, ok := rr.Addr(); ok && a != keep {"
+        new: "if a, ok := rr.Addr(); ok && a != keep && !a.IsValid() {"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestGrantsHandlerVerdicts, TestTheDownPageThroughTheRealProxyAndBlockProcess, TestADownLocationKeepsItsRedirectAndGetsThePage]
+
+  - id: grants-down-answer-names-the-peer-before-it-accepted
+    rule: grants
+    why: "A down answer names a peer that has not taken the Grant (15.11)."
+    edits:
+      - file: internal/dns/locdown.go
+        old: "if peer && (peerTook || !own) {"
+        new: "if peer && (peerTook || !peerTook || !own) {"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestGrantsHandlerVerdicts, TestTheDownPageThroughTheRealProxyAndBlockProcess, TestADownLocationKeepsItsRedirectAndGetsThePage]
+
+  - id: grants-receiver-accepts-a-down-location
+    rule: grants
+    why: "A node accepts a forward for a location it cannot reach, so the sender names it and its connections get nothing but a page (15.11)."
+    edits:
+      - file: internal/dns/grantfwd.go
+        old: "env := h.envFor(sv, st)\n"
+        new: "env := h.envFor(sv, st)\n\tenv.Locs = allUp{}\n"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestADownAnswerNamesOneNode, TestADownRedirectDoesNotWaitForALookup, TestADownGrantDoesNotSendAnotherTenantDirect]
+
+  - id: grants-acceptance-trusted-for-ever
+    rule: grants
+    why: "A down answer names a peer that accepted once, hours ago, and may have lost the copy (15.11)."
+    edits:
+      - file: internal/grant/table.go
+        old: " && !h.Unsure && t.now().Unix()-h.SentAt <= 2*peerFreshS"
+        new: " && !h.Unsure"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAPeersAcceptanceIsAskedAgainWhileTheLocationIsDown]
+      - pkg: ./internal/dns
+        tests: [TestADownAnswerTrustsThePeerOnlyWhileItsWordIsFresh, TestAnUnvalidatedQueryWithAnOldAcceptanceGoesToTCP]
+
+  - id: grants-old-acceptance-never-asked-again
+    rule: grants
+    why: "A peer that lost its table is never offered the Grant again while the location is down (15.11)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "req.Confirm = onPeer\n"
+        new: "req.Confirm = func(uint16) bool { return false }\n"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestADownAnswerTrustsThePeerOnlyWhileItsWordIsFresh, TestARestartedPeerGetsTheCopyBackWhileOwnProxyIsDown, TestARefusedConfirmationDoesNotMakeTheHolderAlone]
+
+  - id: grants-no-wait-for-the-peer
+    rule: grants
+    why: "A device that asks seldom finds the acceptance old every time and never reaches the other node's exits (15.11)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "g.awaitPeer(ctx, done, c.qn.Wire(), src, &res)"
+        new: "_ = done"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestADownAnswerTrustsThePeerOnlyWhileItsWordIsFresh]
+
+  - id: grants-refused-ask-makes-the-holder-alone
+    rule: grants
+    why: "A refused confirmation takes the peer's address out of the answers of a location that is up (15.11)."
+    edits:
+      - file: internal/dns/grantfwd.go
+        old: "case it.Ask && result != sock.GrantAccepted:"
+        new: "case it.Ask && result == sock.GrantUnsent:"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestARefusedConfirmationDoesNotMakeTheHolderAlone]
+
+  - id: grants-only-a-down-location-asks-the-peer
+    rule: grants
+    why: "With our own proxy not listening the answer rests on the peer, and a copy it lost is never sent again (15.11)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "(s.ProxyDown || s.ProxyBlocked || c.real"
+        new: "(s.ProxyBlocked || c.real"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestARestartedPeerGetsTheCopyBackWhileOwnProxyIsDown]
+
+  - id: grants-alone-holder-waits-its-ten-minutes
+    rule: grants
+    why: "A holder the peer refused during an outage keeps our page for ten minutes after the peer can serve (15.11)."
+    edits:
+      - file: internal/grant/table.go
+        old: "return !h.forwarded() && h.Alone && now >= h.AskAt && p.restsOnPeer(out)"
+        new: "return false && !h.forwarded() && h.Alone && now >= h.AskAt && p.restsOnPeer(out)"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAnAloneHolderIsOfferedAgainWhenOnlyThePeerCanServe]
+
+  - id: grants-outage-refusal-kept-ten-minutes
+    rule: grants
+    why: "The refusal of an offer made in an outage is kept as long as any other, so the peer is not asked when it works again (15.11)."
+    edits:
+      - file: internal/dns/grantfwd.go
+        old: "case it.Down && result == sock.GrantRefused:"
+        new: "case false && it.Down && result == sock.GrantRefused:"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestARefusalDuringAnOutageIsNotKeptForTenMinutes]
+
+  - id: grants-forwards-in-one-class
+    rule: grants
+    why: "The asks of a wide outage take the places and the rate of the first Grant of a location that works (15.11)."
+    edits:
+      - file: internal/grant/forward.go
+        old: "c := &q.first\n\tif it.Later {"
+        new: "c := &q.first\n\tif it.Later && q == nil {"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestLaterForwardsGiveWayToOtherAccounts, TestAForwardTakesThePlaceOfAnOlderOneOfItsHolder]
+
+  - id: grants-unqueued-ask-counted-as-failed
+    rule: grants
+    why: "An ask that found no place takes the trust from a copy the peer still holds (15.11)."
+    edits:
+      - file: internal/dns/grantfwd.go
+        old: "if it.Ask {\n\t\t\t// An ask that never left"
+        new: "if it.Ask && !it.Ask {\n\t\t\t// An ask that never left"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAnAskWithNoPlaceKeepsThePeersWord]
+
+  - id: grants-unvalidated-query-with-an-old-acceptance-answered
+    rule: grants
+    why: "A UDP query with no cookie is answered from an acceptance too old to believe, and queues no ask (15.11)."
+    edits:
+      - file: internal/grant/table.go
+        old: "case !(p.asks(e.out, &h, now) && now-h.SentAt > 2*peerFreshS) && !p.reoffers(e.out, &h, now):"
+        new: "case true:"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAPeersAcceptanceIsAskedAgainWhileTheLocationIsDown]
+      - pkg: ./internal/dns
+        tests: [TestAnUnvalidatedQueryWithAnOldAcceptanceGoesToTCP, TestAnAloneHolderIsOfferedAgainWhenOnlyThePeerCanServe]
+
+  - id: grants-down-joiner-recorded-with-its-own-location
+    rule: grants
+    why: "A down answer that joined another location is recorded and cut on the one it did not get (15.11)."
+    edits:
+      - file: internal/dns/handler.go
+        old: "(d.down || down(d.env, res.Out.Location)) {"
+        new: "(!d.down && down(d.env, res.Out.Location)) {"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestADownSetDoesNotReadAnotherTenantsGrant, TestTheRowOfADownJoinerNamesTheEntrysLocation]
+
+  - id: grants-down-leaf-of-another-account
+    rule: grants
+    why: "The down page is signed for something other than the account of the Grant, so the device that trusts its own root warns (15.11)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "Account: nh.Account[:], Down: true}"
+        new: "Account: nh.Endpoint[:], Down: true}"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestADownAnswerIsNotedAndItsPageConnectionIsInNoReuseRule, TestASafeSearchNameOfADownLocationEndsExitsAndNoDownPage]
+
+  - id: grants-lookup-before-the-health-is-judged
+    rule: grants
+    why: "With the node's way out down, a down Redirect waits for a lookup that hangs, and the device opens the site directly (15.11)."
+    edits:
+      - file: internal/dns/locdown.go
+        old: "if early && h.downRoute(ctx, in, stack, d, once) {"
+        new: "if early && d.env == nil && h.downRoute(ctx, in, stack, d, once) {"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestGrantsHandlerVerdicts, TestTheDownPageThroughTheRealProxyAndBlockProcess, TestADownLocationKeepsItsRedirectAndGetsThePage]
+
+  - id: grants-redo-asks-the-handlers-resolver
+    rule: grants
+    why: "The redo of an alone Grant waits again for a lookup that already failed (15.11)."
+    edits:
+      - file: internal/dns/handler.go
+        old: "e2.Self.PeerProxyUsable = false\n\t\tfinal = sharedpolicy.Decide(ctx, in, stack, &e2, d.look)"
+        new: "e2.Self.PeerProxyUsable = false\n\t\tfinal = sharedpolicy.Decide(ctx, in, stack, &e2, h.cfg.Resolver)"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestADownRedirectDoesNotWaitForALookup]
+
+  - id: grants-join-judged-with-the-real-health
+    rule: grants
+    why: "A holder whose rule holds the dead location is refused and answered with the true address, so devices behind one address go direct (15.11)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "if live.Kind == grant.KindRedirect && down(env, live.Location) {"
+        new: "if live.Kind == grant.KindRedirect && down(env, live.Location) && env == nil {"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestADownGrantDoesNotSendAnotherTenantDirect]
+
+  - id: grants-entry-stays-on-a-dead-location
+    rule: grants
+    why: "An entry that only Auto and Random hold stays on the dead location while another of their set works (15.11)."
+    edits:
+      - file: internal/grant/table.go
+        old: "case allMine || p.moves(e):"
+        new: "case allMine:"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAnEntryLeavesADeadLocationOnlyWithinEveryRule]
+      - pkg: ./internal/dns
+        tests: [TestAutoHoldersLeaveADownLocationTogether]
+
+  - id: grants-set-of-the-healthy-members
+    rule: grants
+    why: "The rule set of a holder is what was healthy when it asked, so it cannot follow the location that comes back first (15.11)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "if everyUp(stack.PairLocs, env.Locs) {\n\t\treturn f.Effective"
+        new: "if true || everyUp(stack.PairLocs, env.Locs) {\n\t\treturn f.Effective"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAutoHoldersLeaveADownLocationTogether]
+
+  - id: grants-forwarded-holder-with-no-set
+    rule: grants
+    why: "A copy of an Auto Grant holds the entry on a dead location for every local holder (15.11)."
+    edits:
+      - file: internal/dns/grantfwd.go
+        old: "req.Holder.Set = g.ruleSet(ctx, in, stack, &env, look, &fin)\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAutoHoldersLeaveADownLocationTogether]
+
+  - id: grants-joined-down-answer-not-cut
+    rule: grants
+    why: "A holder that joined a dead location is answered as if it were up, with a long TTL and no mark of the outage (15.11)."
+    edits:
+      - file: internal/dns/handler.go
+        old: "(d.down || down(d.env, res.Out.Location)) {"
+        new: "d.down {"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestADownGrantDoesNotSendAnotherTenantDirect]
+
+  - id: grants-receiver-forgives-health
+    rule: grants
+    why: "A forward joins an entry on a location this node cannot reach (15.11)."
+    edits:
+      - file: internal/dns/grantfwd.go
+        old: "Joins: g.joins(in, stack, &env, look),"
+        new: "Joins: g.joinsHere(in, stack, &env, look),"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestADownGrantDoesNotSendAnotherTenantDirect]
+
+  - id: grants-fixed-holder-moved
+    rule: grants
+    why: "A holder with a fixed location is moved to another one its rule does not name (15.11)."
+    edits:
+      - file: internal/grant/table.go
+        old: "if h.Pick == PickFixed || !slices.Contains(h.Set, p.Out.Location) {"
+        new: "if h.Pick != PickFixed && !slices.Contains(h.Set, p.Out.Location) {"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAnEntryLeavesADeadLocationOnlyWithinEveryRule]
+      - pkg: ./internal/dns
+        tests: [TestADownGrantDoesNotSendAnotherTenantDirect]
+
+  - id: grants-down-set-picks-again
+    rule: grants
+    why: "With the whole set down a new pick takes the peer out of the answer and offers the Grant again (15.11)."
+    edits:
+      - file: internal/dns/locdown.go
+        old: "ok && slices.Contains(up.final.Effective, loc) {"
+        new: "ok && slices.Contains(up.final.Effective, loc) && !ok {"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestADownSetKeepsTheLocationOfItsGrant]
+
+  - id: grants-down-set-reads-another-endpoints-grant
+    rule: grants
+    why: "An Endpoint takes the location of another tenant's Grant behind the same address (15.11)."
+    edits:
+      - file: internal/dns/locdown.go
+        old: "!ok || hit.Out.Kind != grant.KindRedirect ||\n\t\t!slices.ContainsFunc(hit.Holders, func(h grant.Holder) bool { return h.Endpoint == ep }) {"
+        new: "!ok || hit.Out.Kind != grant.KindRedirect || !slices.ContainsFunc(hit.Holders, func(h grant.Holder) bool { return h.Endpoint == ep || ep != h.Endpoint }) {"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestADownSetDoesNotReadAnotherTenantsGrant]
+
+  - id: grants-page-before-the-checks-of-the-name
+    rule: grants
+    why: "A redirected name whose answer is private gets a verdict while its location is down (15.11)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "lv := g.locs.Load()\n\tnh := hit.Holders[0]\n"
+        new: "lv := g.locs.Load()\n\tnh := hit.Holders[0]\n\tif !lv.Healthy(hit.Out.Location) {\n\t\treturn g.downVerdict(gen, id, src, hit)\n\t}\n"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAnIranianAddressOfADownRedirectStillGoesDirect, TestAPrivateAnswerOfADownRedirectGetsNoPage]
+
+  - id: grants-iranian-address-waits-for-the-location
+    rule: grants
+    why: "An Iranian address of a redirected name gets the page while the location is down, although it goes direct (15.11)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "if lv.usable() && lv.direct != \"\" {"
+        new: "if lv.Healthy(hit.Out.Location) && lv.direct != \"\" {"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAnIranianAddressOfADownRedirectStillGoesDirect]
+
+  - id: grants-domain-test-without-the-down-route
+    rule: grants
+    why: "The Domain Test says a down Redirect opens directly while a query gets the page (15.11)."
+    edits:
+      - file: internal/dns/domaintest.go
+        old: "h.decide(ctx, in, stack, &d, h.cfg.Resolver)\n"
+        new: "d.final = sharedpolicy.Decide(ctx, in, stack, d.env, h.cfg.Resolver)\n"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestTheDomainTestOfADownLocationSaysWhatAQueryGets, TestADownSetDoesNotReadAnotherTenantsGrant]
+
+  - id: grants-down-pages-with-no-cap
+    rule: grants
+    why: "Down pages are not capped, so one Endpoint fills the block process (15.11)."
+    edits:
+      - file: internal/grant/conns.go
+        old: "if !force && !pl.shared && c.blockEp[pl.ep] >= c.lim.BlockEndpoint {"
+        new: "if !force && !pl.shared && c.blockEp[pl.ep] >= c.lim.BlockEndpoint && force {"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestDownPagesAreCapped]
+
+  - id: grants-down-page-charged-to-an-exit
+    rule: grants
+    why: "A down page takes a place in the pool of an exit it never dials (15.11)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "page.Out.Kind, page.Out.Page, page.Down = grant.KindBlockPage, [32]byte{}, true"
+        new: "page.Out.Page, page.Down = [32]byte{}, true"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestTheDownPageThroughTheRealProxyAndBlockProcess, TestADownLocationKeepsItsRedirectAndGetsThePage, TestALocationNotYetUpShowsThePageUntilItIs]
+
+  - id: grants-reuse-only-connections-asked
+    rule: grants
+    why: "A cached answer of a sibling name is forgotten, and the browser carries the blocked name over the connection it opens with it (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "return n.name != name && n.kind != notePage && n.until.After(now)\n\t\t})\n\t})\n\treturn held"
+        new: "return n.name != name && n.kind != notePage && n.until.After(now)\n\t\t})\n\t})\n\treturn held && len(s.conns) < 0"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAPageIsWithheldOnlyByWhatCouldCarryItsName, TestAnUnvalidatedQueryNotesAndEndsNothing, TestPort80CountsForNothingAlsoAfterARebuild]
+      - pkg: ./internal/dns
+        tests: [TestADownAnswerIsNotedAndItsPageConnectionIsInNoReuseRule, TestAWithheldPageIsOneRowOfItsAccount, TestABrandedPageIsShownWhereNothingCanCarryTheName]
+
+  - id: grants-reuse-bound-asked-where-the-mark-is-made
+    rule: grants
+    why: "A page already given is not marked when the bound has filled, so its site is refused for ever after (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "c.marks.set(k, acct, now.Add(markLife))"
+        new: "if !c.marks.room(k, acct) {\n\t\treturn\n\t}\n\tc.marks.set(k, acct, now.Add(markLife))"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAPageAlreadyGivenIsMarkedPastTheBound]
+
+  - id: grants-reuse-the-later-end-across-kinds
+    rule: grants
+    why: "A name redirected after its page still counts as a page for as long as the page's note ran (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "if o.name == n.name && o.kind == n.kind && o.dial == n.dial && o.until.After(n.until) {"
+        new: "if o.name == n.name && o.until.After(n.until) {"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAShorterAnswerDoesNotCutTheNoteOfAnOlderOne]
+
+  - id: grants-reuse-page-given-beside-a-sibling
+    rule: grants
+    why: "A blocked name is given our address while a connection can carry it to the site, so the block does nothing (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "s != nil && c.holdsPage(s, name, from, now) ||"
+        new: "s != nil && c.holdsPage(s, name, from, now) && s == nil ||"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestOneCertificateOfGoogleIsOneSite, TestAPageIsWithheldOnlyByWhatCouldCarryItsName, TestEndsAndEndTimes]
+      - pkg: ./internal/dns
+        tests: [TestADownAnswerIsNotedAndItsPageConnectionIsInNoReuseRule, TestAWithheldPageIsOneRowOfItsAccount, TestABrandedPageIsNotShownWhileAConnectionCouldCarryTheName]
+
+  - id: grants-reuse-only-notes-asked
+    rule: grants
+    why: "An open sibling connection is forgotten once its answer has run out (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "for cn := range s.conns {\n\t\tif c.near(source{cn.EntrySrc, cn.asn}, src) {"
+        new: "for cn := range s.conns {\n\t\tif len(s.conns) < 0 && c.near(source{cn.EntrySrc, cn.asn}, src) {"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestOneCertificateOfGoogleIsOneSite, TestAnUnvalidatedQueryNotesAndEndsNothing, TestPort80CountsForNothingAlsoAfterARebuild]
+      - pkg: ./internal/dns
+        tests: [TestABrandedPageIsNotShownWhileAConnectionCouldCarryTheName]
+
+  - id: grants-reuse-one-family-for-every-name
+    rule: grants
+    why: "The connections of one site withhold the pages of every other (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "name := dotted(wire)\n\tsuffix"
+        new: "name := dotted(wire)\n\tif len(name) >= 0 {\n\t\treturn \"x\"\n\t}\n\tsuffix"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestFamily, TestEveryRewrittenNameOfGoogleIsOfItsFamily, TestAPageIsWithheldOnlyByWhatCouldCarryItsName]
+      - pkg: ./internal/dns
+        tests: [TestABrandedPageIsShownWhereNothingCanCarryTheName, TestAListedBlockOfGoogleRefusesNoConnection, TestAPageIsGivenOnlyWhereThePolicyClosesTheSite]
+
+  - id: grants-reuse-sources-not-compared
+    rule: grants
+    why: "The connections of one device withhold the pages and cut the connections of every other (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "if a.addr == b.addr {"
+        new: "if a.addr == b.addr || a.addr != b.addr {"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestSourcesAreComparedAsTheWidthMatchesThem]
+
+  - id: grants-reuse-notes-live-as-long-as-the-grant
+    rule: grants
+    why: "A page is withheld for four hours after a sibling was looked up once (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "until: now.Add(time.Duration(r.TTL)*time.Second + noteExtra)"
+        new: "until: now.Add(HolderLife)"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAPageIsWithheldOnlyByWhatCouldCarryItsName, TestEndsAndEndTimes, TestAnUnvalidatedQueryNotesAndEndsNothing]
+      - pkg: ./internal/dns
+        tests: [TestADownAnswerIsNotedAndItsPageConnectionIsInNoReuseRule, TestABrandedPageIsShownWhereNothingCanCarryTheName, TestNoSiblingConnectionOpensWhileAPageAnswerIsHeld]
+
+  - id: grants-reuse-a-names-own-note-counts
+    rule: grants
+    why: "A blocked name asked twice is refused its page by its own first answer (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "return n.name != name && n.kind != notePage && n.until.After(now)"
+        new: "return n.kind != notePage && n.until.After(now) || n.name == name"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAPageIsWithheldOnlyByWhatCouldCarryItsName]
+      - pkg: ./internal/dns
+        tests: [TestAnOfferJudgedAgainWritesNoMarkAndEndsNothing, TestABrandedPageIsShownWhereNothingCanCarryTheName]
+
+  - id: grants-reuse-end-after-the-answer
+    rule: grants
+    why: "The client has the Safe Search address before the open connection is ended, and the search goes down it (15.12)."
+    edits:
+      - file: internal/dns/handler.go
+        old: "h.grants.endBefore(r.End)"
+        new: "go func() {\n\t\ttime.Sleep(time.Second)\n\t\th.grants.endBefore(r.End)\n\t}()"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestASafeSearchNameOfADownLocationEndsExitsAndNoDownPage, TestACutEndpointGetsServfailBeforeAnyReuseRule, TestAnOfferJudgedAgainWritesNoMarkAndEndsNothing]
+
+  - id: grants-reuse-no-end-time-under-a-strict-name
+    rule: grants
+    why: "A connection opened while a strict answer is cached is never ended, so the strict name stays on it (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "if n.kind == notePage || n.kind == noteStrict && !covers(cn.Out.Dial, n.dial) {"
+        new: "if n.kind == notePage {"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestEndsAndEndTimes, TestAPageOrStrictNoteThatDoesNotFitStillCounts, TestTheStrictHostsOfGoogleDoNotEndEachOther]
+      - pkg: ./internal/dns
+        tests: [TestAConnectionOpenedUnderASearchAnswerEndsWhenTheAnswerDoes]
+
+  - id: grants-reuse-every-pair-ends
+    rule: grants
+    why: "An ordinary or an equal strict name cuts the open connections of its site (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "if kind == noteStrict {\n\t\tfor cn := range s.conns {\n\t\t\tif c.near(source{cn.EntrySrc, cn.asn}, from) && !covers(cn.Out.Dial, r.Out.Dial) && "
+        new: "if kind != notePage {\n\t\tfor cn := range s.conns {\n\t\t\tif c.near(source{cn.EntrySrc, cn.asn}, from) && "
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestEndsAndEndTimes, TestTheStrictHostsOfGoogleDoNotEndEachOther]
+      - pkg: ./internal/dns
+        tests: [TestASafeSearchNameOfADownLocationEndsExitsAndNoDownPage, TestABrandedPageIsNotShownWhileAConnectionCouldCarryTheName, TestASafeSearchNameEndsTheConnectionsItCouldRideOn]
+
+  - id: grants-reuse-dial-hosts-compared-as-strings
+    rule: grants
+    why: "Safe Search and Restricted YouTube end each other's connections about once a minute (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "if conn == want {\n\t\treturn true\n\t}"
+        new: "if conn == want || want != \"\" {\n\t\treturn conn == want\n\t}"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestTheStrictHostsOfGoogleDoNotEndEachOther]
+
+  - id: grants-reuse-strict-relation-symmetric
+    rule: grants
+    why: "A connection to the moderate host is taken to give a search name what it asks for (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "return (conn == dialSafeSearch || conn == dialRestrict) &&"
+        new: "return (conn == dialSafeSearch || conn == dialRestrict || conn == dialRestrictModerate) &&"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestTheStrictHostsOfGoogleDoNotEndEachOther]
+
+  - id: grants-reuse-rule-3-reads-ordinary-names
+    rule: grants
+    why: "A ninth ordinary name of a site refuses or ends its connections (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "later(ns.otherPage)\n\t\tlater(ns.otherStrict)"
+        new: "later(ns.otherPage)\n\t\tlater(ns.otherStrict)\n\t\tlater(ns.other)"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestANinthOrdinaryNameEndsAndRefusesNothing]
+
+  - id: grants-reuse-overflow-times-not-read
+    rule: grants
+    why: "A page or strict note that found the set full stops nothing (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "later(ns.otherPage)\n\t\tlater(ns.otherStrict)\n"
+        new: ""
+      - file: internal/grant/share.go
+        old: "return s.otherPage.After(now) || slices"
+        new: "return slices"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAPageOrStrictNoteThatDoesNotFitStillCounts]
+
+  - id: grants-reuse-no-mark
+    rule: grants
+    why: "A site whose name and blocked sibling are both in use is refused again and again (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "c.marks.set(k, acct, now.Add(markLife))"
+        new: "_, _ = k, acct"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestASiteUnderATrackersPageIsRefusedOnceAtMost, TestARefusalDoesNotComeBackAtTheNextVisit, TestManyClientsOfOneEndpointAreRefusedOnceEach]
+      - pkg: ./internal/dns
+        tests: [TestADownAnswerIsNotedAndItsPageConnectionIsInNoReuseRule, TestOneAccountsMarksWithholdNoOtherAccountsPage, TestAPassForgetsTheMarksOfAnEndpointTheImageLacks]
+
+  - id: grants-reuse-mark-not-read-by-rule-1
+    rule: grants
+    why: "A marked site is still given pages, and each one refuses its next connection (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "(r.NoPage || c.marks.live(k, now) ||"
+        new: "(r.NoPage ||"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestASiteUnderATrackersPageIsRefusedOnceAtMost, TestARefusalDoesNotComeBackAtTheNextVisit, TestManyClientsOfOneEndpointAreRefusedOnceEach]
+      - pkg: ./internal/dns
+        tests: [TestADownAnswerIsNotedAndItsPageConnectionIsInNoReuseRule, TestAPassForgetsTheMarksOfAnEndpointTheImageLacks]
+
+  - id: grants-reuse-mark-never-renewed
+    rule: grants
+    why: "A site in daily use is refused again when its first mark ends (15.12)."
+    edits:
+      - file: internal/grant/marks.go
+        old: "mk.until = until\n\t\theap.Fix"
+        new: "heap.Fix"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestARefusalDoesNotComeBackAtTheNextVisit, TestEndedMarksAreDropped, TestWhereAPageAndARedirectHaveMetNoPageIsNotedForDays]
+
+  - id: grants-reuse-mark-never-ends
+    rule: grants
+    why: "A mark holds its place and hides pages for as long as dns runs (15.12)."
+    edits:
+      - file: internal/grant/marks.go
+        old: "for len(m.due) > 0 && !m.due[0].until.After(now) {"
+        new: "for len(m.due) > 0 && !m.due[0].until.After(now) && len(m.due) < 0 {"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestEndedMarksAreDropped]
+
+  - id: grants-reuse-mark-lives-four-hours
+    rule: grants
+    why: "A site used in the morning and the evening is refused at each visit (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "markLife = 7 * 24 * time.Hour"
+        new: "markLife = 4 * time.Hour"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestARefusalDoesNotComeBackAtTheNextVisit]
+
+  - id: grants-reuse-marks-with-no-bound
+    rule: grants
+    why: "One account fills the node's marks with no limit (15.12)."
+    edits:
+      - file: internal/grant/marks.go
+        old: "if e := m.byEp[k.ep]; e != nil && (len(e.byKey) >= m.perEndpoint || e.byClient[k.client] >= m.perClient) {\n\t\treturn false\n\t}\n\treturn m.pool.hasRoom(acct, false, [16]byte{})"
+        new: "return true"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAFullBoundWithholdsThePageAndDropsNoMark, TestOneAccountCannotTakeTheNodesMarks, TestARefusedConnectionsMarkCountsInItsHoldersAccount]
+      - pkg: ./internal/dns
+        tests: [TestOneAccountsMarksWithholdNoOtherAccountsPage]
+
+  - id: grants-reuse-mark-bound-over-all
+    rule: grants
+    why: "One client's marks withhold the pages of every other client (15.12)."
+    edits:
+      - file: internal/grant/marks.go
+        old: "e.byClient[k.client] >= m.perClient"
+        new: "len(m.due) >= m.perClient"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestManyClientsOfOneEndpointAreRefusedOnceEach, TestAFullBoundWithholdsThePageAndDropsNoMark]
+
+  - id: grants-reuse-marks-of-a-gone-endpoint-kept
+    rule: grants
+    why: "A tenant that creates and deletes Endpoints leaves a set of marks behind each time (15.12)."
+    edits:
+      - file: internal/grant/marks.go
+        old: "for !known(ep) && c.forgetSome(ep) {"
+        new: "for !known(ep) && len(eps) < 0 && c.forgetSome(ep) {"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestTheMarksOfAGoneEndpointAreForgotten, TestForgettingALargeEndpointFreesTheLockBetweenBatches]
+      - pkg: ./internal/dns
+        tests: [TestAPassForgetsTheMarksOfAnEndpointTheImageLacks]
+
+  - id: grants-reuse-marks-forgotten-in-one-hold
+    rule: grants
+    why: "Every answer and verdict of the node waits while the marks of one Endpoint are dropped (15.12)."
+    edits:
+      - file: internal/grant/marks.go
+        old: "return c.marks.forget(ep, forgetBatch)"
+        new: "return c.marks.forget(ep, forgetBatch<<20)"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestForgettingALargeEndpointFreesTheLockBetweenBatches]
+
+  - id: grants-reuse-mark-of-a-query-in-no-account
+    rule: grants
+    why: "The marks a query makes count in no account's share (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "c.markLocked(k, r.Account, now)"
+        new: "c.markLocked(k, [16]byte{}, now)"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestOneAccountCannotTakeTheNodesMarks]
+      - pkg: ./internal/dns
+        tests: [TestOneAccountsMarksWithholdNoOtherAccountsPage]
+
+  - id: grants-reuse-mark-of-a-refusal-in-no-account
+    rule: grants
+    why: "The marks a refused connection makes count in no account's share (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "c.markLocked(k, h.Holders[i].Account, now)"
+        new: "c.markLocked(k, [16]byte{}, now)"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestARefusedConnectionsMarkCountsInItsHoldersAccount]
+
+  - id: grants-reuse-page-waits-for-silent-name-servers
+    rule: grants
+    why: "A blocked name hangs for as long as the site's name servers are silent, and the device asks its second resolver (15.12)."
+    edits:
+      - file: internal/dns/reuse.go
+        old: "context.WithTimeout(ctx, aWait)\n\t\tdefer cancel()\n\t\tfinal"
+        new: "context.WithTimeout(ctx, 100*aWait)\n\t\tdefer cancel()\n\t\tfinal"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestABlockedNameDoesNotHangOnTheSitesNameServers]
+
+  - id: grants-reuse-page-from-an-unanswered-lookup
+    rule: grants
+    why: "What a lookup that was never answered decided gives a page (15.12)."
+    edits:
+      - file: internal/dns/reuse.go
+        old: "if short.Err() != nil {"
+        new: "if short.Err() != nil && short.Err() == nil {"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestABlockedNameDoesNotHangOnTheSitesNameServers]
+
+  - id: grants-reuse-page-rule-left-out-of-the-query
+    rule: grants
+    why: "A blocked tracker gets a page whose note refuses the connections of its operator's sites (15.12)."
+    edits:
+      - file: internal/dns/handler.go
+        old: "noPage := res.Out.Kind == grant.KindBlockPage && !h.pageStands("
+        new: "noPage := res.Out.Kind == grant.KindBlockPage && res.Out.Kind != grant.KindBlockPage && !h.pageStands("
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAListedBlockOfGoogleRefusesNoConnection, TestAPageIsGivenOnlyWhereThePolicyClosesTheSite, TestABlockedNameDoesNotHangOnTheSitesNameServers]
+
+  - id: grants-reuse-a-list-taken-as-naming-the-site
+    rule: grants
+    why: "A filter list gives pages on names that thousands of sites load (15.12)."
+    edits:
+      - file: internal/dns/reuse.go
+        old: "return (f.Stage == sharedpolicy.StageRule || f.Stage == sharedpolicy.StageService) &&"
+        new: "return true ||"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAListedBlockOfGoogleRefusesNoConnection, TestOnlyARuleOrAServiceNamesASite]
+
+  - id: grants-reuse-a-cname-match-taken-as-named
+    rule: grants
+    why: "A match on a CNAME gives a page on the site that was asked, which may work (15.12)."
+    edits:
+      - file: internal/dns/reuse.go
+        old: "&&\n\t\tf.Flags&sharedpolicy.FlagViaCNAME == 0"
+        new: ""
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestOnlyARuleOrAServiceNamesASite]
+
+  - id: grants-reuse-the-policy-not-asked
+    rule: grants
+    why: "A page is withheld or given without asking whether the site itself is open (15.12)."
+    edits:
+      - file: internal/dns/reuse.go
+        old: "if site.Equal(qn) {"
+        new: "if site.Equal(qn) || qn != nil {"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAPageIsGivenOnlyWhereThePolicyClosesTheSite, TestABlockedNameDoesNotHangOnTheSitesNameServers]
+
+  - id: grants-reuse-the-asked-names-decision-for-the-site
+    rule: grants
+    why: "The main domain is judged as the asked name, so the page of a listed subdomain of a listed site is lost (15.12)."
+    edits:
+      - file: internal/dns/reuse.go
+        old: "of.Name, of.Trace = site, false"
+        new: "of.Trace = false"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAPageIsGivenOnlyWhereThePolicyClosesTheSite, TestABlockedNameDoesNotHangOnTheSitesNameServers]
+
+  - id: grants-reuse-no-lookup-for-a-deferred-decision
+    rule: grants
+    why: "A decision that needs the destination is read before the lookup (15.12)."
+    edits:
+      - file: internal/dns/reuse.go
+        old: "if pre.Deferred || byName"
+        new: "if pre.Deferred && !pre.Deferred || byName"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAPageIsGivenOnlyWhereThePolicyClosesTheSite, TestABlockedNameDoesNotHangOnTheSitesNameServers]
+
+  - id: grants-reuse-any-redirect-goes-through-a-location
+    rule: grants
+    why: "A redirect to an address counts as one through a location, and a named block beside it loses its page (15.12)."
+    edits:
+      - file: internal/dns/reuse.go
+        old: "return !redirectsToLocation(&final)"
+        new: "return final.Action != sharedpolicy.ActionRedirect"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAPageIsGivenOnlyWhereThePolicyClosesTheSite, TestABlockedNameDoesNotHangOnTheSitesNameServers]
+
+  - id: grants-reuse-target-not-asked-behind-a-walk
+    rule: grants
+    why: "A redirect left to the CNAME walk names no target, and the page of a named block is judged without it (15.12)."
+    edits:
+      - file: internal/dns/reuse.go
+        old: "if pre.Deferred || byName && pre.Walk && final.Action == sharedpolicy.ActionRedirect {"
+        new: "if pre.Deferred {"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAPageIsGivenOnlyWhereThePolicyClosesTheSite, TestABlockedNameDoesNotHangOnTheSitesNameServers]
+
+  - id: grants-reuse-the-newer-end-taken
+    rule: grants
+    why: "A shorter answer cuts the note of an older one that a device still holds (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "o.dial == n.dial && o.until.After(n.until) {"
+        new: "o.dial == n.dial && o.until.After(n.until) && len(s.names) < 0 {"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAShorterAnswerDoesNotCutTheNoteOfAnOlderOne]
+
+  - id: grants-reuse-asn-read-under-every-width
+    rule: grants
+    why: "Every answer pays a GeoIP lookup under the node-wide lock (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "if c.width == WidthCarrier && c.asnOf != nil {"
+        new: "if c.asnOf != nil {"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestTheASNIsAskedUnderTheCarrierWidthAlone]
+
+  - id: grants-reuse-connection-after-a-page-not-refused
+    rule: grants
+    why: "A connection for a sibling name is opened while the device holds our address for the blocked one (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "if h.Out.Kind != KindRedirect || h.Cleartext ||"
+        new: "if h.Out.Kind != KindRedirect || h.Name != \"\" || h.Cleartext ||"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAPageOrStrictNoteThatDoesNotFitStillCounts, TestNoSiblingConnectionUnderAPageNote, TestARefusalDoesNotComeBackAtTheNextVisit]
+      - pkg: ./internal/dns
+        tests: [TestADownAnswerIsNotedAndItsPageConnectionIsInNoReuseRule, TestNoSiblingConnectionOpensWhileAPageAnswerIsHeld]
+
+  - id: grants-reuse-shared-connection-refused
+    rule: grants
+    why: "One tenant's page refuses a connection that another tenant may be using (15.12, rule 6)."
+    edits:
+      - file: internal/grant/share.go
+        old: "|| !allOf(h.Holders, h.More, h.Holders[0].Endpoint) {"
+        new: "{"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestNoSiblingConnectionUnderAPageNote]
+
+  - id: grants-reuse-shared-connection-ended
+    rule: grants
+    why: "One tenant's strict answer ends a connection that another tenant may be using (15.12, rule 6)."
+    edits:
+      - file: internal/grant/share.go
+        old: "!covers(cn.Out.Dial, r.Out.Dial) && cn.onlyOf(r.Endpoint) {"
+        new: "!covers(cn.Out.Dial, r.Out.Dial) {"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestEndsAndEndTimes]
+      - pkg: ./internal/dns
+        tests: [TestAConnectionAnotherAccountMayUseIsNotEnded]
+
+  - id: grants-reuse-unvalidated-strict-note-written
+    rule: grants
+    why: "A forged query writes a page or strict note, and cuts a customer's connections (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "if !r.Validated && kind != noteOrdinary {"
+        new: "if !r.Validated && kind == notePage && s == nil {"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAnUnvalidatedQueryNotesAndEndsNothing]
+      - pkg: ./internal/dns
+        tests: [TestAForgedQueryEndsNoConnection]
+
+  - id: grants-reuse-unvalidated-ordinary-not-noted
+    rule: grants
+    why: "A client of plain DNS with no cookie caches our address for a sibling that rule 1 knows nothing of (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "if !r.Validated && kind != noteOrdinary {"
+        new: "if !r.Validated {"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAnUnvalidatedQueryNotesAndEndsNothing]
+
+  - id: grants-reuse-every-source-under-a-wide-width
+    rule: grants
+    why: "Under a wide width the connections of the whole node withhold and end each other (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "switch c.width {\n\tcase WidthPrefix24:\n\t\tp, ok"
+        new: "if c.width != WidthExact {\n\t\treturn true\n\t}\n\tswitch c.width {\n\tcase WidthPrefix24:\n\t\tp, ok"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestSourcesAreComparedAsTheWidthMatchesThem]
+
+  - id: grants-reuse-peer-left-in-the-answer
+    rule: grants
+    why: "A page or a strict answer names the pair peer, and the browser carries the name down a sibling connection open there (15.12)."
+    edits:
+      - file: internal/dns/reuse.go
+        old: "return address && !own(rr)"
+        new: "return address && !own(rr) && !address"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestADownAnswerIsNotedAndItsPageConnectionIsInNoReuseRule, TestACutEndpointGetsServfailBeforeAnyReuseRule, TestAnOfferJudgedAgainWritesNoMarkAndEndsNothing]
+
+  - id: grants-reuse-no-cut-in-the-query
+    rule: grants
+    why: "The query path keeps the whole answer and TTL that the Domain Test cuts (15.12)."
+    edits:
+      - file: internal/dns/handler.go
+        old: "shapeReuse(&final, &d.env.Self)\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestADownAnswerIsNotedAndItsPageConnectionIsInNoReuseRule, TestACutEndpointGetsServfailBeforeAnyReuseRule, TestAnOfferJudgedAgainWritesNoMarkAndEndsNothing]
+
+  - id: grants-reuse-page-ttl-not-capped
+    rule: grants
+    why: "A page or strict answer is cached for the Block or Redirect TTL, and what it does to connections lasts as long (15.12)."
+    edits:
+      - file: internal/dns/reuse.go
+        old: "capTTL(f, grant.ReuseTTL)\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestNoSiblingConnectionOpensWhileAPageAnswerIsHeld, TestAConnectionOpenedUnderASearchAnswerEndsWhenTheAnswerDoes, TestAForgedQueryEndsNoConnection]
+
+  - id: grants-reuse-answer-waits-for-a-stalled-proxy
+    rule: grants
+    why: "A proxy that stops reading holds the query of a strict name (15.12)."
+    edits:
+      - file: internal/dns/reuse.go
+        old: "select {\n\tcase <-done:\n\tcase <-t.C:\n\t}"
+        new: "<-done\n\t_ = t"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAnAnswerDoesNotWaitForAProxyThatDoesNotRead]
+
+  - id: grants-reuse-forwarded-grant-writes-a-note
+    rule: grants
+    why: "A forward of the peer withholds pages and ends connections on this node (15.12)."
+    edits:
+      - file: internal/dns/grantfwd.go
+        old: "res := g.table.Put(req)\n"
+        new: "res := g.table.Put(req)\n\tif res.Verdict == grant.Ok {\n\t\tg.conns.Answered(&grant.Reuse{Endpoint: st.id, Account: accountOf(rec, st.id), Source: src, Name: qn.Wire(), Out: out, TTL: 60, Validated: true})\n\t}\n"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAnOfferJudgedAgainWritesNoMarkAndEndsNothing, TestAForwardedGrantNotesAndEndsNothing]
+
+  - id: grants-reuse-down-page-indexed
+    rule: grants
+    why: "Our own down page counts as a connection to the site (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "if cn.pl.kind != KindRedirect || cn.Cleartext ||"
+        new: "if cn.pl.kind != KindRedirect && !cn.Down || cn.Cleartext ||"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestADownAnswerIsNotedAndItsPageConnectionIsInNoReuseRule, TestASafeSearchNameOfADownLocationEndsExitsAndNoDownPage]
+
+  - id: grants-reuse-down-page-refused-by-rule-3
+    rule: grants
+    why: "The down page of a site is refused because a sibling of it is blocked (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "if h.Out.Kind != KindRedirect || h.Cleartext ||"
+        new: "if h.Out.Kind != KindRedirect && !h.Down || h.Cleartext ||"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestADownAnswerIsNotedAndItsPageConnectionIsInNoReuseRule]
+
+  - id: grants-reuse-down-answer-ends-nothing
+    rule: grants
+    why: "The strict name of a down location ends no connection, and the search goes down the one that is open (15.12)."
+    edits:
+      - file: internal/dns/handler.go
+        old: "h.grants.endBefore(r.End)"
+        new: "if !d.down {\n\t\th.grants.endBefore(r.End)\n\t}"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestASafeSearchNameOfADownLocationEndsExitsAndNoDownPage]
+
+  - id: grants-reuse-tag-of-port-80-read-as-down
+    rule: grants
+    why: "After a restart of dns a port 80 connection and a down page are read as each other (15.12)."
+    edits:
+      - file: internal/grant/conns.go
+        old: "cn.Cleartext = flags&16 != 0"
+        new: "cn.Cleartext = flags&8 != 0"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestPort80CountsForNothingAlsoAfterARebuild, TestTheTagKeepsADownPageAndPort80Apart]
+
+  - id: grants-reuse-cleartext-flag-not-written
+    rule: grants
+    why: "After a restart of dns a port 80 connection counts as one that can be reused, and withholds pages (15.12)."
+    edits:
+      - file: internal/grant/conns.go
+        old: "if c.Cleartext {\n\t\tflags |= 16"
+        new: "if c.Cleartext && c.Down {\n\t\tflags |= 16"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestPort80CountsForNothingAlsoAfterARebuild, TestTheTagKeepsADownPageAndPort80Apart]
+
+  - id: grants-reuse-private-suffixes-used
+    rule: grants
+    why: "Names under a private suffix are sites of their own although one certificate covers them (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "for !icann {"
+        new: "for !icann && len(name) < 0 {"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestFamily, TestEveryRewrittenNameOfGoogleIsOfItsFamily, TestOneCertificateOfGoogleIsOneSite]
+
+  - id: grants-reuse-the-certificate-list-empty
+    rule: grants
+    why: "Domains that share a certificate are sites of their own, and a browser carries a blocked name over one to the other (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "if f, ok := oneCertificate[domain]; ok {"
+        new: "if f, ok := oneCertificate[domain]; ok && len(f) == 0 {"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestFamily, TestEveryRewrittenNameOfGoogleIsOfItsFamily, TestOneCertificateOfGoogleIsOneSite]
+      - pkg: ./internal/dns
+        tests: [TestAListedBlockOfGoogleRefusesNoConnection, TestAPageIsGivenOnlyWhereThePolicyClosesTheSite]
+
+  - id: grants-reuse-googleapis-its-own-family
+    rule: grants
+    why: "googleapis.com is a site of its own, and a redirected connection carries a blocked YouTube upload (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "googleapis.com cloudendpointsapis.com"
+        new: "cloudendpointsapis.com"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestFamily, TestEveryRewrittenNameOfGoogleIsOfItsFamily, TestOneCertificateOfGoogleIsOneSite]
+
+  - id: grants-reuse-youtubekids-its-own-family
+    rule: grants
+    why: "youtubekids.com is a site of its own, and its page is given beside a connection that can carry it (15.12)."
+    edits:
+      - file: internal/grant/share.go
+        old: "youtube-nocookie.com youtubekids.com youtubeeducation.com"
+        new: "youtube-nocookie.com youtubeeducation.com"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestFamily, TestOneCertificateOfGoogleIsOneSite]
+
+  - id: grants-forward-for-a-never-proxied-name-taken
+    rule: grants
+    why: "A pair peer that is out of date or compromised plants a Grant for a never-proxied name (15.1, T404-trace-2)."
+    edits:
+      - file: internal/dns/grantfwd.go
+        old: "if f.GrantKind == uint32(grant.KindRedirect) && h.cfg.NeverProxied(qn) {"
+        new: "if f.GrantKind == uint32(grant.KindRedirect) && h.cfg.NeverProxied(qn) && len(qn.Wire()) == 0 {"
+      - file: internal/dns/grantfwd.go
+        old: "env := h.envFor(sv, st)\n"
+        new: "env := h.envFor(sv, st)\n\tenv.NeverProxied = func(names.Name) bool { return false }\n"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestGrantsForwards, TestTheVerdictReadsTheRealCatalogueSet]
+
+  - id: proxy-link-takes-any-peer
+    rule: proxy
+    why: "Any process of the node reads the verdicts and drives the proxy link, whatever its uid (15.2)."
+    edits:
+      - file: internal/link/link.go
+        old: "who, err := sock.PeerRole(s.cfg.Get, c, s.cfg.ProxyUID)\n\tif err != nil {"
+        new: "who, err := sock.PeerRole(s.cfg.Get, c, s.cfg.ProxyUID)\n\tif err != nil {\n\t\twho, err = sock.WhoProxy, nil\n\t}\n\tif err != nil {"
+    must_fail:
+      - pkg: ./internal/link
+        tests: [TestPeerChecks]
+
+  - id: proxy-loop-hashes-all-recorded-bytes
+    rule: proxy
+    why: "The record bytes differ from hop to hop, so a TLS loop is not seen (15.2)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "recorded[:head], recorded[head:])"
+        new: "recorded, recorded[head:])"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAPOSTLoopEndsAtTheFifthArrivalFromTheExit]
+
+  - id: blockpage-down-frame-names-a-page
+    rule: blockpage
+    why: "The codec of serve.sock takes a down frame that names a tenant's page (15.11)."
+    edits:
+      - file: internal/agent/sock/blocksock.go
+        old: "if f.Down && len(f.PageHash) != 0 {"
+        new: "if f.Down && len(f.PageHash) > 32 {"
+    must_fail:
+      - pkg: ./internal/agent/sock
+        tests: [TestServeFrameThenRawBytes]
+
+  - id: proxy-direct-target-dialled-by-name
+    rule: proxy
+    why: "The direct target is a name that is resolved again when it is dialled, so the address that was checked is not the one dialled (15.2)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "cands = []target{{lv.direct, a.String(), grant.DirectExit}}"
+        new: "_ = a\n\t\t\t\t\tcands = []target{{lv.direct, dial.String(), grant.DirectExit}}"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestGrantsVerdictDestinations, TestAnIranianAddressOfADownRedirectStillGoesDirect, TestIranianAddressesGoDirectWhateverTheMix]
+
+  - id: proxy-gate-refusal-read-as-no-answer
+    rule: proxy
+    why: "A name whose answer the Sanity Gate refused as private is sent to the exit by name (15.2)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "if gated {\n\t\t// The Sanity Gate"
+        new: "if gated && !gated {\n\t\t// The Sanity Gate"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestGrantsVerdictGateRefusal, TestGrantsVerdictGateRefusalOnSkippedPaths, TestAPrivateAnswerOfADownRedirectGetsNoPage]
+
+  - id: proxy-guard-without-the-fib-rule
+    rule: proxy
+    why: "Xray may dial any address of the node that no table names (15.2)."
+    edits:
+      - file: internal/agent/nft/proxy.go
+        old: "\t\tmeta skuid {{.Xray}} fib daddr type { local, broadcast, anycast, multicast } drop\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/agent/nft
+        tests: [TestProxyChainsAreRendered]
+
+  - id: proxy-guard-without-the-node-addresses
+    rule: proxy
+    why: "Xray may dial the addresses of the nodes and the panel (15.2)."
+    edits:
+      - file: internal/agent/nft/proxy.go
+        old: "\t\tmeta skuid {{.Xray}} ip daddr { {{range $i, $p := .Deny4}}{{if $i}}, {{end}}{{$p}}{{end}} } drop\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/agent/nft
+        tests: [TestProxyChainsAreRendered, TestIPv6AddressesAreNotListedForXray]
+
+  - id: proxy-guard-syn-flag-test
+    rule: proxy
+    why: "A SYN with another flag, which net.ipv4.tcp_ecn=1 sends, is let through the owner chain (15.2)."
+    edits:
+      - file: internal/agent/nft/proxy.go
+        old: "meta skuid {{.Xray}} tcp flags & (fin | syn | rst | ack) != syn accept"
+        new: "meta skuid {{.Xray}} tcp flags != syn accept"
+    must_fail:
+      - pkg: ./internal/agent/nft
+        tests: [TestProxyChainsAreRendered, TestXrayHasNoIPv6Egress, TestProxyChainsKeepTheRules]
+
+  - id: proxy-loop-rule-off
+    rule: proxy
+    why: "A redirected name whose server points back at us loops through the node and the exit until the caps (15.2)."
+    edits:
+      - file: internal/proxy/loop.go
+        old: "p := cn.p\n\te := p.loops.enter(m)\n"
+        new: "p := cn.p\n\tif p != nil {\n\t\treturn \"\", true\n\t}\n\te := p.loops.enter(m)\n"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAKeptTargetThatFailsIsForgotten, TestAKeptTargetThatTheVerdictDroppedIsForgotten, TestATLSLoopEndsAtTheSecondArrival]
+
+  - id: proxy-loop-limit-off-by-one
+    rule: proxy
+    why: "One hop more than the limit dials (15.2)."
+    edits:
+      - file: internal/proxy/loop.go
+        old: "if live+ended < m.limit {"
+        new: "if live+ended <= m.limit {"
+      - file: internal/proxy/loop.go
+        old: "e.need[i], hold = live+ended-m.limit+1, true"
+        new: "e.need[i], hold = live+ended-m.limit, true"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestOneTrialInATimeAmongTheEndedOnes, TestTrialsAndRecoveryStayInsideTheAccount, TestAKeptTargetIsTheAccountsOwn]
+
+  - id: proxy-loop-leaves-out-requests-with-a-body
+    rule: proxy
+    why: "A POST that leads back is not counted, and loops until the caps (15.2)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "if port == 80 {\n\t\t\t// Only now"
+        new: "if port == 80 && movable {\n\t\t\t// Only now"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAPOSTLoopEndsAtTheFifthArrivalFromTheExit, TestALoopNeverReachesAServerBehindItsSixthHop, TestRequestsWithOtherBodiesAreNotEqual]
+
+  - id: proxy-loop-closes-at-once
+    rule: proxy
+    why: "A connection over the limit is closed instead of held, so a client that only repeats itself gets no answer (15.2)."
+    edits:
+      - file: internal/proxy/loop.go
+        old: "if e.free == nil {\n\t\treturn e.only, true\n\t}"
+        new: "if e.free == nil {\n\t\treturn e.only, true\n\t}\n\tif p != nil {\n\t\tp.loops.leave(e)\n\t\treturn \"\", false\n\t}"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAnEqualRequestIsServedOnceTheExitWorksAgain, TestTheEndedRequestsOfOneTenantHoldNoOtherAtItsAddress, TestATLSLoopEndsAtTheSecondArrival]
+
+  - id: proxy-loop-waits-for-later-arrivals
+    rule: proxy
+    why: "A held connection waits for the answers of those that came after it too (15.2)."
+    edits:
+      - file: internal/proxy/loop.go
+        old: "counted := h.seq > e.seq"
+        new: "counted := h.seq > 0"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAHeldOneLosesOnlyTheRecordsItCounted]
+
+  - id: proxy-loop-requests-compared-by-headers
+    rule: proxy
+    why: "Equal headers with other bodies count as one request, and uploads wait for each other (15.2)."
+    edits:
+      - file: internal/proxy/loop.go
+        old: "rest: bytes.Clone(after[:min(len(after), loopRest)]), account"
+        new: "rest: bytes.Clone(after[:min(len(after), 0*loopRest)]), account"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAHeldOneLosesOnlyTheRecordsItCounted, TestRequestsWithOtherBodiesAreNotEqual, TestRequestsAreComparedOverTheShorterRest]
+
+  - id: proxy-loop-left-only-at-the-end
+    rule: proxy
+    why: "An answered connection that stays open holds every equal one (15.2)."
+    edits:
+      - file: internal/proxy/loop.go
+        old: "cn.gotByte.Store(true)\n\tcn.mu.Lock()\n\te := cn.loop"
+        new: "cn.gotByte.Store(true)\n\tcn.mu.Lock()\n\tvar e *loopEntry"
+      - file: internal/proxy/conn.go
+        old: "if looped != nil && !cn.gotByte.Load() {"
+        new: "if looped != nil {"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAnEqualRequestIsServedOnceTheExitWorksAgain, TestTheEndedRequestsOfOneTenantHoldNoOtherAtItsAddress, TestAKeptTargetThatFailsIsForgotten]
+
+  - id: proxy-loop-no-source-in-the-key
+    rule: proxy
+    why: "Four unanswered copies of a well known request hold it for every client of the node (15.2)."
+    edits:
+      - file: internal/proxy/loop.go
+        old: "hashOf('s', src, head)"
+        new: "hashOf('s', nil, head)"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAPOSTLoopEndsAtTheFifthArrivalFromTheExit, TestAGETLoopStaysBoundedWithOneDialAHop, TestALoopNeverReachesAServerBehindItsSixthHop]
+
+  - id: proxy-silence-moves-on-port-80
+    rule: proxy
+    why: "A slow plain page is asked of a second exit, and the site gets the request twice (15.13)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "if cn.port == 80 {\n\t\t\treturn sc, nil, false, nil\n\t\t}\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAGETLoopStaysBoundedWithOneDialAHop, TestALoopThatDialsBackLateDoesNotWalk, TestALoopBesideAnAnsweringTargetDoesNotWalk]
+      - pkg: ./internal/proxy
+        tests: [TestAGETLoopStaysBoundedWithOneDialAHop, TestALoopThatDialsBackLateDoesNotWalk, TestALoopBesideAnAnsweringTargetDoesNotWalk]
+
+  - id: proxy-target-not-kept-while-a-slow-page-waits
+    rule: proxy
+    why: "The leg of a slow page is not the connection's, so a client that leaves keeps it and its place (15.13)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "cn.target = sc\n\t\t\tcn.mu.Unlock()"
+        new: "cn.target = nil\n\t\t\tcn.mu.Unlock()"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestSweepIdleAndMemory]
+
+  - id: proxy-silent-mark-kept-after-the-target-ended
+    rule: proxy
+    why: "A leg the target ended itself is counted as a dial that goes on, and equal requests are held for nothing (15.13)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "cn.waitOver()\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestALateEndOfAPlainPageClosesAndMovesNowhere]
+      - pkg: ./internal/proxy
+        tests: [TestALateEndOfAPlainPageClosesAndMovesNowhere]
+
+  - id: proxy-lookup-ends-with-its-connection
+    rule: proxy
+    why: "A connection that ends during its lookup forgets it, and the place dns charged stays charged (15.4 G10)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "v, err := lk.lookup(p.ctx, cn.id, src, wire, port)"
+        new: "v, err := lk.lookup(cn.ctx, cn.id, src, wire, port)"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestEndDuringALookupReportsClosedAfterTheVerdict, TestAnEvictedConnectionKeepsItsLookupSlotUntilItsVerdict, TestAVerdictAfterTheTimeLimitStillReportsTheClose]
+
+  - id: proxy-closed-sent-before-the-verdict
+    rule: proxy
+    why: "A closed for an id dns does not know yet is ignored, and the place stays charged (15.4 G10)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "if kind != 0 {\n\t\t// A kind 1 connection"
+        new: "if kind != 0 || p.lk != nil {\n\t\t// A kind 1 connection"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestEndDuringALookupReportsClosedAfterTheVerdict, TestAVerdictAfterTheTimeLimitStillReportsTheClose]
+
+  - id: proxy-verdict-of-an-ended-connection-silent
+    rule: proxy
+    why: "A verdict for a connection that already ended is dropped without a word, and its place stays charged (15.4 G10)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "p.noteClosedID(cn.id)\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestEndDuringALookupReportsClosedAfterTheVerdict, TestAVerdictAfterTheTimeLimitStillReportsTheClose]
+
+  - id: blockpage-down-frame-without-down
+    rule: blockpage
+    why: "The visitor of a down location is shown the block page of a tenant in place of ours (15.11)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "PageHash: v.PageHash, Down: v.Down}"
+        new: "PageHash: v.PageHash}"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestTheDownPageThroughTheRealProxyAndBlockProcess]
+
+  - id: blockpage-soft-need-sent-as-counted
+    rule: blockpage
+    why: "The asks of down pages raise block_key_missing for accounts that never chose a page (15.11)."
+    edits:
+      - file: internal/blockpage/server.go
+        old: "Account: account, Soft: soft}"
+        new: "Account: account, Soft: soft && !soft}"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestTheDownPageThroughTheRealProxyAndBlockProcess]
+
+  - id: blockpage-agent-counts-soft-needs
+    rule: blockpage
+    why: "The agent reads a soft need as a counted one, and unanswered down pages raise a fault (15.11)."
+    edits:
+      - file: internal/agent/blockside/part.go
+        old: "p.needKey(m.NeedKey.Endpoint, m.NeedKey.Account, m.NeedKey.Soft)"
+        new: "p.needKey(m.NeedKey.Endpoint, m.NeedKey.Account, false)"
+    must_fail:
+      - pkg: ./internal/agent/blockside
+        tests: [TestSoftKeyAsksRaiseNoFault, TestCountedAskTakesTheRoomOfASoftOne, TestSoftAsksWithNoControlDoNotBackOff]
+
+  - id: blockpage-soft-need-waits-for-an-old-ask
+    rule: blockpage
+    why: "Every later down page connection waits its whole time for an ask that will not be answered (15.11)."
+    edits:
+      - file: internal/blockpage/keys.go
+        old: "if soft && !due && now.Sub(k.lastAsk[acct].at) >= KeyWait {"
+        new: "if soft && due && now.Sub(k.lastAsk[acct].at) >= KeyWait {"
+    must_fail:
+      - pkg: ./internal/blockpage
+        tests: [TestASoftNeedDoesNotWaitForAnOldAsk]
+
+  - id: blockpage-soft-asks-never-back-off
+    rule: blockpage
+    why: "An account with no root is asked for every minute for as long as anyone visits a down page (15.11)."
+    edits:
+      - file: internal/agent/blockside/part.go
+        old: "pd.softWait = min(max(2*pd.softWait, SoftAskEvery), SoftAskMax)"
+        new: "pd.softWait = 0"
+    must_fail:
+      - pkg: ./internal/agent/blockside
+        tests: [TestSoftAsksWithNoControlDoNotBackOff, TestUnansweredSoftAsksBackOff]
+
+  - id: blockpage-soft-back-off-with-no-bound
+    rule: blockpage
+    why: "The pause of the soft asks doubles without end, so a root made later is never fetched (15.11)."
+    edits:
+      - file: internal/agent/blockside/part.go
+        old: "min(max(2*pd.softWait, SoftAskEvery), SoftAskMax)"
+        new: "max(2*pd.softWait, SoftAskEvery)"
+    must_fail:
+      - pkg: ./internal/agent/blockside
+        tests: [TestUnansweredSoftAsksBackOff]
+
+  - id: blockpage-soft-wait-kept-over-a-counted-need
+    rule: blockpage
+    why: "A Branded page waits for the pause its account's down pages built up (15.11)."
+    edits:
+      - file: internal/agent/blockside/part.go
+        old: "pd.lastHard = now\n\t\t\tpd.softWait = 0\n"
+        new: "pd.lastHard = now\n"
+      - file: internal/agent/blockside/part.go
+        old: "if pd.first.IsZero() {\n\t\t\tgap = max(gap, pd.softWait)"
+        new: "if pd != nil {\n\t\t\tgap = max(gap, pd.softWait)"
+    must_fail:
+      - pkg: ./internal/agent/blockside
+        tests: [TestSoftKeyAsksRaiseNoFault, TestUnansweredSoftAsksBackOff]
+
+  - id: blockpage-pause-grows-with-control-down
+    rule: blockpage
+    why: "Asks the hub never received make the pause grow, so a key is late when the panel returns (15.11)."
+    edits:
+      - file: internal/agent/blockside/part.go
+        old: "if heard && pd.first.IsZero() {"
+        new: "if (heard || !heard) && pd.first.IsZero() {"
+    must_fail:
+      - pkg: ./internal/agent/blockside
+        tests: [TestSoftAsksWithNoControlDoNotBackOff]
+
+  - id: blockpage-pause-not-reset-at-reconnect
+    rule: blockpage
+    why: "What was asked of a hub that could not be reached is not asked again for an hour (15.11)."
+    edits:
+      - file: internal/agent/blockside/part.go
+        old: "pd.softWait, pd.lastSent = 0, time.Time{}\n"
+        new: "_ = pd\n"
+    must_fail:
+      - pkg: ./internal/agent/blockside
+        tests: [TestSoftAsksWithNoControlDoNotBackOff]
+
+  - id: blockpage-down-verdict-names-a-page
+    rule: blockpage
+    why: "The codec takes a down verdict that names a tenant's page (15.11)."
+    edits:
+      - file: internal/agent/sock/link.go
+        old: "if v.Down && len(v.PageHash) != 0 {"
+        new: "if v.Down && len(v.PageHash) > 32 {"
+    must_fail:
+      - pkg: ./internal/agent/sock
+        tests: [TestLinkRefusesWhatItMust]
+
+  - id: blockpage-down-proxy-verdict-taken
+    rule: blockpage
+    why: "The codec takes a kind 1 verdict marked down (15.11)."
+    edits:
+      - file: internal/agent/sock/link.go
+        old: "len(v.PageHash) != 0 || v.Down {\n\t\t\treturn errors.New(\"sock: a proxy verdict carries block fields\")"
+        new: "len(v.PageHash) != 0 {\n\t\t\treturn errors.New(\"sock: a proxy verdict carries block fields\")"
+    must_fail:
+      - pkg: ./internal/agent/sock
+        tests: [TestLinkRefusesWhatItMust]
+
+  - id: proxy-block-rule-without-delay
+    rule: proxy
+    why: "A refused target is held 30 to 90 s after the CONNECT said success, and a plain request waits all of it (15.3)."
+    edits:
+      - file: internal/xray/render.go
+        old: "\"ip\": cidrs, \"delay\": 0},"
+        new: "\"ip\": cidrs},"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestARefusedTargetIsClosedAtOnce]
+
+  - id: proxy-delay-on-the-allow-rule
+    rule: proxy
+    why: "Xray refuses the whole config for a delay on an allow rule, and every location goes down (15.3)."
+    edits:
+      - file: internal/xray/render.go
+        old: "\"network\": []string{\"tcp\"}},"
+        new: "\"network\": []string{\"tcp\"}, \"delay\": 0},"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestARefusedTargetIsClosedAtOnce]
+
+  - id: grants-verdict-keeps-a-removed-exit
+    rule: grants
+    why: "A list that dropped the exit during the lookup is not read again, and the connection is dialled into it (15.13)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "now := g.locs.Load()\n\tif !now.serves"
+        new: "now := lv\n\tif !now.serves"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAnExitRemovedWhileTheVerdictWaitsGetsNoVerdictAndNoCharge]
+
+  - id: grants-removed-exit-ended-by-address-alone
+    rule: grants
+    why: "A connection whose verdict is still on its way has no address in proxy, and is not ended (15.13)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "g.end(g.conns.On(gone), gone)"
+        new: "g.end(nil, gone)"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAnExitRemovedAfterTheChargeEndsTheConnectionByID, TestAConnectionMovedOntoARemovedExitIsEndedByAPass]
+
+  - id: grants-pass-without-the-stale-exits
+    rule: grants
+    why: "A connection moved onto a removed exit stays on it (15.13)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "// A `moved` may have put a connection onto an address that an earlier list removed.\n\tg.endStale()\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAConnectionMovedOntoARemovedExitIsEndedByAPass]
+
+  - id: blockpage-bundle-filed-under-the-asked-account
+    rule: blockpage
+    why: "The key of one tenant's root is filed under the account another need named, and its pages are signed with it (15.1)."
+    edits:
+      - file: internal/agent/blockside/part.go
+        old: "copy(acct[:], cb.AccountHash)\n\tk := &key{"
+        new: "copy(acct[:], cb.AccountHash)\n\tp.mu.Lock()\n\tfor asked := range p.pend {\n\t\tacct = asked\n\t}\n\tp.mu.Unlock()\n\tk := &key{"
+    must_fail:
+      - pkg: ./internal/agent/blockside
+        tests: [TestABundleIsFiledUnderItsOwnAccountNotTheAskedOne]
+
+  - id: proxy-late-end-moves-on
+    rule: proxy
+    why: "A plain page whose target ends the leg late is asked of the next exit, and the site gets the request twice (15.13)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "if cn.port == 80 {\n\t\t\treturn sc, nil, false, nil\n\t\t}"
+        new: "if cn.port == 80 {\n\t\t\t_ = sc.SetReadDeadline(time.Now().Add(2 * time.Second))\n\t\t\tn2, late := sc.Read(buf)\n\t\t\t_ = sc.SetReadDeadline(time.Time{})\n\t\t\tif n2 > 0 {\n\t\t\t\treturn sc, buf[:n2], false, nil\n\t\t\t}\n\t\t\tif errors.As(late, &ne) && ne.Timeout() {\n\t\t\t\treturn sc, nil, false, nil\n\t\t\t}\n\t\t\treturn fail(errNoByte, false)\n\t\t}"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestALateEndOfAPlainPageClosesAndMovesNowhere]
+
+  - id: proxy-encrypted-hello-refused
+    rule: proxy
+    why: "A ClientHello with the ECH extension is refused before its outer name is looked up, and a browser that sends one reaches no redirected site (15.13)."
+    edits:
+      - file: internal/proxy/sniff.go
+        old: "return name, rec.buf, hello, nil\n"
+        new: "for i := 0; i+3 < len(hello); i++ {\n\t\tif hello[i] == 0xfe && hello[i+1] == 0x0d && hello[i+2] == 0 {\n\t\t\treturn \"\", rec.buf, nil, errBadRequest\n\t\t}\n\t}\n\treturn name, rec.buf, hello, nil\n"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAnEncryptedClientHelloIsJudgedByItsOuterName]
+
+  - id: proxy-grants-not-told-of-the-agent
+    rule: proxy
+    why: "The dns process never takes the locations list, so no verdict has an exit (15.13)."
+    linux: true
+    edits:
+      - file: internal/querypath/querypath.go
+        old: "g.OnAgent(m)"
+        new: "_ = g"
+    must_fail:
+      - pkg: ./internal/querypath
+        tests: [TestTheProxyIsJoinedToTheLocations]
+
+  - id: proxy-grants-cannot-end-a-connection
+    rule: proxy
+    why: "dns is given no way to tell the proxy to close, so a connection into a removed exit stays open (15.13)."
+    linux: true
+    edits:
+      - file: internal/querypath/querypath.go
+        old: "Facts: j.proxyFacts, End: j.linkEnd}"
+        new: "Facts: j.proxyFacts}"
+    must_fail:
+      - pkg: ./internal/querypath
+        tests: [TestTheProxyIsJoinedToTheLocations]
+
+  - id: proxy-loop-let-go-one-keeps-its-targets
+    rule: proxy
+    why: "The one let go tries its own targets again, and a loop walks a hop each time (15.2)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "targets = []sock.Target{t}\n"
+        new: "_ = t\n"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAKeptTargetThatFailsIsForgotten, TestAKeptTargetThatTheVerdictDroppedIsForgotten, TestALoopThatDialsBackLateDoesNotWalk]
+
+  - id: grants-no-shared-part
+    rule: grants
+    why: "A connection that two accounts may be using is charged to one of them, who can then use up the other's places (15.4 G2)."
+    edits:
+      - file: internal/grant/conns.go
+        old: "shared: h.Accounts > 1}"
+        new: "shared: h.Accounts > 1 && h.Accounts == 0}"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestChargeSingleAndShared, TestSharedConnectionOfOneSourceFollowsTheShareRule, TestGrantVectorsThroughTheNodeTable]
+
+  - id: grants-reuse-live-mark-dropped-for-a-new-one
+    rule: grants
+    why: "An Endpoint with many clients drops a live mark to make room, and its redirected sites are refused again at every visit (15.12)."
+    edits:
+      - file: internal/grant/marks.go
+        old: "e.byClient[k.client] >= m.perClient) {\n\t\treturn false\n\t}"
+        new: "e.byClient[k.client] >= m.perClient) {\n\t\treturn true\n\t}"
+      - file: internal/grant/marks.go
+        old: "mk := &mark{ep: k.ep, acct: acct, key: key, until: until}"
+        new: "for _, old := range e.byKey {\n\t\tif old.key.client == k.client && e.byClient[k.client] >= m.perClient && len(e.byKey) > 1 {\n\t\t\theap.Remove(&m.due, old.at)\n\t\t\tm.unlink(old)\n\t\t\tbreak\n\t\t}\n\t}\n\tmk := &mark{ep: k.ep, acct: acct, key: key, until: until}"
+    must_fail:
+      - pkg: ./internal/grant
+        tests: [TestAFullBoundWithholdsThePageAndDropsNoMark]
+
+  - id: grants-reuse-registrable-domain-taken-for-the-main-domain
+    rule: grants
+    why: "A family of several domains is judged by the registrable domain of the asked name, so youtube.com keeps a page although google.com is redirected (15.12)."
+    edits:
+      - file: internal/dns/reuse.go
+        old: "site, err := names.FromString(grant.Family(qn.Wire()))"
+        new: "labels := qn.String()\n\tfor i, dots := len(labels)-2, 0; i >= 0; i-- {\n\t\tif labels[i] == '.' {\n\t\t\tif dots++; dots == 2 {\n\t\t\t\tlabels = labels[i+1:]\n\t\t\t\tbreak\n\t\t\t}\n\t\t}\n\t}\n\tsite, err := names.FromString(labels)"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAPageIsGivenOnlyWhereThePolicyClosesTheSite]
