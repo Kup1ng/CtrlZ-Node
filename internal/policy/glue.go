@@ -63,7 +63,10 @@ type Resolver struct {
 	// was turned away: it, or the source inside it, holds its share of an upstream's
 	// streams (p4-nodes 7.7). The fetch is shared between callers of every account,
 	// so a caller that only joined such a fetch asks once more, under its own account
-	// and source. The answer stays SERVFAIL.
+	// and source. The answer stays SERVFAIL. The Backend may give a reply with such an
+	// error: the account was turned away at one upstream and another's reply fails the
+	// name (resolve.Router.Exchange). The caller whose fetch it is gets what the reply
+	// says; a joiner asks again all the same.
 	Shed func(err error) bool
 
 	// SrcPayload is the EDNS payload size of the query sent upstream.
@@ -124,21 +127,21 @@ func (r *Resolver) Lookup(ctx context.Context, n names.Name, qtype uint16, p sha
 
 // LookupTurned is Lookup for a caller that remembers a failure (the verdict of p4b-proxy 5.3):
 // turned says the lookup was turned away because its account holds its share of an upstream's
-// streams (Shed), so nothing was asked of the name for it. The answer is Lookup's.
+// streams (Shed) and no upstream replied to it. The answer is Lookup's.
 func (r *Resolver) LookupTurned(ctx context.Context, n names.Name, qtype uint16, p sharedpolicy.ResolveParams) (
 	a *sharedpolicy.TrueAnswer, turned bool) {
 	a, mine := r.lookup(ctx, n, qtype, p)
-	if a.RCode == rcodeShed && !mine {
+	if ofAShare(a) && !mine {
 		a, mine = r.lookup(ctx, n, qtype, p)
 	}
-	if a.RCode == rcodeShed && !mine {
+	if ofAShare(a) && !mine {
 		// Two fetches of another account in a row. A third flight could be another's again, so
 		// this one is asked with no flight to join: what comes back is the caller's own, and
 		// another account's quota never decides it. Its own quota still bounds how many run.
 		a = r.alone(ctx, n, qtype, p)
 	}
-	if a.RCode == rcodeShed {
-		return failedAnswer(n), true
+	if ofAShare(a) {
+		return failedAnswer(n), a.RCode == rcodeShed
 	}
 	return a, false
 }
@@ -166,9 +169,20 @@ func (r *Resolver) alone(ctx context.Context, n names.Name, qtype uint16, p shar
 	}
 }
 
-// rcodeShed marks, between fetch and Lookup, the failed answer of a fetch whose
-// account was turned away. It is no DNS RCODE and leaves Lookup in no answer.
-const rcodeShed uint16 = 0xffff
+// rcodeShed and rcodeShedReplied mark, between fetch and Lookup, the failed answer of
+// a fetch whose account was turned away by an upstream: with the first no upstream
+// replied, with the second another one did and its reply failed the name. They are no
+// DNS RCODE and leave Lookup in no answer.
+const (
+	rcodeShed        uint16 = 0xffff
+	rcodeShedReplied uint16 = 0xfffe
+)
+
+// ofAShare says that an account's share of the streams had a part in the failure, so
+// the answer is for the caller whose fetch it was and for no other.
+func ofAShare(a *sharedpolicy.TrueAnswer) bool {
+	return a.RCode == rcodeShed || a.RCode == rcodeShedReplied
+}
 
 // lookup is one pass of Lookup: mine says that the answer is of a fetch this call
 // began, so made under this caller's own account.
@@ -234,13 +248,16 @@ func (r *Resolver) fetch(base context.Context, n names.Name, qtype uint16, p sha
 		q.IsEdns0().Option = append(q.IsEdns0().Option, subnetOption(p.ECS))
 	}
 	resp, _, err := r.Backend.Exchange(ctx, q)
-	if err != nil || resp == nil {
+	// A reply may come with an error that Shed picks. It is judged like any reply,
+	// counted and noted alike; only a failure of it is marked, for the joiners.
+	shed := err != nil && r.Shed != nil && r.Shed(err)
+	if resp == nil || (err != nil && !shed) {
 		r.failed.Add(1)
 		a := failedAnswer(n)
 		if err != nil && r.Refusal != nil && r.Refusal(err) {
 			a.RCode = sharedpolicy.RCodeRefused
 		}
-		if err != nil && r.Shed != nil && r.Shed(err) {
+		if shed {
 			a.RCode = rcodeShed
 		}
 		return a
@@ -262,12 +279,18 @@ func (r *Resolver) fetch(base context.Context, n names.Name, qtype uint16, p sha
 			r.Rejected()
 		}
 	}
-	if a.Failed {
+	mark := func(a *sharedpolicy.TrueAnswer) *sharedpolicy.TrueAnswer {
+		if shed {
+			a.RCode = rcodeShedReplied
+		}
 		return a
+	}
+	if a.Failed {
+		return mark(a)
 	}
 	if !v.OK {
 		r.noteGate(n, v.Class)
-		return failedAnswer(n)
+		return mark(failedAnswer(n))
 	}
 	_ = r.Cache.PutGen(r.Segment, key, n, a, gen)
 	return a

@@ -509,12 +509,20 @@ func TestAnEvictedConnectionKeepsItsLookupSlotUntilItsVerdict(t *testing.T) {
 	if n := r.p.refused[rLookup].Load(); n != 1 {
 		t.Fatalf("%d lookup refusals while the first is at dns", n)
 	}
-	r.verdict(&sock.LinkVerdict{ID: id1, Kind: sock.VerdictNone})
-	waitPoll(t, "the verdict frees the slot", func() bool {
+	// A lookup that ended with its connection gives its place back a moment after the eviction, which may be after the second
+	// was refused: the count above is then right by luck. So the place is watched while no verdict has come.
+	held := func() int {
 		r.p.looks.mu.Lock()
 		defer r.p.looks.mu.Unlock()
-		return r.p.looks.n == 0
-	})
+		return r.p.looks.n
+	}
+	for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		if held() != 1 {
+			t.Fatal("the evicted connection gave its lookup slot back before the verdict")
+		}
+	}
+	r.verdict(&sock.LinkVerdict{ID: id1, Kind: sock.VerdictNone})
+	waitPoll(t, "the verdict frees the slot", func() bool { return held() == 0 })
 }
 
 // The time limit of a connection (its sniff time and 5 s) ends the client and not

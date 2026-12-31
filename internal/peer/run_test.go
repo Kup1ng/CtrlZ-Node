@@ -3,7 +3,9 @@ package peer
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
+	"net/netip"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -268,7 +270,7 @@ func TestTheReleaseBeforeGoesOnAfterItsStreamEnds(t *testing.T) {
 // unsent until the wait is over. A stream that lived 30 s starts the pace again. The part's clock
 // is the test's. It fails when a dial that works resets the wait, when the wait holds the forward
 // after one short stream, when forwards dial through it after two, and when a long stream does not
-// reset it.
+// reset it, the count of short streams included: the next short one is the first again.
 func TestAServerThatEndsEveryStreamIsDialledAtAPace(t *testing.T) {
 	p := newPKI(t)
 	nodes := mkNodes(t, p, 2)
@@ -328,6 +330,115 @@ func TestAServerThatEndsEveryStreamIsDialledAtAPace(t *testing.T) {
 	dialled(5, "at the end of a long stream")
 	skew.Store(46_000)
 	dialled(6, "1 s after a long stream")
+	// One short stream after the long one is the first in a row again: a forward dials at once.
+	s.end <- struct{}{}
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		a.p.omu.Lock()
+		gone := a.p.cur == nil
+		a.p.omu.Unlock()
+		if gone {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the ended stream is still the current one")
+		}
+	}
+	a.dns.deliver(out(t, fwd(2, 1)))
+	if r := a.dns.next(t, sock.TypeGrantSent).GrantSent.Result; r != sock.GrantAccepted {
+		t.Fatalf("a forward after one short stream that followed a long one: %s", r)
+	}
+	dialled(7, "a forward after one short stream that followed a long one")
+}
+
+// A peer that was away for half a minute, as in an upgrade of the other node, leaves the stream's
+// step at 30 s, and a dial that then works does not take it back. A forward has a wait of its own
+// all the same: 2 s after two short streams, then 4, 8, 16 and 30 s, and no more than 30. The
+// part's clock is the test's. It fails when the forward's wait is the stream's, when the forward
+// dials with no wait, and when its wait does not grow or grows past 30 s.
+func TestAForwardsWaitIsNotLengthenedByFailedDials(t *testing.T) {
+	p := newPKI(t)
+	nodes := mkNodes(t, p, 2)
+	pt := mkTable(5, nodes, nil, [2]int{0, 1})
+	dir := newDir()
+	s := startServer(t, dir, nodes[1])
+	s.atOnce.Store(true)
+	var away atomic.Bool
+	away.Store(true)
+	var skew atomic.Int64 // nanoseconds
+	base := time.Now()
+	a := startRig(t, p, dir, nodes[0], pt, func(c *Config) {
+		c.Now = func() time.Time { return base.Add(time.Duration(skew.Load())) }
+		reach := c.Dial
+		c.Dial = func(ctx context.Context, local, remote netip.Addr, port int) (net.Conn, error) {
+			if away.Load() {
+				return nil, net.ErrClosed
+			}
+			return reach(ctx, local, remote, port)
+		}
+	})
+	a.env.endpoint(gidOf(1), zeroPair)
+	// paced waits until the part's pace is the one named.
+	paced := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			a.p.omu.Lock()
+			done := ok()
+			a.p.omu.Unlock()
+			if done {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal(what)
+			}
+		}
+	}
+	// Six dials of the kept stream fail, each at the end of the wait before it.
+	for i, step := range []time.Duration{1, 2, 4, 8, 16, 30} {
+		step *= time.Second
+		paced(fmt.Sprintf("failed dial %d", i+1), func() bool { return a.p.openStep == step })
+		if i == 5 {
+			away.Store(false) // the peer is back, and ends each stream at once
+		}
+		skew.Add(int64(step))
+	}
+	paced("the first short stream", func() bool { return a.p.shorts == 1 && a.p.cur == nil })
+	// sent delivers a new forward and returns what became of it.
+	var gid byte
+	sent := func() string {
+		t.Helper()
+		gid++
+		a.dns.deliver(out(t, fwd(gid, 1)))
+		for {
+			if m := a.dns.next(t, sock.TypeGrantSent).GrantSent; m.GrantID[0] == gid {
+				return m.Result
+			}
+		}
+	}
+	sent()
+	// Each forward that is due dials, and its stream is the next short one.
+	waits := []time.Duration{2, 4, 8, 16, 30, 30} // after the 2nd to the 7th short stream
+	for i, wait := range waits {
+		n, wait := i+2, wait*time.Second
+		paced(fmt.Sprintf("short stream %d", n), func() bool { return a.p.shorts == n && a.p.cur == nil })
+		// The kept stream is due 30 s on as well. Put it off, so that only a forward dials.
+		a.p.omu.Lock()
+		a.p.openAt = a.p.cfg.Now().Add(time.Hour)
+		a.p.omu.Unlock()
+		skew.Add(int64(wait - time.Millisecond))
+		if r := sent(); r != sock.GrantUnsent || s.streams.Load() != int32(n) {
+			t.Fatalf("a forward just before %v after short stream %d: %s, %d streams", wait, n, r, s.streams.Load())
+		}
+		skew.Add(int64(time.Millisecond))
+		if i < len(waits)-1 {
+			sent()
+			continue
+		}
+		s.atOnce.Store(false)
+		// The forward is written to the new stream; the peer's answer is what says it went out.
+		if r := sent(); r != sock.GrantAccepted {
+			t.Fatalf("a forward %v after short stream %d: %s", wait, n, r)
+		}
+	}
 }
 
 // A stream that was dropped but not yet paced holds the next dial's decision until its reader has

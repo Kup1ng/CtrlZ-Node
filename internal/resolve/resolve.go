@@ -408,6 +408,12 @@ func WithReplyCheck(ctx context.Context, usable func(*dns.Msg) bool) context.Con
 // a transport error, on SERVFAIL or REFUSED and on a reply the check of
 // WithReplyCheck refuses, and returns a reply it passed over when none does
 // better. The query is never changed.
+//
+// When a member had no stream for the account of this lookup (ErrStreamShare)
+// and the walk ends on a reply that fails the name (any RCODE but NOERROR and
+// NXDOMAIN, or one the check refuses), the reply comes back together with an
+// error that wraps ErrStreamShare. The reply is the caller's answer as it is; the
+// error says that another account, which shared the fetch, may not be told it.
 func (r *Router) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, string, error) {
 	if len(req.Question) != 1 {
 		return nil, "", ErrBadQuery
@@ -419,6 +425,15 @@ func (r *Router) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, string, 
 	var last, unusable *dns.Msg
 	shared := false // a member had no stream for the account of this lookup
 	usable := replycheck.From(ctx)
+	// beside is the error that goes with a reply that fails the name. Such a reply may
+	// be one that a member turned away would not have given: the account's quota had a
+	// part in it, and the caller must know.
+	beside := func() (turned error) {
+		if shared {
+			turned = fmt.Errorf("%w: another member was not asked", ErrStreamShare)
+		}
+		return turned
+	}
 	cands, npref := r.candidates(rt)
 	for i, m := range cands {
 		if ctx.Err() != nil {
@@ -477,15 +492,19 @@ func (r *Router) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, string, 
 			}
 			continue
 		}
+		if resp.Rcode != dns.RcodeSuccess && resp.Rcode != dns.RcodeNameError {
+			// NOTIMP, FORMERR and the like end the walk and fail the name all the same.
+			return resp, rt, beside()
+		}
 		return resp, rt, nil
 	}
 	// With nothing better, the caller gets the reply its check refused, ahead of a
 	// SERVFAIL: it refuses it again and learns why the name failed.
 	if unusable != nil {
-		return unusable, rt, nil
+		return unusable, rt, beside()
 	}
 	if last != nil {
-		return last, rt, nil
+		return last, rt, beside()
 	}
 	if shared {
 		// The resolver asks again for a caller of another account that shared the

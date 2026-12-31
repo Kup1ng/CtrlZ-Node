@@ -885,11 +885,59 @@ mutants:
     why: A tenant whose share of the streams is full decides that another tenant's connection to the same name is closed (T404-SEC-2).
     edits:
       - file: internal/policy/glue.go
-        old: "if a.RCode == rcodeShed && !mine {\n\t\t// Two fetches"
-        new: "if a.RCode == rcodeShed && !mine && mine {\n\t\t// Two fetches"
+        old: "if ofAShare(a) && !mine {\n\t\t// Two fetches"
+        new: "if ofAShare(a) && !mine && mine {\n\t\t// Two fetches"
     must_fail:
       - pkg: ./internal/policy
         tests: [TestTwoRefusedFetchesOfAnotherAccountInARow]
+
+  - id: grants-reply-beside-a-refused-stream-says-nothing
+    rule: grants
+    why: A tenant whose share of the streams is full has the second upstream's SERVFAIL or injected address told to another tenant who shared the fetch, though that tenant's own lookup would have worked (R2-2).
+    edits:
+      - file: internal/resolve/resolve.go
+        old: 'turned = fmt.Errorf("%w: another member was not asked", ErrStreamShare)'
+        new: 'turned = nil'
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestAFailingReplyOfAWalkThatTurnedAMemberAwaySaysSo]
+      - pkg: ./internal/policy
+        tests: [TestAReplyBesideARefusedStreamIsNotToldToAnotherAccount]
+
+  - id: grants-joiner-takes-a-replied-turned-away-fetch
+    rule: grants
+    why: The failure of a fetch that one tenant's full share had a part in is taken by another tenant who joined it (R2-2).
+    edits:
+      - file: internal/policy/glue.go
+        old: 'a.RCode = rcodeShedReplied'
+        new: 'a.RCode = sharedpolicy.RCodeServFail'
+    must_fail:
+      - pkg: ./internal/policy
+        tests: [TestAReplyBesideARefusedStreamIsNotToldToAnotherAccount]
+
+  - id: grants-replied-lookup-counted-as-turned-away
+    rule: grants
+    why: A tenant over its share whose lookup another upstream did reply to is treated as never asked, so its proxied connection gets no verdict.
+    edits:
+      - file: internal/policy/glue.go
+        old: 'return failedAnswer(n), a.RCode == rcodeShed'
+        new: 'return failedAnswer(n), true'
+    must_fail:
+      - pkg: ./internal/policy
+        tests: [TestAReplyBesideARefusedStreamIsNotToldToAnotherAccount]
+
+  - id: grants-reply-that-ends-the-walk-says-nothing
+    rule: grants
+    why: A tenant whose share of the streams is full has the second upstream's NOTIMP or FORMERR told to another tenant who shared the fetch (R3-C1).
+    edits:
+      - file: internal/resolve/resolve.go
+        old: 'return resp, rt, beside()'
+        new: 'return resp, rt, nil'
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestAFailingReplyOfAWalkThatTurnedAMemberAwaySaysSo]
+      - pkg: ./internal/policy
+        tests: [TestAReplyBesideARefusedStreamIsNotToldToAnotherAccount]
 
   # --- the peer channel ---
   - id: peer-key-not-in-the-table-accepted
@@ -957,6 +1005,39 @@ mutants:
       - file: internal/peer/client.go
         old: '|| p.cfg.Now().Before(p.fwdAt) {'
         new: '|| p.cfg.Now().Before(p.fwdAt) && p.backoff < 0 {'
+    must_fail:
+      - pkg: ./internal/peer
+        tests: [TestAServerThatEndsEveryStreamIsDialledAtAPace]
+
+  - id: peer-forward-waits-the-streams-step
+    rule: peer
+    why: After the peer was away, as in an upgrade of the other node, two short streams leave every forward unsent for up to 30 s, and each holder is alone on this node.
+    edits:
+      - file: internal/peer/run.go
+        old: 'p.fwdAt = p.cfg.Now().Add(min(time.Second<<min(p.shorts-1, 5), maxBackoff))'
+        new: 'p.fwdAt = p.openAt'
+    must_fail:
+      - pkg: ./internal/peer
+        tests: [TestAForwardsWaitIsNotLengthenedByFailedDials]
+
+  - id: peer-forward-wait-past-thirty-seconds
+    rule: peer
+    why: A peer that ends streams for long holds every forward 32 s, past the longest wait of the pair's own dials.
+    edits:
+      - file: internal/peer/run.go
+        old: 'p.fwdAt = p.cfg.Now().Add(min(time.Second<<min(p.shorts-1, 5), maxBackoff))'
+        new: 'p.fwdAt = p.cfg.Now().Add(time.Second << min(p.shorts-1, 5))'
+    must_fail:
+      - pkg: ./internal/peer
+        tests: [TestAForwardsWaitIsNotLengthenedByFailedDials]
+
+  - id: peer-short-streams-counted-over-a-long-one
+    rule: peer
+    why: After a stream that lived, a single restart of the peer's dns holds every forward as if the peer had been ending streams all along.
+    edits:
+      - file: internal/peer/run.go
+        old: 'p.openStep, p.shorts, p.fwdAt = 0, 0, time.Time{}'
+        new: 'p.openStep, p.fwdAt = 0, time.Time{}'
     must_fail:
       - pkg: ./internal/peer
         tests: [TestAServerThatEndsEveryStreamIsDialledAtAPace]

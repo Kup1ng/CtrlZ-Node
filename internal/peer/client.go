@@ -150,7 +150,8 @@ func (p *Peer) sendOne(ctx context.Context, g *peerv1.GrantForward) {
 // connection returns the open stream to peer, or opens one. After a failure of its own dial the
 // next attempt of a forward waits 1 s, doubling to 30 s, and a forward that finds the wait still
 // running is unsent at once: the queue must not stand behind a dial that cannot work. The pace of
-// keepStream holds a forward back only after two short streams in a row (streamEnded).
+// keepStream does not hold a forward back; two short streams in a row do, by a wait of the
+// forwards' own (streamEnded).
 func (p *Peer) connection(ctx context.Context, v *view, peer *node) *outConn {
 	p.omu.Lock()
 	cur := p.cur

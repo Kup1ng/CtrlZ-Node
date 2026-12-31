@@ -145,7 +145,7 @@ type Peer struct {
 	openStep time.Duration
 	openAt   time.Time
 	// shorts counts the streams in a row that lived under 30 s, and from the second one a
-	// forward too dials nothing before fwdAt.
+	// forward too dials nothing before fwdAt, which is set from that count and not from openStep.
 	shorts   int
 	fwdAt    time.Time
 	reading  chan struct{}

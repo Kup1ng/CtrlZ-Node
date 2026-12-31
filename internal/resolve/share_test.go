@@ -499,3 +499,50 @@ func TestRouterPassesOverAMemberWithNoStreamForTheAccount(t *testing.T) {
 		}
 	}
 }
+
+// A reply that fails the name, of a walk on which a member had no stream for the account, comes
+// with ErrStreamShare: the member turned away might have answered, so whoever shared the fetch
+// must not be told this reply. Without such a member the same reply comes alone, and so does one
+// that ends the walk before the member is reached. Mutations caught: the error lost beside a
+// reply, the one that ends the walk included, given although no member was turned away, or the
+// reply dropped for it.
+func TestAFailingReplyOfAWalkThatTurnedAMemberAwaySaysSo(t *testing.T) {
+	shed := exchangerFunc(func(context.Context, *dns.Msg) (*dns.Msg, error) {
+		return nil, fmt.Errorf("dot: %w", ErrStreamShare)
+	})
+	replies := func(rcode int) Exchanger {
+		return exchangerFunc(func(_ context.Context, q *dns.Msg) (*dns.Msg, error) {
+			m := new(dns.Msg)
+			m.SetRcode(q, rcode)
+			return m, nil
+		})
+	}
+	// The caller's check refuses every reply that is no SERVFAIL and no REFUSED.
+	ctx := WithReplyCheck(context.Background(), func(m *dns.Msg) bool {
+		return m.Rcode != dns.RcodeSuccess
+	})
+	for name, rcode := range map[string]int{"SERVFAIL": dns.RcodeServerFailure, "REFUSED": dns.RcodeRefused,
+		"a reply the check refuses": dns.RcodeSuccess, "NOTIMP": dns.RcodeNotImplemented, "FORMERR": dns.RcodeFormatError} {
+		// The walk goes past a SERVFAIL, a REFUSED and a refused reply, and ends on any other.
+		ends := rcode == dns.RcodeNotImplemented || rcode == dns.RcodeFormatError
+		for order, members := range map[string][]Exchanger{
+			"turned away first": {shed, replies(rcode)},
+			"turned away last":  {replies(rcode), shed},
+			"none turned away":  {replies(rcode), replies(rcode)},
+		} {
+			r := newTestRouter(t, RouterConfig{Mode: commonv1.ResolveMode_RESOLVE_MODE_UPSTREAM, Upstreams: []Member{
+				{ID: id(1), X: members[0], Every: 3600 * time.Second}, {ID: id(2), X: members[1], Every: 3600 * time.Second}}})
+			resp, _, err := r.Exchange(ctx, query("a.example.com"))
+			if resp == nil || resp.Rcode != rcode {
+				t.Fatalf("%s, %s: reply %v", name, order, resp)
+			}
+			if order == "none turned away" || (ends && order == "turned away last") {
+				if err != nil {
+					t.Fatalf("%s, %s: %v", name, order, err)
+				}
+			} else if !errors.Is(err, ErrStreamShare) || errors.Is(err, ErrNoPath) {
+				t.Fatalf("%s, %s: %v", name, order, err)
+			}
+		}
+	}
+}

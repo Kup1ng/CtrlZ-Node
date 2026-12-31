@@ -147,6 +147,11 @@ func (p *Peer) holdOpen() {
 // be reached. One short stream still lets a forward dial at once, since a single restart of the
 // peer's dns ends one; from the second in a row a forward waits too, or a peer that takes each
 // forward's stream and ends it would have this node in one handshake after another.
+//
+// A forward's wait counts the short streams alone. The stream's own step (openStep) is doubled by
+// failed dials too, and a dial that works does not take it back: after a peer was away for half a
+// minute, as in an upgrade of the other node, it stands at 30 s, and two short streams would then
+// leave every holder of that half minute alone on this node.
 func (p *Peer) streamEnded(oc *outConn) {
 	p.omu.Lock()
 	defer p.omu.Unlock()
@@ -157,7 +162,8 @@ func (p *Peer) streamEnded(oc *outConn) {
 	}
 	p.holdOpen()
 	if p.shorts++; p.shorts > 1 {
-		p.fwdAt = p.openAt
+		// 2 s, 4 s, 8 s, 16 s, then 30 s. The shift is bounded, so the count may grow.
+		p.fwdAt = p.cfg.Now().Add(min(time.Second<<min(p.shorts-1, 5), maxBackoff))
 	}
 }
 
