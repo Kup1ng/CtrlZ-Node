@@ -1,0 +1,285 @@
+//go:build linux && ctrlz_xraylab
+
+package proxylab
+
+import (
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
+)
+
+// The same binary is also the two programs the lab runs beside itself.
+func TestMain(m *testing.M) {
+	roles := map[string]func() error{"tenant": runTenant, "lookups": runLookups,
+		"dials": runDials, "socket": runSocket}
+	if role := os.Getenv(envRole); role != "" {
+		f, ok := roles[role]
+		if !ok {
+			fmt.Println("unknown role")
+			os.Exit(2)
+		}
+		if err := f(); err != nil {
+			fmt.Printf("error: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// labState is what one run shares between its cases: the hub, the far side and the baseline of the
+// normal tenant. The node itself starts anew in every case.
+type labState struct {
+	hub      *hubSide
+	far      *farSide
+	dialer   *nsDialer
+	zoneFile string
+	roots    *x509.CertPool
+	baseline time.Duration
+}
+
+var (
+	shared      *labState
+	setupFailed bool
+	// skipBaseline leaves out the 20 s baseline of the tenant, for a part that judges no load.
+	skipBaseline bool
+)
+
+func setup(t *testing.T) *labState {
+	t.Helper()
+	if os.Getenv(EnvLab) != "1" {
+		// scripts/proxy-lab.sh fails a run with a skip in it, so this never reads as green there.
+		t.Skipf("%s is not set: run scripts/proxy-lab.sh on a throwaway host", EnvLab)
+	}
+	if shared != nil {
+		return shared
+	}
+	if setupFailed {
+		t.Fatal("the lab did not come up in an earlier case")
+	}
+	setupFailed = true
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: 1 << 20, Max: 1 << 20}); err != nil {
+		t.Fatalf("the descriptor limit of the lab: %v", err)
+	}
+	// The CA of the lab's own TLS servers, trusted by the host for this run only; its key is never
+	// written. scripts/proxy-lab.sh takes the file away again.
+	ca := newAuthority(t, "lab server ca")
+	if err := os.WriteFile(labCAFile, ca.pem, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run("update-ca-certificates"); err != nil {
+		t.Fatal(err)
+	}
+	s := &labState{}
+	stopNode()
+	s.hub = newHubSide(t)
+	s.far = newFarSide(t, ca)
+	writeIdentity(t, s.hub)
+	d, err := newNSDialer(nsClient, 256)
+	if err != nil {
+		t.Fatalf("the client namespace: %v", err)
+	}
+	s.dialer, s.roots = d, s.hub.zone.pool()
+	dir, err := os.MkdirTemp("", "proxylab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s.zoneFile = filepath.Join(dir, "zone-ca.pem")
+	if err := os.WriteFile(s.zoneFile, s.hub.zone.pem, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if skipBaseline {
+		shared, setupFailed = s, false
+		return s
+	}
+	// The baseline of the DNS line: the same tenant on the same node with nothing else to do.
+	s.node(t, nodeConfig(configSet(nLocations)))
+	tn := startTenant(t, s.zoneFile)
+	tn.mark(t)
+	time.Sleep(20 * time.Second)
+	base := tn.report(t)
+	tn.stop()
+	if base.DNSFailed != 0 || base.DNSOK == 0 {
+		t.Fatalf("the unloaded node does not answer the tenant: %d of %d", base.DNSOK, base.DNSSent)
+	}
+	s.baseline = time.Duration(base.DNSP99us) * time.Microsecond
+	shared, setupFailed = s, false
+	return s
+}
+
+// node starts the node with cfg and waits until it serves: the catalogue in place, every config
+// healthy, the proxy listening and a Redirect answered with the proxy's address.
+func (s *labState) node(t testing.TB, cfg *hubv1.NodeConfig) {
+	t.Helper()
+	stopNode()
+	s.hub.forget()
+	s.hub.configure(cfg)
+	startNode(t)
+	want := healthyWanted(cfg)
+	ready := eventually(150*time.Second, 500*time.Millisecond, func() bool {
+		hb := s.hub.heartbeat()
+		return hb != nil && hb.GetCatalogVersion() == 1 && hb.GetProxy().GetListening() && healthy(hb, want) == len(want)
+	})
+	if !ready {
+		hb := s.hub.heartbeat()
+		t.Fatalf("the node is not ready: catalog=%d listening=%v healthy=%d/%d agent=%s dns=%s proxy=%s xray=%s,%s",
+			hb.GetCatalogVersion(), hb.GetProxy().GetListening(), healthy(hb, want), len(want),
+			unitProp(unitAgent, "ActiveState"), unitProp(unitDNS, "ActiveState"), unitProp(unitProxy, "ActiveState"),
+			unitProp(unitXrayA, "ActiveState"), unitProp(unitXrayB, "ActiveState"))
+	}
+	var last error
+	answered := eventually(60*time.Second, 500*time.Millisecond, func() bool {
+		d, err := dialDoT(s.dialer, tenantSrc, tenantEP, s.roots)
+		if err != nil {
+			last = err
+			return false
+		}
+		defer d.close()
+		ip, _, err := d.ask(tenantName(0), 2*time.Second)
+		if err != nil {
+			last = err
+			return false
+		}
+		last = fmt.Errorf("answered %v", ip)
+		return ip.String() == proxyIP
+	})
+	if !answered {
+		t.Fatalf("no Redirect from dns: %v", last)
+	}
+}
+
+// kase is one running case: a fresh node, the normal tenant going, the memory watched.
+type kase struct {
+	t    *testing.T
+	lab  *labState
+	r    *report
+	tn   *tenant
+	mem  *memWatch
+	pids string
+}
+
+func newCase(t *testing.T, part, name string, cfg *hubv1.NodeConfig) *kase {
+	t.Helper()
+	s := setup(t)
+	r := newReport(t, part, name)
+	s.node(t, cfg)
+	k := &kase{t: t, lab: s, r: r, tn: startTenant(t, s.zoneFile), mem: watchMemory(), pids: xrayPIDs()}
+	t.Cleanup(k.mem.end)
+	k.tn.mark(t)
+	return k
+}
+
+// tenantJudged holds the window since the last mark to the tenant's two lines.
+func (k *kase) tenantJudged() {
+	k.t.Helper()
+	k.tn.report(k.t).judge(k.r, k.lab.baseline)
+}
+
+// finish judges the tenant and the memory of every unit and marks the case as run to its end.
+func (k *kase) finish() {
+	k.t.Helper()
+	k.tenantJudged()
+	k.mem.judge(k.r)
+	k.r.done()
+}
+
+func (k *kase) dot(src string, ep int) *dot {
+	k.t.Helper()
+	d, err := dialDoT(k.lab.dialer, src, ep, k.lab.roots)
+	if err != nil {
+		k.t.Fatalf("DoT for Endpoint %d: %v", ep, err)
+	}
+	k.t.Cleanup(d.close)
+	return d
+}
+
+// grantNames has the source of d ask each name, as a client does before it connects: that answer
+// is the Grant. Every answer must be the proxy's address. A source asks no faster than the
+// resolver admits one (100 a second, a burst of 200).
+func grantNames(d *dot, names []string) error {
+	var bad atomic.Int64
+	pace := newPacer(90)
+	parallel(len(names), 16, func(i int) {
+		if i >= 150 {
+			pace.wait()
+		}
+		ip, _, err := d.ask(names[i], 10*time.Second)
+		if err != nil || ip.String() != proxyIP {
+			bad.Add(1)
+		}
+	})
+	if n := bad.Load(); n != 0 {
+		return fmt.Errorf("%d of %d names were not answered with the proxy's address", n, len(names))
+	}
+	return nil
+}
+
+// grant ends the case when a name got no Grant: what follows would test nothing. It is for the
+// test's own goroutine, as grantFrom is for every other.
+func (k *kase) grant(d *dot, names []string) {
+	k.t.Helper()
+	if err := grantNames(d, names); err != nil {
+		k.t.Fatal(err)
+	}
+}
+
+// grantFrom gives the Endpoint ep its Grants for names, asked from src over one connection.
+func (k *kase) grantFrom(src string, ep int, names []string) error {
+	d, err := dialDoT(k.lab.dialer, src, ep, k.lab.roots)
+	if err != nil {
+		return fmt.Errorf("DoT for Endpoint %d: %w", ep, err)
+	}
+	defer d.close()
+	return grantNames(d, names)
+}
+
+// grantAccounts gives the accounts first to first+n-1 their Grants for the names of each, each
+// from its own source.
+func (k *kase) grantAccounts(first, n int, names func(acct int) []string) {
+	k.t.Helper()
+	var mu sync.Mutex
+	var failed error
+	parallel(n, 32, func(i int) {
+		a := first + i
+		if err := k.grantFrom(accountSrc(a), a, names(a)); err != nil {
+			mu.Lock()
+			failed = errors.Join(failed, err)
+			mu.Unlock()
+		}
+	})
+	if failed != nil {
+		k.t.Fatal(failed)
+	}
+}
+
+// accountNames are n names of an account, going round the four locations.
+func accountNames(acct, n int) []string {
+	out := make([]string, n)
+	for j := range out {
+		out[j] = fmt.Sprintf("h%d-%d.l%d.site.lab", acct, j, 1+j%nLocations)
+	}
+	return out
+}
+
+// namesAt are n names of an account that all redirect to one location.
+func namesAt(prefix string, acct, n, location int) []string {
+	out := make([]string, n)
+	for j := range out {
+		out[j] = fmt.Sprintf("%s%d-%d.l%d.site.lab", prefix, acct, j, location)
+	}
+	return out
+}
