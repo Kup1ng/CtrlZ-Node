@@ -267,6 +267,8 @@ func (n *node) startDNS(local string) { n.startDNSWith(local, nil) }
 // startDNSWith starts dns with the config a test adjusts (W8: the drain times, an observer).
 func (n *node) startDNSWith(local string, adjust func(*dnsrole.Config)) {
 	n.t.Helper()
+	// Held until the listeners are bound: see lockPorts.
+	defer lockPorts(n.t)()
 	n.ports = allocPortsAt(n.t, n.portBase)
 	ctx, cancel := context.WithCancel(context.Background())
 	n.dnsCancel, n.dnsDone = cancel, make(chan struct{})
@@ -295,6 +297,24 @@ func (n *node) startDNSWith(local string, adjust func(*dnsrole.Config)) {
 }
 
 var e2ePort atomic.Int32
+
+// lockPorts is a lock that the test processes of one machine share. allocPortsAt only probes,
+// and the mutants job runs two of these processes at once on one runner: one that probes
+// before the other's listeners are bound takes the same ports, and a dns role does not come
+// up, which reads as a failing test or a killed mutant. The lock is a name in Linux's abstract
+// socket space, so it leaves no file and the kernel frees it with a process that dies.
+func lockPorts(t testing.TB) (unlock func()) {
+	t.Helper()
+	for end := time.Now().Add(2 * time.Minute); ; time.Sleep(10 * time.Millisecond) {
+		l, err := net.Listen("unix", "@ctrlz-querypath-e2e-ports")
+		if err == nil {
+			return func() { _ = l.Close() }
+		}
+		if time.Now().After(end) {
+			t.Fatalf("the lock of the test ports: %v", err)
+		}
+	}
+}
 
 func allocPorts(t testing.TB) listen.Ports { return allocPortsAt(t, 5320) }
 

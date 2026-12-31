@@ -1,8 +1,10 @@
 # The long tests of the Node that the normal jobs do not run (P4 gate, T-559, T-551 and T-519): the flood campaign against the
 # free DNS path, the load test of the DoH and DoT upstream clients, and the memory and lookup time of an 11 million name New
-# Domains table. The test of each is behind a build tag or a variable that no job of ci.yml sets.
+# Domains table. The test of each is behind a build tag or a variable that no job of ci.yml sets. Then the four parts of the proxy
+# lab (P4b gate, T-404, T-057 and T-368): the packaged node with the pinned Xray under load, attack and fault. A branch
+# ci/loadproxy* runs these four alone, and ci/loadproxy-<part>* runs that one part.
 #
-# Each job prints its figures in the log (lines that start with FLOOD, LOAD and SCALE) and fails on the limits its test states.
+# Each job prints its figures in the log (lines that start with FLOOD, LOAD, SCALE and PROXYLOAD) and fails on the limits its test states.
 # Nothing is kept: the job log is the result. The runner shares its four processors between the load and the node's code, so
 # the figures show how the node behaves and not what the owner's servers carry.
 #
@@ -27,6 +29,8 @@ env:
 jobs:
   flood:
     name: flood lab
+    # The branches ci/loadproxy* are for the proxy lab alone.
+    if: startsWith(github.ref, 'refs/heads/ci/loadproxy') == false
     runs-on: ubuntu-24.04
     # scripts/flood-lab.sh bounds the campaign at twenty-five minutes; the rest is the packages and the build.
     timeout-minutes: 35
@@ -45,6 +49,8 @@ jobs:
 
   upstream:
     name: upstream load
+    # The branches ci/loadproxy* are for the proxy lab alone.
+    if: startsWith(github.ref, 'refs/heads/ci/loadproxy') == false
     runs-on: ubuntu-24.04
     # About ten minutes of load; the test itself stops at twenty.
     timeout-minutes: 30
@@ -61,6 +67,8 @@ jobs:
 
   table:
     name: new domains table
+    # The branches ci/loadproxy* are for the proxy lab alone.
+    if: startsWith(github.ref, 'refs/heads/ci/loadproxy') == false
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -73,3 +81,71 @@ jobs:
           cache: false
       - name: Install, search and swap an 11 million name table
         run: sh .github/ci/table-scale.sh
+
+  proxy-uids:
+    name: proxy uids
+    if: startsWith(github.ref, 'refs/heads/ci/loadproxy-') == false || startsWith(github.ref, 'refs/heads/ci/loadproxy-uids')
+    runs-on: ubuntu-24.04
+    # The script bounds the cases at fifteen minutes; the rest is the packages and the build.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Accounts, ruleset and sockets of the packaged node
+        run: sh .github/ci/proxy-lab.sh uids
+
+  proxy-load:
+    name: proxy load
+    if: startsWith(github.ref, 'refs/heads/ci/loadproxy-') == false || startsWith(github.ref, 'refs/heads/ci/loadproxy-load')
+    runs-on: ubuntu-24.04
+    # The script bounds the cases at forty-five minutes.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Load the proxy
+        run: sh .github/ci/proxy-lab.sh load
+
+  proxy-attacks:
+    name: proxy attacks
+    if: startsWith(github.ref, 'refs/heads/ci/loadproxy-') == false || startsWith(github.ref, 'refs/heads/ci/loadproxy-attacks')
+    runs-on: ubuntu-24.04
+    # The script bounds the cases at forty-five minutes.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Attack the proxy beside a normal tenant
+        run: sh .github/ci/proxy-lab.sh attacks
+
+  proxy-faults:
+    name: proxy faults
+    if: startsWith(github.ref, 'refs/heads/ci/loadproxy-') == false || startsWith(github.ref, 'refs/heads/ci/loadproxy-faults')
+    runs-on: ubuntu-24.04
+    # The script bounds the cases at sixty-five minutes: one of them waits out a real drain of ten minutes.
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Break the exits, the ruleset and dns under load
+        run: sh .github/ci/proxy-lab.sh faults

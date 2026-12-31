@@ -1,7 +1,9 @@
 # Lab topology of the node (p4-nodes 11.7, T-421)
 
-Notes for whoever builds the lab. The tests that run on it are in 11.7; this file is
-only how to get the machines to the state those tests start from.
+Notes for whoever builds the lab. No such lab is owed for T-421 itself: the four-node
+topology is held by a Go test (11.7, Plan.md D212). Machines are for the checks of 11.7
+that need them, and for the switch of the global pair before a third node joins a real
+zone. This file is only how to get the machines to the state those checks start from.
 
 ## Machines
 

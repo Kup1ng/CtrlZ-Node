@@ -8,7 +8,9 @@ package querypath_test
 // evaluator would decide is not here (Panel side): each test sends the push the
 // hub would have signed.
 //
-// Linux only, like the merge B end-to-end tests. Host ports 5400 to 5499 (not 5500 to 5599: internal/dns/listen binds there in the same go test run).
+// Linux only, like the merge B end-to-end tests. upNode's listeners take host ports 5420 to
+// 5479 (not 5500 to 5599: internal/dns/listen binds there in the same go test run), and its
+// Unbound stand-in any free port.
 
 import (
 	"context"
@@ -108,7 +110,10 @@ type upOpts struct {
 	noServerTime bool // no ServerTime is sent: the node judges by its own clock
 	clockAhead   time.Duration
 	adjust       func(*dnsrole.Config)
-	unboundPort  int
+	// entry is the log entry the node starts from, when it is not twoTenantEntry.
+	entry func(*testing.T) ([][]byte, *policyv1.ConfigEntry)
+	// prepare changes the node before its agent starts (the relays of SC 8a.11 L8).
+	prepare func(*node)
 }
 
 // failingProbes makes every probe of a peer fail at once: nothing answers there.
@@ -143,19 +148,21 @@ func upNode(t *testing.T, idx int, o upOpts) *fnode {
 	if o.probes {
 		failingProbes(n)
 	}
-	port := o.unboundPort
-	if port == 0 {
-		port = 5400 + idx
+	// Any free port: the mutants job runs two of these test processes at once on one runner.
+	fu := newFakeUnbound(t, "127.0.0.1", 0, ipV1)
+	if o.entry == nil {
+		o.entry = twoTenantEntry
 	}
-	ip := ipV1
-	fu := newFakeUnbound(t, "127.0.0.1", port, ip)
-	blobs, ent := twoTenantEntry(t)
+	blobs, ent := o.entry(t)
 	n.addEntry(blobs, ent)
 	if o.freeze {
 		n.clock.Slow()
 	}
 	if o.clockAhead != 0 {
 		n.clock.Advance(o.clockAhead)
+	}
+	if o.prepare != nil {
+		o.prepare(n)
 	}
 	n.startAgent()
 	s, err := n.hub.NextSession(15 * time.Second)

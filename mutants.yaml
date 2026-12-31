@@ -27,6 +27,7 @@ rules:
   - {id: claims, from: "p4-nodes 11.5 and T-355, a deleted claim and a spoofed source identify nobody"}
   - {id: state, from: "p4-nodes 7.2, the state and the config on disk survive damage"}
   - {id: failover, from: "SC 8a.4 and 8a.5, the push, its version floor and the panel going away"}
+  - {id: topology, from: "p4-nodes 11.7 and T-421, four nodes, four pairs and a switch of the global pair"}
   - {id: refused, from: "p4-nodes 7.2a, refused blobs and the blob window"}
   - {id: peer, from: "p4-nodes 4.5, the peer channel"}
   - {id: free, from: "SC 5.2a and 5.2b, the free path"}
@@ -458,6 +459,155 @@ mutants:
     must_fail:
       - pkg: ./internal/dnsrole
         tests: [TestPanelIsStaleOnceTheAgentIsGoneFor30Seconds]
+
+  # --- a relay on the panel's path: delayed, held and filtered bytes (SC 8a.11 L8) ---
+  - id: failover-stream-cut-before-30-seconds
+    rule: failover
+    why: "A Control stream is cut before 30 s without a ServerTime, so a path that only delays the hub cuts a healthy node (SC 8a.5)."
+    linux: true
+    edits:
+      - file: internal/agent/control/control.go
+        old: "d(&cfg.ServerTimeTimeout, 30*time.Second)"
+        new: "d(&cfg.ServerTimeTimeout, 20*time.Second)"
+    must_fail:
+      - pkg: ./internal/querypath
+        tests: [TestT541L8DelayedHubBytes]
+
+  - id: failover-a-new-stream-ends-panelstale
+    rule: failover
+    why: "A new Control stream counts as a ServerTime, so a path that passes only the node's bytes ends local mode and clients go back to a dead primary (SC 8a.5)."
+    linux: true
+    edits:
+      - file: internal/agent/hub.go
+        old: "a.streamUp.Store(up)\n\tif !up {"
+        new: "a.streamUp.Store(up)\n\tif up {\n\t\ta.lastST.Store(a.stamp())\n\t}\n\tif !up {"
+    must_fail:
+      - pkg: ./internal/querypath
+        tests: [TestT541L8DelayedHubBytes]
+
+  - id: failover-local-mode-with-the-panel-fresh
+    rule: failover
+    why: "A node that hears the hub moves answers on its own view of the peers (SC 8a.5)."
+    linux: true
+    edits:
+      - file: internal/agent/dnslink.go
+        old: "PanelStale: a.panelStale(),"
+        new: "PanelStale: true,"
+    must_fail:
+      - pkg: ./internal/querypath
+        tests: [TestT541L8DelayedHubBytes, TestT541L8HeldNodeBytes, TestT541L8FilteredTransferConnection]
+
+  - id: failover-transfers-on-the-control-connection
+    rule: failover
+    why: "Transfers share the Control connection, so a filter on one of them takes the pushes with it (SC 8a.11 L6 and L8)."
+    linux: true
+    edits:
+      - file: internal/agent/agent.go
+        old: "pool(hubconn.RoleControl), pool(hubconn.RoleTransfer), pool(hubconn.RoleUpload)"
+        new: "pool(hubconn.RoleControl), pool(hubconn.RoleControl), pool(hubconn.RoleUpload)"
+    must_fail:
+      - pkg: ./internal/querypath
+        tests: [TestT541L8FilteredTransferConnection]
+
+  - id: failover-a-stalled-transfer-keeps-its-connection
+    rule: failover
+    why: "A transfer connection that delivers nothing is kept, so every retry waits on the connection a filter has marked (SC 8a.11 L6)."
+    linux: true
+    edits:
+      - file: internal/agent/transfer/transfer.go
+        old: "\t\tc.cfg.Conn.Reset()\n\t\tcancel()"
+        new: "\t\tcancel()"
+      - file: internal/agent/transfer/transfer.go
+        old: "\t\t\tc.cfg.Conn.Reset()\n\t\t\treturn 0, hash, ErrStalled"
+        new: "\t\t\treturn 0, hash, ErrStalled"
+    must_fail:
+      - pkg: ./internal/querypath
+        tests: [TestT541L8FilteredTransferConnection]
+
+  - id: failover-an-applied-entry-drops-the-pushed-flags
+    rule: failover
+    why: "An entry that applies late forgets the withdrawal pushed meanwhile, so clients go back to a dead primary (SC 8a.4 Node apply)."
+    linux: true
+    edits:
+      - file: internal/store/push/push.go
+        old: "old := w.member\n\tw.member = pt\n"
+        new: "old := w.member\n\tw.member = pt\n\tw.flags = zone.FlagMap{}\n"
+    must_fail:
+      - pkg: ./internal/querypath
+        tests: [TestT541L8FilteredTransferConnection]
+
+  # --- four nodes: which node each Endpoint is sent to, and which node lets its clients go ---
+  - id: topology-hostname-ignores-the-pair-of-the-endpoint
+    rule: topology
+    why: "An Endpoint on a pair of its own is sent to the global pair: a node of a pair it does not belong to (8a.2 step 2)."
+    linux: true
+    edits:
+      - file: internal/dns/zoneans.go
+        old: "copy(pair[:], ep.Record.PairId)"
+        new: "_ = ep"
+    must_fail:
+      - pkg: ./internal/querypath
+        tests: [TestT421TheFourNodeTopology]
+
+  - id: topology-a-withdrawal-is-dropped
+    rule: topology
+    why: "dns builds its table without the withdrawals, so a dead node goes on being answered."
+    linux: true
+    edits:
+      - file: internal/dnsrole/env.go
+        old: "flags[id] = f.Withdrawn"
+        new: "flags[id] = f.Withdrawn && false"
+    must_fail:
+      - pkg: ./internal/querypath
+        tests: [TestT421TheFourNodeTopology]
+
+  - id: topology-a-switch-waits-for-a-push
+    rule: topology
+    why: "An entry that changes the table without a new push version is not taken up, so a switch of the global pair, which signs nothing, never moves the answer."
+    linux: true
+    edits:
+      - file: internal/dnsrole/env.go
+        old: "st.Table = tbl\n\t\t} else {"
+        new: "st.Table = tbl\n\t\t\tif old := e.table.Load(); old != nil && old.Table != nil && old.Table.Version == tbl.Version {\n\t\t\t\tst.Table = old.Table\n\t\t\t}\n\t\t} else {"
+    must_fail:
+      - pkg: ./internal/querypath
+        tests: [TestT421TheFourNodeTopology]
+
+  - id: topology-a-node-never-advertised-drains
+    rule: topology
+    why: "A node outside the global pair, or its fallback, closes the connections of its clients at every table."
+    linux: true
+    edits:
+      - file: internal/agent/dnslink.go
+        old: "wasDraining := a.drain.Draining()\n\t\ta.drain.Applied(now, built, nil, a.self)\n\t\tif a.drain.Draining() && !wasDraining {\n\t\t\ta.drainSince = now.Unix()\n\t\t} else if !a.drain.Draining() {"
+        new: "a.drain.Applied(now, built, nil, a.self)\n\t\tif !servingNow {\n\t\t\ta.drainSince = now.Unix()\n\t\t} else {"
+    must_fail:
+      - pkg: ./internal/querypath
+        tests: [TestT421TheFourNodeTopology]
+
+  - id: topology-the-drain-never-starts
+    rule: topology
+    why: "The node that a switch of the global pair leaves keeps the connections of its clients for ever."
+    linux: true
+    edits:
+      - file: internal/agent/dnslink.go
+        old: "a.drainSince = now.Unix()"
+        new: "a.drainSince = 0"
+    must_fail:
+      - pkg: ./internal/querypath
+        tests: [TestT421TheFourNodeTopology]
+
+  - id: topology-name-server-by-position
+    rule: topology
+    why: "After a node is removed, ns<slot> gives another node address than the one the parent zone glue names."
+    linux: true
+    edits:
+      - file: internal/dns/zoneans.go
+        old: "for _, n := range zone.NameServers(table) {\n\t\t\t\tif host.Name == fmt.Sprintf(\"ns%d\", n.Slot) {"
+        new: "for i, n := range zone.NameServers(table) {\n\t\t\t\tif host.Name == fmt.Sprintf(\"ns%d\", i+1) {"
+    must_fail:
+      - pkg: ./internal/querypath
+        tests: [TestT421TheFourNodeTopology]
 
   # --- refused blobs and the files dns still reads (Linux only) ---
   - id: refused-profile-not-judged-again

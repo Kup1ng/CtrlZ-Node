@@ -4,8 +4,9 @@
 # and against the release's own .dgst file, the same pin as xray-check.sh and the Panel's xray-corpus.sh (a bump of the
 # release changes the three files in one commit). Then the tests behind the build tag ctrlz_xraylab run with
 # CTRLZ_XRAY_BIN set; with the variable set a skip is a failure, so a test that never ran cannot read as green.
-# The Go tests need no nftables, no systemd and no container: they use loopback addresses (127.0.0.0/8 is all the host's own) and a
-# temporary directory. scripts/xray-systemd-lab.sh, where the tree has it, is the one part that uses the runner's systemd (T-072).
+# The Go tests need no systemd and no container: they use loopback addresses (127.0.0.0/8 is all the host's own) and a
+# temporary directory. Two of them end a socket of another process and drop packets with nftables, so they alone run as root.
+# scripts/xray-systemd-lab.sh, where the tree has it, is the one part that uses the runner's systemd (T-072).
 # The job uses sudo for that script, to put two public IPv4 addresses and one IPv6 address on lo and to let a test
 # bind port 80: the cases where the direct outbound must dial need an address its rules allow, and a runner has none (T-057, T-528).
 set -eu
@@ -77,15 +78,32 @@ if [ -f internal/xray/direct_xraylab_test.go ]; then
   sudo sysctl -q -w net.ipv4.ip_unprivileged_port_start=80
   export CTRLZ_LAB_PUBLIC_ADDRS=11.255.0.1,11.255.0.2 CTRLZ_LAB_PUBLIC_ADDR6=2a00:ffff::1
 fi
+if [ -f internal/proxy/gone_xraylab_test.go ]; then
+  tests_proxy="${tests_proxy:+$tests_proxy }TestLabAGoneClientEndsTheSitesConnectionThroughARealExit TestLabAHalfClosedDownloadArrivesWholeThroughARealExit"
+fi
+if [ -f internal/xray/pass_xraylab_test.go ]; then
+  tests_xray="$tests_xray TestLabTheHeartbeatShowsAConfigWhileThePassGoesOn"
+fi
+# SOCK_DESTROY and the packet filter need CAP_NET_ADMIN.
+tests_root=""
+if [ -f internal/xray/stalled_xraylab_test.go ]; then
+  tests_root="TestLabAnUploadThatStalledOutlivesItsLegAndIsEnded TestTheKernelEndsAStalledUpload"
+  command -v nft >/dev/null 2>&1 || {
+    sudo apt-get update -qq
+    sudo apt-get install -y -qq --no-install-recommends nftables
+  }
+fi
 export CTRLZ_XRAY_BIN="$bin"
 status=0
+# run PKG NAMES [WRAPPER]: a wrapper is what go test starts the test binary with.
 run() {
   pkg=$1
   names=$2
+  as=${3:-}
   re="^($(echo "$names" | sed 's/ /|/g'))\$"
-  log="$work/$(echo "$pkg" | tr '/.' '__').log"
+  log="$work/$(echo "$pkg" | tr '/.' '__')${as:+-root}.log"
   # One test at a time on a shared runner: each starts real Xray processes and binds ports of 127.0.0.20 and 127.0.0.21.
-  go test -tags ctrlz_xraylab -count=1 -p 1 -parallel 1 -timeout 20m -run "$re" -v "$pkg" >"$log" 2>&1 || status=$?
+  go test ${as:+-exec "$as"} -tags ctrlz_xraylab -count=1 -p 1 -parallel 1 -timeout 20m -run "$re" -v "$pkg" >"$log" 2>&1 || status=$?
   cat "$log"
   for n in $names; do
     if grep -q -- "--- SKIP: $n" "$log"; then
@@ -99,6 +117,7 @@ run() {
 }
 run ./internal/xray "$tests_xray"
 run ./internal/resolve "$tests_resolve"
+[ -z "$tests_root" ] || run ./internal/xray "$tests_root" "sudo -E"
 [ -z "$tests_dns" ] || run ./internal/dns "$tests_dns"
 [ -z "$tests_proxy" ] || run ./internal/proxy "$tests_proxy"
 # T-072 under the runner's own systemd: the packaged unit, killed for real. The script judges its own tests, a skip included.
