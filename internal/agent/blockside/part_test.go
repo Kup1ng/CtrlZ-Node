@@ -935,3 +935,28 @@ func TestUnansweredSoftAsksBackOff(t *testing.T) {
 	r.p.check()
 	after(AskEvery, true, 9)
 }
+
+// p4b-proxy 15.1: a key is filed under the account its bundle names, never under the one that was
+// asked for. The hub picks the root by the Endpoint of the need, so the two differ when an
+// Endpoint is named beside another tenant's account, and A's account would then sign with B's root.
+//
+// Mutation: the bundle filed under the asked account.
+func TestABundleIsFiledUnderItsOwnAccountNotTheAskedOne(t *testing.T) {
+	r := newRig(t)
+	b := newIssuer(t, "B")
+	r.connectBlock()
+	r.recv() // epoch
+	r.needKey(id16(7), id16(2))
+	eventually(t, func() bool { return len(r.sentMsgs()) == 1 })
+	if err := r.p.Bundle(b.bundle(t, r.node, id16(3), epoch1, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if m := r.recv(); !bytes.Equal(m.Intermediate.Account, id16(3)) {
+		t.Fatal("B's key was not handed over under B's account")
+	}
+	// B's account is served from memory: with the key filed elsewhere nothing answers here.
+	r.needKey(id16(8), id16(3))
+	if m := r.recv(); !bytes.Equal(m.Intermediate.Account, id16(3)) {
+		t.Fatal("the key of B's account is not B's")
+	}
+}

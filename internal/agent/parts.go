@@ -125,15 +125,22 @@ type DNS struct {
 	// message of each: a slot is the whole list each time, so an older one has no
 	// use and replaying it after a newer one would put the stale list back.
 	held []*sock.Msg
+	// run is that of the dns process that connected last (p4b-proxy 4.5), and onRun what is told
+	// when another one does. It is kept while no dns is connected: a dns that is away, or comes
+	// back as the same process, still holds what it held.
+	run    [16]byte
+	hasRun bool
+	onRun  []func()
 	// panics counts the subscribers that panicked.
 	panics atomic.Uint64
 }
 
-// Publish sets a state slot of agent.sock (`locations`, the only slot a part
-// owns): dns gets it now if it is connected, and with every later snapshot.
+// Publish sets a state slot of agent.sock (`locations` of the xray part, `peer_run` of the peer
+// part, the only slots a part owns): dns gets it now if it is connected, and with every later
+// snapshot.
 func (d *DNS) Publish(m *sock.Msg) error {
-	if m.Type != sock.TypeLocations {
-		return errors.New("agent: only the locations slot is published by a part")
+	if m.Type != sock.TypeLocations && m.Type != sock.TypePeerRun {
+		return errors.New("agent: a part publishes the locations and peer_run slots alone")
 	}
 	// Checked before the server exists too: otherwise the same message is accepted
 	// early and refused later, and the replay in bind would drop it with nobody told.
@@ -190,6 +197,43 @@ func (d *DNS) Send(m *sock.Msg) bool {
 	srv := d.srv
 	d.mu.Unlock()
 	return srv != nil && srv.Send(m)
+}
+
+// Run is the run of the dns process that connected last, false before any has.
+func (d *DNS) Run() ([16]byte, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.run, d.hasRun
+}
+
+// OnRun registers f, called when a dns process other than the last one has connected. It is
+// called on the goroutine of that connection before anything it sends is read, and must not block.
+func (d *DNS) OnRun(f func()) {
+	d.mu.Lock()
+	d.onRun = append(slices.Clone(d.onRun), f)
+	d.mu.Unlock()
+}
+
+// noteRun takes the run of the process behind a new connection of agent.sock.
+func (d *DNS) noteRun(run [16]byte) {
+	d.mu.Lock()
+	if d.hasRun && d.run == run {
+		d.mu.Unlock()
+		return
+	}
+	d.run, d.hasRun = run, true
+	fs := d.onRun
+	d.mu.Unlock()
+	for _, f := range fs {
+		func() {
+			defer func() {
+				if recover() != nil {
+					notePanic(&d.panics, "a subscriber of the dns run")
+				}
+			}()
+			f()
+		}()
+	}
 }
 
 // Subscribe registers f for the P4b messages dns sends (`grant_res`, `grant_out`,

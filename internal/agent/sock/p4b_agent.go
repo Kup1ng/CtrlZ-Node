@@ -8,8 +8,8 @@ import (
 // The P4b types of agent.sock (p4b-proxy 2.1). They travel in the same Msg and the
 // same frames as P4's; only the sizes below are new.
 //
-//	agent -> dns: locations (a state slot, the whole list each time), grant_in and
-//	              grant_sent (events)
+//	agent -> dns: locations (a state slot, the whole list each time), peer_run (a state
+//	              slot, 4.5), grant_in and grant_sent (events)
 //	dns -> agent: grant_res, grant_out, proxy_state
 const (
 	TypeLocations  = "locations"
@@ -18,6 +18,7 @@ const (
 	TypeGrantRes   = "grant_res"
 	TypeGrantOut   = "grant_out"
 	TypeProxyState = "proxy_state"
+	TypePeerRun    = "peer_run"
 )
 
 // Caps of the P4b agent.sock messages.
@@ -90,6 +91,14 @@ type GrantSent struct {
 	Result  string `json:"res"`
 }
 
+// PeerRun names the dns process of the pair peer that the agent's stream goes to: the node
+// (16 bytes) and the run its stream showed (16 bytes, 4.5). A run other than the one dns knows
+// means that what the peer held for it is gone.
+type PeerRun struct {
+	Node []byte `json:"node"`
+	Run  []byte `json:"run"`
+}
+
 // ProxyState is what dns knows of the proxy, every 10 s and on a change of DNSBind
 // or Listening. DNSBind is a bare IP. Full is true while a node_cap refusal is less than 60 s old.
 type ProxyState struct {
@@ -101,7 +110,7 @@ type ProxyState struct {
 
 func isP4bType(t string) bool {
 	switch t {
-	case TypeLocations, TypeGrantIn, TypeGrantSent, TypeGrantRes, TypeGrantOut, TypeProxyState:
+	case TypeLocations, TypeGrantIn, TypeGrantSent, TypeGrantRes, TypeGrantOut, TypeProxyState, TypePeerRun:
 		return true
 	}
 	return false
@@ -142,7 +151,7 @@ func checkEnvelope(m *Msg) error {
 
 func (m *Msg) hasP4bField() bool {
 	return m.Locations != nil || m.GrantIn != nil || m.GrantSent != nil ||
-		m.GrantRes != nil || m.GrantOut != nil || m.ProxyState != nil
+		m.GrantRes != nil || m.GrantOut != nil || m.ProxyState != nil || m.PeerRun != nil
 }
 
 func (m *Msg) hasP4Field() bool {
@@ -182,6 +191,12 @@ func checkP4b(m *Msg) error {
 			// A bare IP, the dns_bind_ip that dns serves on (2.1); the port is the one
 			// of DNS and adds nothing.
 			return ipOnly("dns_bind", m.ProxyState.DNSBind)
+		}},
+		field{TypePeerRun, m.PeerRun != nil, func() error {
+			if err := lenIs("node", m.PeerRun.Node, 16); err != nil {
+				return err
+			}
+			return lenIs("run", m.PeerRun.Run, 16)
 		}},
 	)
 }

@@ -1126,6 +1126,8 @@ func (m *Manager) superviseDrain(ctx context.Context, now time.Time) {
 // (an older generation, a trial that was cut short) and only then lets the first list
 // go out.
 func (m *Manager) recover(ctx context.Context) {
+	// The health on record from the earlier agent, before a list of this one replaces it.
+	kept := m.st.Healthy
 	m.version = m.st.Version
 	if m.version == "" {
 		m.version = m.lowestAllowed()
@@ -1222,6 +1224,7 @@ func (m *Manager) recover(ctx context.Context) {
 	_ = m.saveState()
 	m.ensureActive(ctx)
 	m.afterRestart()
+	m.takeUpHealth(kept)
 	m.refreshView()
 	m.publish()
 }

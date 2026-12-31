@@ -60,7 +60,12 @@ type Config struct {
 	// it (policy.Resolver.GateClass). The verdict of a proxied connection reads it: a
 	// refusal of a class other than injected gives none (p4b-proxy 5.3). Optional.
 	GateClass func(names.Name) (netclass.Class, bool)
-	Now       func() time.Time
+	// LookupTurned is Resolver.Lookup that also says the lookup was turned away because its
+	// account holds its share of an upstream's streams (policy.Resolver.LookupTurned), for the
+	// verdict of 5.3, which remembers a failure. Optional: nil means a turned-away lookup is
+	// taken for a failed one.
+	LookupTurned func(context.Context, names.Name, uint16, sharedpolicy.ResolveParams) (*sharedpolicy.TrueAnswer, bool)
+	Now          func() time.Time
 	// Steady is the clock of everything that measures a length of time on the Grant
 	// side: how long a Grant lives, the rates and holds of the connection table, the
 	// spacing of the passes and the forwards. It only has to move as elapsed time does;
@@ -127,6 +132,7 @@ func (h *Handler) SetSettings(s *Settings) { h.set.Store(s) }
 func (h *Handler) SetImage(img Image) {
 	h.srv.Store(NewServing(img, h.cfg.Profiles, h.srv.Load()))
 	if h.grants != nil {
+		h.grants.imagePair()  // another pair peer holds none of what was forwarded (4.5)
 		h.grants.Revalidate() // a served image is a cause of 4.6
 	}
 }

@@ -40,6 +40,9 @@ type Handlers struct {
 	// DomainTestResult gets dns's answer to a domain_test, the marshalled hubv1.DomainTestResult
 	// (p5-analytics 10.2 step 3). It is unchecked here beyond its size: the agent validates it.
 	DomainTestResult func(result []byte)
+	// DNSRun is told the run of the dns process behind a connection that passed the check,
+	// before anything it sends is read (ServerConfig.RunOf, p4b-proxy 4.5).
+	DNSRun func(run [16]byte)
 	// Connected is called with true after a dns connection passed the check and
 	// was given its state, and with false when it ends.
 	Connected func(up bool)
@@ -55,6 +58,9 @@ type ServerConfig struct {
 	// Check is required: a server with no peer check hands keys to anyone who can
 	// connect.
 	Check PeerCheck
+	// RunOf names the process at the other end of a connection for as long as that process
+	// lives, false when it cannot; nil is ProcessRun. A test names its own.
+	RunOf func(c net.Conn) ([16]byte, bool)
 	RunID uint64
 	H     Handlers
 }
@@ -95,6 +101,9 @@ func Listen(cfg ServerConfig) (*Server, error) {
 	}
 	if cfg.Mode == 0 {
 		cfg.Mode = 0o660
+	}
+	if cfg.RunOf == nil {
+		cfg.RunOf = ProcessRun
 	}
 	if fi, err := os.Lstat(cfg.Path); err == nil {
 		if fi.Mode()&fs.ModeSocket == 0 {
@@ -198,7 +207,8 @@ func (s *Server) Connected() bool {
 // same slot replaces the old.
 func keyOf(m *Msg) (string, bool) {
 	switch m.Type {
-	case TypeImage, TypeTable, TypeFacts, TypeConfig, TypeRevocations, TypeLocations, TypeRoleHold, TypeCatalog, TypeGeoIP:
+	case TypeImage, TypeTable, TypeFacts, TypeConfig, TypeRevocations, TypeLocations, TypeRoleHold, TypeCatalog, TypeGeoIP,
+		TypePeerRun:
 		return m.Type, true
 	case TypeZoneKey:
 		if m.ZoneKey == nil {
@@ -316,6 +326,12 @@ func (s *Server) handle(nc net.Conn) {
 		}
 	}
 	s.mu.Unlock()
+	// After c is the current connection: a grant_in that follows the run goes to this process.
+	if h := s.cfg.H.DNSRun; h != nil {
+		if run, ok := s.cfg.RunOf(nc); ok {
+			h(run)
+		}
+	}
 	if old != nil {
 		old.close()
 	}

@@ -17,6 +17,24 @@ import (
 	policyv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/policy/v1"
 )
 
+// Partner is the other member of the pair that the node self is in: the pair peer of
+// p4b-proxy 4.5, for the peer channel and for dns's memory of it alike. It is false when
+// self is in no pair with two members; a pair with no fallback has no peer for either.
+func Partner(pt *policyv1.PairTable, self [16]byte) (peer [16]byte, ok bool) {
+	for _, p := range pt.GetPairs() {
+		if len(p.GetPrimary()) != 16 || len(p.GetFallback()) != 16 {
+			continue
+		}
+		switch self {
+		case [16]byte(p.Primary):
+			return [16]byte(p.Fallback), true
+		case [16]byte(p.Fallback):
+			return [16]byte(p.Primary), true
+		}
+	}
+	return peer, false
+}
+
 // Of returns the pair of an Endpoint whose record says pairID. It returns nil when there
 // is none: the id names no pair and the table has no global pair. A pair with no fallback
 // is a pair like any other and is returned, so its Endpoints are never moved to the

@@ -90,6 +90,9 @@ type Holder struct {
 	// last such ask did not confirm it. Neither is read for a location that is up.
 	AskAt  int64
 	Unsure bool
+	// epoch is that of the peer's memory in which Alone, OfferAt, SentAt, AskAt and Unsure were
+	// learnt (peermem.go). One of an older epoch counts for nothing.
+	epoch uint64
 }
 
 // id is the identity of a holder inside an entry.

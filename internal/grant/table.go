@@ -251,6 +251,9 @@ type Table struct {
 	fullAt  atomic.Int64 // Unix second of the last node_cap refusal
 	sweepAt atomic.Uint32
 
+	// peer is what the Grants of the pair peer are (peermem.go).
+	peer peerMemory
+
 	// Counters are read-mostly maps of atomics, so the hot path of a deciding query
 	// bumps one without a process-wide lock. cmu guards only the creation of a new
 	// width row.
@@ -618,7 +621,7 @@ func refresh(dst *Holder, src Holder, short bool) {
 	}
 	// What the offer machinery learned about the peer survives a refresh.
 	dst.Alone, dst.OfferAt, dst.SentAt = keep.Alone, keep.OfferAt, keep.SentAt
-	dst.AskAt, dst.Unsure = keep.AskAt, keep.Unsure
+	dst.AskAt, dst.Unsure, dst.epoch = keep.AskAt, keep.Unsure, keep.epoch
 	if keep.forwarded() {
 		dst.Alone = false
 	}
@@ -643,10 +646,20 @@ func (t *Table) Put(p *PutReq) PutResult {
 				// A down answer that could only name our own node, although the peer may well serve
 				// it, sends the client to TCP: a validated query asks the peer again.
 				// The same for a holder the peer never took, whose offer is due again.
-				if i := e.find(id); i >= 0 && e.out == p.Out && e.holders[i].Expires-now >= MaxProxyTTL &&
-					!(p.asks(e.out, &e.holders[i], now) && now-e.holders[i].SentAt > 2*peerFreshS) &&
-					!p.reoffers(e.out, &e.holders[i], now) {
-					res = PutResult{Verdict: Ok, Alone: e.holders[i].Alone, Holder: e.holders[i], Out: e.out}
+				if i := e.find(id); i >= 0 && e.out == p.Out && e.holders[i].Expires-now >= MaxProxyTTL {
+					h := e.holders[i] // a copy: nothing is written
+					switch {
+					case !h.forwarded() && h.epoch != t.peerEpoch():
+						// The copy of the peer is gone, and this query queues no forward. An answer
+						// that would rest on the peer goes to TCP, any other leaves the peer out.
+						if !p.restsOnPeer(e.out) {
+							h.relearn(t.peerEpoch())
+							h.Alone = true
+							res = PutResult{Verdict: Ok, Alone: true, Holder: h, Out: e.out}
+						}
+					case !(p.asks(e.out, &h, now) && now-h.SentAt > 2*peerFreshS) && !p.reoffers(e.out, &h, now):
+						res = PutResult{Verdict: Ok, Alone: h.Alone, Holder: h, Out: e.out}
+					}
 				}
 			}
 			sh.mu.Unlock()
@@ -785,6 +798,9 @@ func (t *Table) Put(p *PutReq) PutResult {
 func (t *Table) written(sh *shard, e *entry, id holderID, now int64, p *PutReq) PutResult {
 	i := e.find(id)
 	h := &e.holders[i]
+	if !h.forwarded() {
+		h.relearn(t.peerEpoch())
+	}
 	res := PutResult{Verdict: Ok, Alone: h.Alone, Out: e.out}
 	switch {
 	case !h.forwarded() && now >= h.OfferAt:
@@ -831,9 +847,9 @@ func (p *PutReq) reoffers(out Outcome, h *Holder, now int64) bool {
 }
 
 // PeerHolds says the peer confirmed its copy of the holder recently enough for a down answer to
-// name the peer alone (6.5 item 4).
+// name the peer alone (6.5 item 4), and that the copy is in the memory the peer has now.
 func (t *Table) PeerHolds(h *Holder) bool {
-	return h.SentAt != 0 && !h.Unsure && t.now().Unix()-h.SentAt <= 2*peerFreshS
+	return h.epoch == t.peerEpoch() && h.SentAt != 0 && !h.Unsure && t.now().Unix()-h.SentAt <= 2*peerFreshS
 }
 
 // Reload reads h again, as the entry of (name, src) holds it now: what a forward's answer changed.
@@ -1219,6 +1235,7 @@ func (t *Table) Sent(name []byte, src netip.Addr, ep, client [16]byte, result st
 		if h.Endpoint != ep || h.Client != client || h.forwarded() {
 			continue
 		}
+		h.relearn(t.peerEpoch())
 		switch result {
 		case "accepted":
 			h.Alone, h.SentAt, h.Unsure = false, now, false

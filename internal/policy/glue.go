@@ -118,14 +118,52 @@ func (r *Resolver) GateClass(n names.Name) (netclass.Class, bool) {
 // error: the evaluator turns it into SERVFAIL (SC 5.12), and nothing failed is
 // stored.
 func (r *Resolver) Lookup(ctx context.Context, n names.Name, qtype uint16, p sharedpolicy.ResolveParams) (*sharedpolicy.TrueAnswer, error) {
+	a, _ := r.LookupTurned(ctx, n, qtype, p)
+	return a, nil
+}
+
+// LookupTurned is Lookup for a caller that remembers a failure (the verdict of p4b-proxy 5.3):
+// turned says the lookup was turned away because its account holds its share of an upstream's
+// streams (Shed), so nothing was asked of the name for it. The answer is Lookup's.
+func (r *Resolver) LookupTurned(ctx context.Context, n names.Name, qtype uint16, p sharedpolicy.ResolveParams) (
+	a *sharedpolicy.TrueAnswer, turned bool) {
 	a, mine := r.lookup(ctx, n, qtype, p)
 	if a.RCode == rcodeShed && !mine {
-		a, _ = r.lookup(ctx, n, qtype, p)
+		a, mine = r.lookup(ctx, n, qtype, p)
+	}
+	if a.RCode == rcodeShed && !mine {
+		// Two fetches of another account in a row. A third flight could be another's again, so
+		// this one is asked with no flight to join: what comes back is the caller's own, and
+		// another account's quota never decides it. Its own quota still bounds how many run.
+		a = r.alone(ctx, n, qtype, p)
 	}
 	if a.RCode == rcodeShed {
-		return failedAnswer(n), nil
+		return failedAnswer(n), true
 	}
-	return a, nil
+	return a, false
+}
+
+// alone is one fetch of this caller's own, shared with nobody. Like a shared one it does not end
+// with ctx, only the wait for it does, and a panic in it fails the lookup and not the process.
+func (r *Resolver) alone(ctx context.Context, n names.Name, qtype uint16, p sharedpolicy.ResolveParams) *sharedpolicy.TrueAnswer {
+	gen := r.Cache.Generation(r.Segment)
+	key := cache.KeyOf(n, qtype, sharedpolicy.ClassIN, p, r.Backend.Route(&n, qtype))
+	base := context.WithoutCancel(ctx)
+	done := make(chan *sharedpolicy.TrueAnswer, 1)
+	go func() {
+		defer func() {
+			if recover() != nil {
+				done <- failedAnswer(n)
+			}
+		}()
+		done <- r.fetch(base, n, qtype, p, key, gen)
+	}()
+	select {
+	case a := <-done:
+		return a
+	case <-ctx.Done():
+		return failedAnswer(n)
+	}
 }
 
 // rcodeShed marks, between fetch and Lookup, the failed answer of a fetch whose

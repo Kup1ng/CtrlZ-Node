@@ -2,12 +2,14 @@ package peer
 
 import (
 	"context"
+	"encoding/hex"
 	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
 	grpcpeer "google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -38,6 +40,10 @@ type inStream struct {
 	spki [32]byte
 	out  chan *peerv1.GrantAck
 	n    atomic.Int32 // forwards handed to dns and not yet answered
+	// run is the dns run the header named, zero for none, and stale is closed when another dns
+	// process has connected since (run.go).
+	run   [16]byte
+	stale chan struct{}
 }
 
 // inPend is a forward that waits for dns's grant_res.
@@ -95,10 +101,18 @@ func (sv *service) Forward(stream grpc.BidiStreamingServer[peerv1.GrantForward, 
 	if !v0.trusts(node, spki) {
 		return status.Error(codes.PermissionDenied, "key not in the applied table")
 	}
-	st := &inStream{node: node, spki: spki, out: make(chan *peerv1.GrantAck, queueLen)}
+	st := &inStream{node: node, spki: spki, out: make(chan *peerv1.GrantAck, queueLen), stale: make(chan struct{})}
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
+	p.watch(st)
 	defer p.endStream(st)
+	// At once, so that the sender knows our dns before it has anything to forward. With no dns
+	// connected yet there is nothing to name, and the stream ends when one connects.
+	if st.run != ([16]byte{}) {
+		if err := stream.SendHeader(metadata.Pairs(runHeader, hex.EncodeToString(st.run[:]))); err != nil {
+			return err
+		}
+	}
 	go func() {
 		for {
 			select {
@@ -112,14 +126,26 @@ func (sv *service) Forward(stream grpc.BidiStreamingServer[peerv1.GrantForward, 
 			}
 		}
 	}()
-	for {
-		g, err := stream.Recv()
-		if err != nil {
-			return err
+	// The reading is on its own goroutine so that a new dns process ends a stream that is quiet.
+	// Returning ends the stream, and with it the Recv that is waiting.
+	read := make(chan error, 1)
+	go func() {
+		for {
+			g, err := stream.Recv()
+			if err == nil {
+				err = p.takeForward(st, g)
+			}
+			if err != nil {
+				read <- err
+				return
+			}
 		}
-		if err := p.takeForward(st, g); err != nil {
-			return err
-		}
+	}()
+	select {
+	case err := <-read:
+		return err
+	case <-st.stale:
+		return status.Error(codes.Aborted, "a new dns process: open a new stream")
 	}
 }
 
@@ -235,6 +261,7 @@ func (p *Peer) takePend(gid []byte) *inPend {
 // nothing and are dropped.
 func (p *Peer) endStream(st *inStream) {
 	p.imu.Lock()
+	delete(p.streams, st)
 	for k, pe := range p.pendIn {
 		if pe.st == st {
 			delete(p.pendIn, k)

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"strings"
 )
 
 // Field checks shared by the validators of the P4b sockets. Each returns an error
@@ -93,6 +94,19 @@ func hostOrIP(name, s string) error {
 		return fmt.Errorf("sock: %s is not a host name", name)
 	}
 	return nil
+}
+
+// HostName says whether s is a name of a host that our own frames carry, which the Put, a
+// forwarded Put, the verdict and the choice of a page all ask (p4b-proxy 4.2, the host rule): a
+// name the proxy or a frame refuses must get no PROXY_IP, or its every connection closes with
+// nothing (T404-SEC-4). It is the expression of hostOrIP, so the codec and the decision cannot
+// drift apart, and no last label that is a number, which the proxy refuses (5.2 step 3) and which
+// every IPv4 literal has; the expression rules out an IPv6 one.
+func HostName(s string) bool {
+	if len(s) > 253 || !hostRE.MatchString(s) {
+		return false
+	}
+	return strings.TrimLeft(s[strings.LastIndexByte(s, '.')+1:], "0123456789") != ""
 }
 
 // srcIP checks a client source: 4 or 16 raw bytes.

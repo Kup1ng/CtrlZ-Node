@@ -745,3 +745,29 @@ func TestAPeersAcceptanceIsAskedAgainWhileTheLocationIsDown(t *testing.T) {
 		t.Fatalf("a block page was asked about: %+v", r)
 	}
 }
+
+// The forwarded room of the node is under the share rule too (15.4 G2): what the peer forwards
+// for one account never takes the room of another's. Mutant: grants-forwarded-room-with-no-share.
+func TestOneAccountCannotTakeTheForwardedRoom(t *testing.T) {
+	c := newClock()
+	lim := DefaultLimits()
+	lim.NodeForwarded = 16
+	tb := NewTable(lim, c.now)
+	peer := ep(0xee)
+	put := func(i int, acct [16]byte) PutResult {
+		return tb.Put(&PutReq{Name: nameX, Source: netip.AddrFrom4([4]byte{10, 1, 1, byte(i)}), Out: outL1, Validated: true,
+			Privileged: true, Holder: Holder{Endpoint: acct, Account: acct, Origin: peer}})
+	}
+	n := 0
+	for i := range 16 {
+		if put(i, ep(1)).Verdict == Ok {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("one account holds %d of 16 forwarded places, the share rule gives 2", n)
+	}
+	if r := put(100, ep(2)); r.Verdict != Ok {
+		t.Fatalf("another account: %+v", r)
+	}
+}

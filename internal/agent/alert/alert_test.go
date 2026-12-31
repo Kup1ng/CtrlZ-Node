@@ -14,9 +14,17 @@ type gate struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
 	ch  chan struct{}
+	// in, when set, hears of each line the writer took and is held with.
+	in chan struct{}
 }
 
 func (g *gate) Write(p []byte) (int, error) {
+	if g.in != nil {
+		select {
+		case g.in <- struct{}{}:
+		default:
+		}
+	}
 	<-g.ch
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -230,12 +238,21 @@ func TestMultiTwoJournalsOneLineEach(t *testing.T) {
 // A line dropped because the queue was full does not start the minute of its code, so
 // the caller's next look is not refused for a line that was never written (CA-r2-2).
 func TestLogDroppedLineDoesNotHoldItsCodeForAMinute(t *testing.T) {
-	g := &gate{ch: make(chan struct{})}
+	g := &gate{ch: make(chan struct{}), in: make(chan struct{}, 1)}
 	now := time.Unix(1_800_000_000, 0)
 	l := &Log{W: g, Now: func() time.Time { return now }}
-	// The writer takes one line and blocks on it; the queue then fills with others.
-	for i := 0; i < logQueue+2; i++ {
-		l.TryAlert(Alert{Code: fmt.Sprintf("fill%d", i), Detail: "x"})
+	// The writer holds one line before the queue is filled: a writer that starts late would take one out of the full queue and
+	// make room for the line this test needs refused.
+	l.TryAlert(Alert{Code: "held", Detail: "x"})
+	select {
+	case <-g.in:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the writer never took the first line")
+	}
+	for i := 0; i < logQueue; i++ {
+		if !l.TryAlert(Alert{Code: fmt.Sprintf("fill%d", i), Detail: "x"}) {
+			t.Fatalf("the queue was full after %d lines", i)
+		}
 	}
 	a := Alert{Code: HubUnreachable, Detail: "x"}
 	if l.TryAlert(a) {

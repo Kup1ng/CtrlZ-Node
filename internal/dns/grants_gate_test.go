@@ -89,6 +89,7 @@ func newPNodeWith(t testing.TB, node int, more func(in *image.Input, put func(st
 	p.g.linkUp.Store(true)
 	p.g.listening.Store(true)
 	p.g.OnLocations(locs(true, "127.0.0.20:20001"))
+	p.g.imagePair() // the image was served before the Grants were there to be told
 	return p
 }
 

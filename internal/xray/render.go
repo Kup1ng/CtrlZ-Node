@@ -245,10 +245,17 @@ func setFinalRules(o map[string]any, blocked []netip.Prefix) {
 	st["finalRules"] = finalRules(blocked)
 }
 
-// forceStrategy sets domainStrategy ForceIPv4 on every sockopt of an outbound at
-// any depth, adds one where there is none, and rewrites dialerProxy to the tag of
-// the chain position. Only a Force strategy returns the error of a failed lookup;
-// with UseIP the dial falls back to the host resolver (7.4, B0 E08).
+// forceStrategy sends every name an outbound may dial to the built-in DNS client
+// (7.4): it sets domainStrategy ForceIPv4 on every sockopt at any depth, gives one
+// to every stream configuration that has none, and rewrites dialerProxy to the tag
+// of the chain position. Only a Force strategy returns the error of a failed
+// lookup; with UseIP, or with no sockopt at all, the dial asks the host resolver
+// (B0 E08), which the guard of 5.5 cuts and which would show the exit's name on
+// the path.
+//
+// A stream configuration stands in two places: streamSettings, of every protocol,
+// wireguard included (it opens its socket with DialSystem and their sockopt), and
+// xhttp's downloadSettings, which is dialled with a sockopt of its own.
 func forceStrategy(o map[string]any, id string, g int) error {
 	var walk func(v any, depth int) error
 	walk = func(v any, depth int) error {
@@ -270,6 +277,14 @@ func forceStrategy(o map[string]any, id string, g int) error {
 						}
 					}
 				}
+				// The download half of xhttp takes the outer sockopt only with "penetrate"
+				// (XCB-2). Any key that folds to the name, wherever the paste put it: the
+				// loader reads it without case, in xhttpSettings and in its extra.
+				if strings.EqualFold(k, "downloadSettings") {
+					if ds, ok := c.(map[string]any); ok {
+						addSockopt(ds)
+					}
+				}
 				if err := walk(c, depth+1); err != nil {
 					return err
 				}
@@ -286,30 +301,27 @@ func forceStrategy(o map[string]any, id string, g int) error {
 	if err := walk(o, 0); err != nil {
 		return err
 	}
-	// A protocol with no stream settings of its own (wireguard) is left as it is:
-	// it has no sockopt to add to, and a key that its loader does not know is
-	// ignored there, not refused. Whether its endpoint lookup is covered is a check
-	// for a real node (not run here).
-	if p, _ := o["protocol"].(string); p == "wireguard" {
-		return nil
-	}
 	ss, _ := o["streamSettings"].(map[string]any)
 	if ss == nil {
 		ss = map[string]any{}
 		o["streamSettings"] = ss
 	}
-	// A sockopt that was there has been handled by the walk above (strategy and
-	// dialerProxy); only a missing one is added here.
-	have := false
-	for k, v := range ss {
+	addSockopt(ss)
+	return nil
+}
+
+// addSockopt gives a stream configuration that has no sockopt object one that
+// forces IPv4. A sockopt that is there is left to the walk of forceStrategy
+// (strategy and dialerProxy).
+func addSockopt(stream map[string]any) {
+	for k, v := range stream {
 		if _, isMap := v.(map[string]any); isMap && strings.EqualFold(k, "sockopt") {
-			have = true
+			return
 		}
 	}
-	if !have {
-		ss["sockopt"] = map[string]any{"domainStrategy": "ForceIPv4"}
-	}
-	return nil
+	// A null under another spelling could be read after ours and take it away again.
+	dropFold(stream, "sockopt")
+	stream["sockopt"] = map[string]any{"domainStrategy": "ForceIPv4"}
 }
 
 // dropFold deletes every key of m that is name in any case.

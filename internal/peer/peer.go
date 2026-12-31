@@ -77,10 +77,14 @@ type Env interface {
 	BindIP() netip.Addr
 }
 
-// DNS is the part of agent.DNS the peer uses: events to dns and the messages dns sends.
+// DNS is the part of agent.DNS the peer uses: events to dns, the messages dns sends, the state
+// slot of the pair peer's run and the run of our own dns (run.go).
 type DNS interface {
 	Send(m *sock.Msg) bool
 	Subscribe(f func(*sock.Msg))
+	Publish(m *sock.Msg) error
+	Run() ([16]byte, bool)
+	OnRun(f func())
 }
 
 // Config is what the part needs from the node's identity and the environment.
@@ -124,6 +128,8 @@ type Peer struct {
 	imu    sync.Mutex
 	pendIn map[string]*inPend
 	rateIn map[zone.NodeID]*meter
+	// streams are the open Forward streams that a new dns process may end.
+	streams map[*inStream]struct{}
 
 	// The client.
 	outq    chan *peerv1.GrantForward
@@ -133,6 +139,17 @@ type Peer struct {
 	rateOut meter
 	retryAt time.Time
 	backoff time.Duration
+	// The pace of the streams no forward asks for, for the node pacedFor (run.go), and the
+	// reader of the last stream, closed when it has returned.
+	pacedFor zone.NodeID
+	openStep time.Duration
+	openAt   time.Time
+	// shorts counts the streams in a row that lived under 30 s, and from the second one a
+	// forward too dials nothing before fwdAt.
+	shorts   int
+	fwdAt    time.Time
+	reading  chan struct{}
+	dialWake chan struct{}
 
 	stat Stats
 }
@@ -176,13 +193,14 @@ func New(cfg Config) *Peer {
 			return d.DialContext(ctx, "tcp", netip.AddrPortFrom(remote, uint16(port)).String())
 		}
 	}
-	p := &Peer{cfg: cfg, wake: make(chan struct{}, 1),
+	p := &Peer{cfg: cfg, wake: make(chan struct{}, 1), dialWake: make(chan struct{}, 1), streams: map[*inStream]struct{}{},
 		conns: map[*peerConn]struct{}{}, perNod: map[zone.NodeID]int{},
 		pendIn: map[string]*inPend{}, rateIn: map[zone.NodeID]*meter{},
 		outq: make(chan *peerv1.GrantForward, queueLen), pendOut: map[string]*outPend{},
 		rateOut: meter{rate: Rate, burst: Rate}}
 	if cfg.DNS != nil {
 		cfg.DNS.Subscribe(p.onDNS)
+		cfg.DNS.OnRun(p.onRun)
 	}
 	return p
 }
@@ -191,6 +209,7 @@ func New(cfg Config) *Peer {
 func (p *Peer) SetEnv(e Env) {
 	p.env.Store(&e)
 	p.poke()
+	p.pokeDial()
 }
 
 // Bound reports whether SetEnv has been called. The agent's boot test asks it, so that
@@ -269,12 +288,14 @@ func (p *Peer) Run(ctx context.Context) {
 			// A new applied table: connections whose peer it no longer trusts end now.
 			last = v
 			p.recheck(v)
+			p.pokeDial() // a new pair peer is dialled at once
 		}
 		p.sweep()
 		select {
 		case <-ctx.Done():
 			p.stop()
 			wg.Wait()
+			p.dropOut(nil) // a stream the sender opened while the part was stopping
 			return
 		case <-t.C:
 		case <-p.wake:

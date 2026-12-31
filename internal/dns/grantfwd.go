@@ -103,6 +103,10 @@ func (g *Grants) offer(sv *Serving, st *epState, src netip.Addr, qn *names.Name,
 // sent records what became of a forward. It is called once for each item: by the refusal of the
 // queue, or by whoever took it out of the queue's unanswered ones.
 func (g *Grants) sent(it *grant.FwdItem, result string) {
+	// An answer of the node that was the pair peer before says nothing of the one that is (4.5).
+	if result != sock.GrantUnsent && !g.table.PeerAnswers() {
+		result = sock.GrantUnsent
+	}
 	switch {
 	case it.Ask && result != sock.GrantAccepted:
 		g.table.Doubt(it.Name, it.Src, it.Endpoint, it.Client)
@@ -150,6 +154,10 @@ func (g *Grants) OnAgent(m *sock.Msg) {
 	case sock.TypeLocations:
 		if m.Locations != nil {
 			g.OnLocations(m.Locations)
+		}
+	case sock.TypePeerRun:
+		if p := m.PeerRun; p != nil && len(p.Node) == 16 && len(p.Run) == 16 {
+			g.table.PeerRun([16]byte(p.Node), [16]byte(p.Run))
 		}
 	case sock.TypeGrantSent:
 		if m.GrantSent != nil && len(m.GrantSent.GrantID) == 16 {
@@ -413,6 +421,14 @@ func (g *Grants) decideForward(ctx context.Context, f *peerv1.GrantForward, send
 		if dial, err = names.FromCanonicalWire(f.DialHostWire); err != nil {
 			return false
 		}
+	}
+	// The host rule before any lookup: a forwarded Put is refused for what a Put is (4.2).
+	dialled := qn
+	if f.GrantKind == uint32(grant.KindRedirect) && len(f.DialHostWire) > 0 {
+		dialled = dial
+	}
+	if !carried(qn, dialled) {
+		return false
 	}
 	offer := sharedpolicy.GrantOffer{Kind: uint8(f.GrantKind), Location: uint16(f.Location), DialHost: dial}
 	// The forward's lookups count in the holder's account, as its query's did on the

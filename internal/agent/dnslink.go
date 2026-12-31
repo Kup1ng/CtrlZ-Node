@@ -423,6 +423,7 @@ func (a *Agent) sweepLoop(ctx context.Context) {
 // memory: the socket's reader must not wait.
 func (a *Agent) sockHandlers() sock.Handlers {
 	return sock.Handlers{
+		DNSRun: a.cfg.DNS.noteRun,
 		ImageAck: func(name string) {
 			// dns serves from this image: the files only older images name may go, a grace
 			// later (p4-nodes 7.2a). It takes no lock that an Apply holds.

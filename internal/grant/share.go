@@ -354,10 +354,23 @@ func (cn *Conn) onlyOf(ep [16]byte) bool { return allOf(cn.Holders, cn.More, ep)
 // SetWidth tells the table how far a Grant of one source serves others (grant_width, 4.3): 5.7
 // compares sources the same way. asnOf is the GeoIP of the carrier width; nil means no ASN is
 // known.
+//
+// Every query that got a Grant calls it, before the answer leaves, and the width changes only with
+// the node's config: an unchanged width returns without the node-wide lock (T404-SEC-1). Functions
+// cannot be compared, so asnOf is taken when the width changes or when there was none before; a
+// caller hands in the same lookup each time.
 func (c *Conns) SetWidth(w Width, asnOf func(netip.Addr) uint32) {
+	key := uint32(w) << 1
+	if asnOf != nil {
+		key |= 1
+	}
+	if c.widthKey.Load() == key {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.width, c.asnOf = w, asnOf
+	c.widthKey.Store(key)
 }
 
 func (c *Conns) shareLocked(k shareKey) *share {

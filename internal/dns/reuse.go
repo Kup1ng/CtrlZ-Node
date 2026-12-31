@@ -12,6 +12,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Shared/names"
 	sharedpolicy "github.com/Kup1ng/CtrlZ-Shared/policy"
 
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
 	"github.com/Kup1ng/CtrlZ-Node/internal/dns/listen"
 	"github.com/Kup1ng/CtrlZ-Node/internal/grant"
 )
@@ -100,7 +101,9 @@ func named(f *sharedpolicy.Final) bool {
 func (h *Handler) pageStands(ctx context.Context, in *sharedpolicy.Input, stack *sharedpolicy.Stack, d *routed,
 	f *sharedpolicy.Final, qn *names.Name) bool {
 	byName := named(f)
-	if !grant.PageKept(qn.Wire(), byName) {
+	// A name no frame carries has no page, so a domain test, which makes no Put, says what a
+	// query gets (4.2, the host rule).
+	if !sock.HostName(qn.String()) || !grant.PageKept(qn.Wire(), byName) {
 		return false
 	}
 	site, err := names.FromString(grant.Family(qn.Wire()))

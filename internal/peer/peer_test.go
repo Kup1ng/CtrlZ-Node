@@ -154,11 +154,41 @@ func (e *fakeEnv) endpoint(id []byte, pair []byte) {
 type fakeDNS struct {
 	mu     sync.Mutex
 	subs   []func(*sock.Msg)
-	got    chan *sock.Msg
-	downed atomic.Bool // Send reports false
+	got    chan *sock.Msg // events and state slots in the order the agent hands them to dns
+	downed atomic.Bool    // Send reports false
+	run    [16]byte       // of the dns connected, zero for none
+	onRun  []func()
 }
 
-func newDNS() *fakeDNS { return &fakeDNS{got: make(chan *sock.Msg, 1024)} }
+// newDNS has a dns connected to it, as the agent of a running node does.
+func newDNS() *fakeDNS {
+	d := &fakeDNS{got: make(chan *sock.Msg, 1024)}
+	_, _ = rand.Read(d.run[:])
+	return d
+}
+func (d *fakeDNS) Publish(m *sock.Msg) error { d.got <- m; return nil }
+func (d *fakeDNS) Run() ([16]byte, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.run, d.run != [16]byte{}
+}
+func (d *fakeDNS) OnRun(f func()) {
+	d.mu.Lock()
+	d.onRun = append(d.onRun, f)
+	d.mu.Unlock()
+}
+
+// connect is a dns process of that run connecting to the agent. It tells the subscribers even for
+// the run they know, so that a test sees what the part itself does with one.
+func (d *fakeDNS) connect(run [16]byte) {
+	d.mu.Lock()
+	d.run = run
+	fs := append([]func(){}, d.onRun...)
+	d.mu.Unlock()
+	for _, f := range fs {
+		f()
+	}
+}
 func (d *fakeDNS) Send(m *sock.Msg) bool {
 	if d.downed.Load() {
 		return false

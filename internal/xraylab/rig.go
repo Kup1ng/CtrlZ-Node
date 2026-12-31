@@ -56,6 +56,8 @@ type Lab struct {
 	Alerts   *alert.Memory
 	Opts     xray.Options
 	Mgr      *xray.Manager
+	// Probes are the probe URLs of the NodeConfig that Config sends; with none, ProbeURL.
+	Probes []string
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -226,7 +228,11 @@ func XC(n byte, loc, prio uint32, frag string) *hubv1.XrayConfig {
 // Config sends a NodeConfig that holds exactly these configs.
 func (l *Lab) Config(cs ...*hubv1.XrayConfig) {
 	l.ver++
-	l.Mgr.Config(&hubv1.NodeConfig{Version: l.ver, XrayConfigs: cs, ProbeUrls: []string{ProbeURL}})
+	probes := l.Probes
+	if len(probes) == 0 {
+		probes = []string{ProbeURL}
+	}
+	l.Mgr.Config(&hubv1.NodeConfig{Version: l.ver, XrayConfigs: cs, ProbeUrls: probes})
 }
 
 // Eventually polls f until it holds, for up to 60 s.

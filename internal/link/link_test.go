@@ -302,8 +302,19 @@ func TestPeerChecks(t *testing.T) {
 	// A stranger's uid is closed before a frame is read.
 	st, sc := sockfake.LinkPairAs(sockfake.UIDBlock)
 	ln.c <- st.Conn
-	if _, err := sc.Recv(); err == nil {
+	// What the stranger says is not read either: a link that took it for proxy would come up.
+	// Mutation: the uid of the link not checked.
+	go func() {
+		_ = sc.Send(&sock.LinkMsg{Type: sock.TLinkHello, Hello: &sock.LinkHello{Run: 3}})
+		_ = sc.Send(&sock.LinkMsg{Type: sock.TLinkOpen, Open: &sock.LinkOpen{Last: true}})
+	}()
+	select {
+	case <-f.up:
 		t.Fatal("a stranger was served")
+	case <-time.After(500 * time.Millisecond):
+	}
+	if _, err := sc.Recv(); err == nil {
+		t.Fatal("a stranger was answered")
 	}
 
 	// The proxy sends a frame that only dns may send: the link ends.

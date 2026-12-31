@@ -55,23 +55,8 @@ func newView(pt *policyv1.PairTable, self zone.NodeID) *view {
 		}
 		v.byID[e.id] = e
 	}
-	for _, p := range pt.Pairs {
-		if len(p.Primary) != 16 || len(p.Fallback) != 16 {
-			// A pair with no fallback has no peer for either member (4.4).
-			continue
-		}
-		var m [2]zone.NodeID
-		copy(m[0][:], p.Primary)
-		copy(m[1][:], p.Fallback)
-		if v.peer != nil {
-			continue
-		}
-		switch self {
-		case m[0]:
-			v.peer = v.byID[m[1]]
-		case m[1]:
-			v.peer = v.byID[m[0]]
-		}
+	if id, ok := pairid.Partner(pt, [16]byte(self)); ok {
+		v.peer = v.byID[zone.NodeID(id)]
 	}
 	// The listener admits the address of the pair peer and no other (4.5): a node of
 	// another pair has nothing to say to us, and if it could finish a connection it

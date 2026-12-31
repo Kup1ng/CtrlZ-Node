@@ -317,6 +317,14 @@ func TestTheVerdictReadsTheRealCatalogueSet(t *testing.T) {
 		}
 		return b
 	}
+	// The forwarding Endpoint has a Redirect rule for these very names (redirectProfile), and a
+	// list that lacks them takes the forward. So what refuses it below is the list and nothing else
+	// (T404-trace-2).
+	cur.Store(neverSet(t, 3, "unrelated.example"))
+	if !g.acceptForward(fwd("bank.example"), peer) || !g.acceptForward(fwd("www.bank.example"), peer) {
+		t.Fatal("setup: the receiver does not grant these names with a list that lacks them")
+	}
+	cur.Store(v1)
 	if g.acceptForward(fwd("bank.example"), peer) || g.acceptForward(fwd("www.bank.example"), peer) {
 		t.Error("a forward for a name on the never-proxied list was accepted")
 	}

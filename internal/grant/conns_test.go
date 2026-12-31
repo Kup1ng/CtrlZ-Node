@@ -701,3 +701,31 @@ func TestAForwardTakesThePlaceOfAnOlderOneOfItsHolder(t *testing.T) {
 		t.Fatalf("sent %v, want 5 3 6", ids)
 	}
 }
+
+// An edit from one location to another replaces the entry's outcome and ends nothing (4.2,
+// 15.1): an open connection stays on the exit it was dialled through. Mutant:
+// grants-replacement-ends-the-connections.
+func TestAReplacedOutcomeEndsNoOpenConnection(t *testing.T) {
+	tb := NewTable(DefaultLimits(), nil)
+	c := NewConns(DefaultLimits(), nil, nil)
+	name, src := []byte("\x04site\x03com\x00"), netip.MustParseAddr("192.0.2.7")
+	put := func(loc uint16) {
+		res := tb.Put(&PutReq{Name: name, Source: src, Validated: true, Out: Outcome{Kind: KindRedirect, Location: loc},
+			Holder: Holder{Endpoint: [16]byte{1}, Account: [16]byte{2}}})
+		if res.Verdict != Ok || res.Out.Location != loc {
+			t.Fatalf("put %d: %+v", loc, res)
+		}
+	}
+	put(5)
+	h, ok := tb.Lookup(src, 0, name, WidthExact)
+	if !ok {
+		t.Fatal("no Grant")
+	}
+	if _, _, why := c.Admit(1, src, h, []string{"e5"}, "s5"); why != "" {
+		t.Fatal(why)
+	}
+	put(6)
+	if ids := c.JudgeConns(func([]byte, netip.Addr, Outcome, *Holder) bool { return false }, tb.Live); len(ids) != 0 {
+		t.Fatalf("the open connection is ended by the edit: %v", ids)
+	}
+}

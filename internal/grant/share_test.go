@@ -615,6 +615,11 @@ func TestAPageAlreadyGivenIsMarkedPastTheBound(t *testing.T) {
 	}
 	answered(cs, "open.a.test", ordinary, 60, by(1, 1))
 	answered(cs, "open.b.test", ordinary, 60, by(1, 1))
+	// Asked of the marks themselves: with the client's bound full a page is withheld whether
+	// the second mark was made or not.
+	if n := len(cs.marks.due); n != 2 {
+		t.Fatalf("%d marks for two pages given", n)
+	}
 	c.advance(121 * time.Second)
 	cs.Tick()
 	if pageGiven(cs, "a.test", by(1, 1)) || pageGiven(cs, "b.test", by(1, 1)) {
@@ -837,6 +842,16 @@ func TestAShorterAnswerDoesNotCutTheNoteOfAnOlderOne(t *testing.T) {
 	answered(cs, "blocked.site.test", ordinary, 5)
 	if why := admit(cs, 1, srcA, "open.site.test", ordinary); why != "" {
 		t.Fatalf("after the name's redirect: %q", why)
+	}
+	// Nor does the redirect inherit the longer end of the page it replaced: its own note, 65 s,
+	// is over, so a blocked sibling gets its page again.
+	cs, _ = newConns(c, nil)
+	answered(cs, "blocked.site.test", page, 60)
+	answered(cs, "blocked.site.test", ordinary, 5)
+	c.advance(70 * time.Second)
+	cs.Tick()
+	if !pageGiven(cs, "other.site.test", func(*Reuse) {}) {
+		t.Fatal("the redirect's note lived as long as the page's")
 	}
 	// And a strict name that now dials another host does not keep the older host's end.
 	cs, _ = newConns(c, nil)

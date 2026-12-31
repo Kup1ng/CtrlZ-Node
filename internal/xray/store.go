@@ -92,6 +92,9 @@ type persisted struct {
 	BaseSig string `json:"base_sig,omitempty"`
 	// CandidateRun is the run id of the last xray.candidate this agent acted on.
 	CandidateRun string `json:"candidate_run,omitempty"`
+	// Healthy is what the last list called healthy and of which process, for an agent that
+	// starts over that very process (keep.go). An older agent ignores it.
+	Healthy *healthyRec `json:"healthy,omitempty"`
 }
 
 // wantedFile is wanted.json.

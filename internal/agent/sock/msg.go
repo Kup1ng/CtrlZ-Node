@@ -87,6 +87,7 @@ type Msg struct {
 	GrantRes   *GrantRes   `json:"grant_res,omitempty"`
 	GrantOut   *GrantOut   `json:"grant_out,omitempty"`
 	ProxyState *ProxyState `json:"proxy_state,omitempty"`
+	PeerRun    *PeerRun    `json:"peer_run,omitempty"`
 
 	// P5 (p5-analytics 10.2), see p5_domaintest.go.
 	DomainTest       *DomainTest       `json:"domain_test,omitempty"`

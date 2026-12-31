@@ -1035,6 +1035,7 @@ func (m *Manager) publish() {
 	if m.opt.Publish == nil {
 		return
 	}
+	m.noteHealthy()
 	l := &sock.Locations{Guard: m.guardOn && m.slotUp}
 	if m.slotUp && m.guardOn {
 		l.Direct = socksAddr(m.st.Slot, DirectPort)

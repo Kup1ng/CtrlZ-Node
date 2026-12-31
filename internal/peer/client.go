@@ -31,6 +31,9 @@ type outConn struct {
 	// it on gRPC's transport goroutine, also on a reconnect gRPC makes by itself, while the
 	// sender reads it, so it is atomic. Nil means no key was verified: never trusted.
 	spki atomic.Pointer[[32]byte]
+	// opened paces the next stream, and done is closed when the reader of this one has returned.
+	opened time.Time
+	done   chan struct{}
 }
 
 // outPend is a forward sent and not yet answered.
@@ -73,14 +76,20 @@ func (p *Peer) sent(gid []byte, result string) {
 	p.cfg.DNS.Send(&sock.Msg{Type: sock.TypeGrantSent, GrantSent: &sock.GrantSent{GrantID: gid, Result: result}})
 }
 
-// sendLoop takes the queued forwards one at a time and sends them to the pair peer.
+// sendLoop takes the queued forwards one at a time and sends them to the pair peer, and keeps a
+// stream to it open while there are none (run.go).
 func (p *Peer) sendLoop(ctx context.Context) {
+	t := time.NewTicker(p.cfg.Tick)
+	defer t.Stop()
 	for {
+		p.keepStream(ctx)
 		select {
 		case <-ctx.Done():
 			return
 		case g := <-p.outq:
 			p.sendOne(ctx, g)
+		case <-p.dialWake:
+		case <-t.C:
 		}
 	}
 }
@@ -138,9 +147,10 @@ func (p *Peer) sendOne(ctx context.Context, g *peerv1.GrantForward) {
 	p.stat.Forwarded.Add(1)
 }
 
-// connection returns the open stream to peer, or opens one. After a failure the next
-// attempt waits 1 s, doubling to 30 s, and a forward that finds the wait still running
-// is unsent at once: the queue must not stand behind a dial that cannot work.
+// connection returns the open stream to peer, or opens one. After a failure of its own dial the
+// next attempt of a forward waits 1 s, doubling to 30 s, and a forward that finds the wait still
+// running is unsent at once: the queue must not stand behind a dial that cannot work. The pace of
+// keepStream holds a forward back only after two short streams in a row (streamEnded).
 func (p *Peer) connection(ctx context.Context, v *view, peer *node) *outConn {
 	p.omu.Lock()
 	cur := p.cur
@@ -154,17 +164,19 @@ func (p *Peer) connection(ctx context.Context, v *view, peer *node) *outConn {
 		p.stat.Revoked.Add(1)
 		p.dropOut(cur)
 	}
-	p.omu.Lock()
-	if p.cfg.Now().Before(p.retryAt) {
+	if !p.lockSettled(ctx) {
+		return nil
+	}
+	p.paceFor(peer)
+	if p.cfg.Now().Before(p.retryAt) || p.cfg.Now().Before(p.fwdAt) {
 		p.omu.Unlock()
 		return nil
 	}
 	p.omu.Unlock()
 
-	oc, err := p.dial(ctx, peer)
-
-	p.omu.Lock()
+	oc, err := p.open(ctx, peer)
 	if err != nil {
+		p.omu.Lock()
 		defer p.omu.Unlock()
 		if p.backoff == 0 {
 			p.backoff = time.Second
@@ -174,8 +186,29 @@ func (p *Peer) connection(ctx context.Context, v *view, peer *node) *outConn {
 		p.retryAt = p.cfg.Now().Add(p.backoff)
 		return nil
 	}
+	return oc
+}
+
+// open dials a stream to peer and makes it the current one; a nil stream with no error is one the
+// table stopped trusting while it was dialled. Only sendLoop calls it, so there is one dial at a
+// time, and its callers have waited for the reader of the stream before (lockSettled), so what an
+// older stream told and answered reaches dns ahead of anything of this one.
+func (p *Peer) open(ctx context.Context, peer *node) (*outConn, error) {
+	p.omu.Lock()
+	p.paceFor(peer)
+	p.omu.Unlock()
+
+	oc, err := p.dial(ctx, peer)
+
+	p.omu.Lock()
+	if err != nil {
+		p.holdOpen()
+		p.omu.Unlock()
+		return nil, err
+	}
 	p.backoff, p.retryAt = 0, time.Time{}
-	p.cur = oc
+	oc.opened, oc.done = p.cfg.Now(), make(chan struct{})
+	p.cur, p.reading = oc, oc.done
 	p.omu.Unlock()
 	go p.readAcks(oc)
 	// A table applied while the dial ran was judged by Run's loop with no connection to
@@ -184,9 +217,9 @@ func (p *Peer) connection(ctx context.Context, v *view, peer *node) *outConn {
 	if !outTrusted(oc, p.view()) {
 		p.stat.Revoked.Add(1)
 		p.dropOut(oc)
-		return nil
+		return nil, nil
 	}
-	return oc
+	return oc, nil
 }
 
 func (p *Peer) dial(ctx context.Context, peer *node) (*outConn, error) {
@@ -249,13 +282,19 @@ func (p *Peer) dial(ctx context.Context, peer *node) (*outConn, error) {
 	return oc, nil
 }
 
-// readAcks reports each GrantAck as a grant_sent. When the stream ends, whatever it
-// still waited for is unsent.
+// readAcks tells dns which dns process the stream goes to and then reports each GrantAck as a
+// grant_sent. When the stream ends, whatever it still waited for is unsent.
 func (p *Peer) readAcks(oc *outConn) {
+	defer func() {
+		p.dropOut(oc)
+		p.streamEnded(oc)
+		close(oc.done)
+		p.pokeDial()
+	}()
+	p.tellRun(oc)
 	for {
 		a, err := oc.st.Recv()
 		if err != nil {
-			p.dropOut(oc)
 			return
 		}
 		p.omu.Lock()

@@ -289,7 +289,7 @@ func (e *Env) apply(m *sock.Msg, imagesDir string, ack func(string), exempt *lim
 			(*f)(m)
 		}
 		return
-	case sock.TypeLocations, sock.TypeGrantIn, sock.TypeGrantSent:
+	case sock.TypeLocations, sock.TypePeerRun, sock.TypeGrantIn, sock.TypeGrantSent:
 		// The P4b messages carry no state the Env keeps: the query path's Grants take
 		// them (querypath), through the hook.
 		if f := e.onMsg.Load(); f != nil {

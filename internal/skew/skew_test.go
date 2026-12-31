@@ -283,6 +283,7 @@ var newFields = map[string]string{
 	"internal/xray.persisted.Stale":         "the slot's file could not be written last time; N-1 writes that file again at its next change and renders it from Running, which is right in the state",
 	"internal/xray.persisted.NodeAddrs":     "the node's own addresses for a file written before the panel is heard; N-1 writes that file from agent.conf, the hub and the member table until the NodeConfig comes, as it always did",
 	"internal/xray.persisted.RestoreSearch": "which owed good fragments the crash search wrote; N-1 writes no debt from its search and treats this one like that of a failed start: it tests the fragment and puts it back",
+	"internal/xray.persisted.Healthy":       "which configs answered last, with the process they were asked through; N-1 starts each one as not healthy after a restart of the agent and probes it, as it always did",
 	"internal/xray.goodRec.Unproven":        "a file kept for a later edit and not proved by a quiet hour; N-1 takes it for a good one and puts it back at a third end; when it ends the process again, N-1's search takes it out",
 }
 

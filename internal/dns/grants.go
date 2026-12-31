@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"net/netip"
-	"regexp"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -64,6 +63,9 @@ type Grants struct {
 
 	locs atomic.Pointer[locView]
 
+	// pairMu orders the reads of the served image's pair peer (imagePair).
+	pairMu sync.Mutex
+
 	linkUp    atomic.Bool
 	listening atomic.Bool // what the proxy last said, false while the link is down
 	pxOpen    atomic.Uint32
@@ -85,7 +87,7 @@ type Grants struct {
 	redecideFor time.Duration
 
 	mu      sync.Mutex
-	noA     map[string]noAMark
+	noA     noAMarks
 	aWaits  map[[16]byte]int
 	refused map[string]uint64
 	waiting []waitFwd
@@ -99,8 +101,10 @@ type Grants struct {
 	stateAt   time.Time
 	stateKey  string
 
-	warm chan struct{}
-	fsem chan struct{}
+	// warm holds the places of warmA, and warmBy how many of them each account has (under mu).
+	warm   chan struct{}
+	warmBy map[account.ID]int
+	fsem   chan struct{}
 	// arrivals numbers the forwards of the pair node (grant.Holder.Arrived).
 	arrivals atomic.Uint64
 }
@@ -110,8 +114,8 @@ func newGrants(h *Handler, o ProxyOptions) *Grants {
 		o.Limits = grant.DefaultLimits()
 	}
 	g := &Grants{h: h, o: o, lim: o.Limits, start: h.steady(), kick: make(chan struct{}, 1), kickNow: make(chan struct{}, 1),
-		noA: map[string]noAMark{}, aWaits: map[[16]byte]int{}, refused: map[string]uint64{},
-		warm: make(chan struct{}, 64), fsem: make(chan struct{}, 256), confirmFor: confirmWait,
+		aWaits: map[[16]byte]int{}, refused: map[string]uint64{},
+		warm: make(chan struct{}, 64), warmBy: map[account.ID]int{}, fsem: make(chan struct{}, 256), confirmFor: confirmWait,
 		inBy: map[[16]byte]int{}, judging: map[holderKey]bool{}, judgingBy: map[[16]byte]int{}, redecideFor: redecideWait}
 	g.table = grant.NewTable(o.Limits, h.steady)
 	g.conns = grant.NewConns(o.Limits, h.steady, g.table.Count)
@@ -246,6 +250,24 @@ func (g *Grants) unsafe(dial names.Name, p sharedpolicy.ResolveParams) bool {
 	return false
 }
 
+// carried says whether a verdict and a serve frame can carry both names of a Grant, of either
+// kind: the one asked for, which the proxy's lookup and a page's frame carry, and the one to dial
+// (p4b-proxy 4.2, the host rule).
+func carried(asked, dial names.Name) bool {
+	return sock.HostName(asked.String()) && sock.HostName(dial.String())
+}
+
+// refusedName says 4.2 step 1 refuses an outcome for its names: the host rule for either kind and
+// R9 for a Redirect. The Put and the domain test, which makes no Put, both ask here, so that a
+// test never shows our address for a name that a query gets nothing of ours for.
+func (g *Grants) refusedName(qn names.Name, out grant.Outcome, p sharedpolicy.ResolveParams) bool {
+	dial := qn
+	if out.Kind == grant.KindRedirect {
+		dial = dialOrName(qn, out)
+	}
+	return !carried(qn, dial) || out.Kind == grant.KindRedirect && g.unsafe(dial, p)
+}
+
 // badAddrs: an address that is neither public nor injected (10.10.34.0/24 is what
 // the national filter injects, and such a name goes to the exit, 15.2).
 func badAddrs(addrs []netip.Addr) bool {
@@ -282,15 +304,9 @@ func (g *Grants) put(ctx context.Context, c *putCall) grant.PutResult {
 		g.table.Count("refused_" + ReasonRevoked)
 		return grant.PutResult{Verdict: grant.Refused, Reason: ReasonRevoked}
 	}
-	if out.Kind == grant.KindRedirect {
-		dial := c.qn
-		if out.Dial != "" {
-			dial = dialName(out)
-		}
-		if g.unsafe(dial, c.params) {
-			g.table.Count("refused_" + grant.ReasonUnsafe)
-			return grant.PutResult{Verdict: grant.Refused, Reason: grant.ReasonUnsafe}
-		}
+	if g.refusedName(c.qn, out, c.params) {
+		g.table.Count("refused_" + grant.ReasonUnsafe)
+		return grant.PutResult{Verdict: grant.Refused, Reason: grant.ReasonUnsafe}
 	}
 	var claim [16]byte
 	if c.id.claim != nil {
@@ -308,10 +324,11 @@ func (g *Grants) put(ctx context.Context, c *putCall) grant.PutResult {
 		Dead: func(loc uint16) bool { return down(c.env, loc) },
 	}
 	// The answer may name a usable peer alone for a location that is down here, and for any location
-	// while our own proxy does not listen: only then is the peer's copy worth asking about.
+	// while our own proxy does not listen or our proxy address is blocked: only then is the peer's
+	// copy worth asking about.
 	onPeer := func(loc uint16) bool {
 		s := &c.env.Self
-		return s.PeerProxyUsable && (s.ProxyDown || c.real == nil || !c.real.Healthy(loc))
+		return s.PeerProxyUsable && (s.ProxyDown || s.ProxyBlocked || c.real == nil || !c.real.Healthy(loc))
 	}
 	req.Confirm = onPeer
 	res := g.table.Put(req)
@@ -394,19 +411,24 @@ func (g *Grants) asn(a netip.Addr) uint32 {
 	return g.h.cfg.Geo.ASN(a)
 }
 
-// warmA starts the background A lookup of a new kind 1 holder's dial name, so 5.3
-// finds it in the cache. Bounded: at most 64 run at once.
+// warmPerAccount is the most of the 64 background lookups of one account: a fixed number and not
+// a share of what is free, because a lookup lasts up to 2 s and an account that filled the pool
+// while it was alone would still hold it when another comes (T404-SEC-3).
+const warmPerAccount = 8
+
+// warmA starts the background A lookup of a new kind 1 holder's dial name, so 5.3 finds it in
+// the cache. Bounded: at most 64 run at once, and at most 8 of one account; one that finds no
+// place is not made and is counted.
 func (g *Grants) warmA(n names.Name, acct account.ID) {
 	if g.h.cfg.Resolver == nil {
 		return
 	}
-	select {
-	case g.warm <- struct{}{}:
-	default:
+	if !g.warmPlace(acct) {
+		g.table.Count("warm_skipped")
 		return
 	}
 	go func() {
-		defer func() { <-g.warm }()
+		defer g.warmDone(acct)
 		// The name is the holder's, so its account's share of the streams is what the
 		// lookup spends.
 		ctx, cancel := context.WithTimeout(account.With(context.Background(), acct), 2*time.Second)
@@ -415,16 +437,40 @@ func (g *Grants) warmA(n names.Name, acct account.ID) {
 	}()
 }
 
-// ---- the proxy side: verdicts (5.3)
+// warmPlace takes a place of warmA for the account, false when it or the node has none.
+func (g *Grants) warmPlace(acct account.ID) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.warmBy[acct] >= warmPerAccount {
+		return false
+	}
+	select {
+	case g.warm <- struct{}{}:
+	default:
+		return false
+	}
+	g.warmBy[acct]++
+	return true
+}
 
-var hostRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9._-]{0,251}[a-z0-9])?$`)
+// warmDone gives the place back. The account's count goes first, so an empty channel means no
+// lookup is running.
+func (g *Grants) warmDone(acct account.ID) {
+	g.mu.Lock()
+	if g.warmBy[acct]--; g.warmBy[acct] <= 0 {
+		delete(g.warmBy, acct)
+	}
+	g.mu.Unlock()
+	<-g.warm
+}
+
+// ---- the proxy side: verdicts (5.3)
 
 const (
 	putWait   = 200 * time.Millisecond // 4.3 step 3
 	aWait     = 300 * time.Millisecond // 5.3
 	aRetry    = 60 * time.Second
 	aWaitsEp  = 64
-	maxNoA    = 8192
 	maxTarget = sock.MaxTargets
 
 	// confirmWait is the same order as putWait: the pair nodes are a few ms apart, and the
@@ -575,8 +621,10 @@ func (g *Grants) proxyVerdict(ctx context.Context, gen, id uint64, src netip.Add
 		}
 	}
 	if !iranian {
+		// The Put applies the same rule (carried). This one is for a Grant that a node of the
+		// release before forwarded.
 		host := dial.String()
-		if !hostRE.MatchString(host) {
+		if !sock.HostName(host) {
 			g.table.Count("bad_host")
 			return none()
 		}
@@ -626,9 +674,10 @@ func (g *Grants) proxyVerdict(ctx context.Context, gen, id uint64, src netip.Add
 
 // dialAddrs reads the A of the host to dial from the shared cache, or waits up to
 // 300 ms for a lookup through the identified resolver. A name with no answer in that
-// time goes to the location, and is asked again in 60 s at the earliest. A waits of
-// one Endpoint are at most 64 (12); over that cap no lookup was tried, which is no verdict
-// (busy), not a name that went unanswered.
+// time goes to the location, and its account asks it again in 60 s at the earliest. A waits
+// of one Endpoint are at most 64 (12); over that cap, or with the lookup turned away for its
+// account's share of the streams, nothing was asked of the name, which is no verdict and no
+// mark (busy), not a name that went unanswered.
 //
 // gated says the Sanity Gate refused the answer for a class other than injected, now
 // or at the lookup 60 s ago that the name is remembered for: the verdict is none (5.3).
@@ -643,9 +692,10 @@ func (g *Grants) dialAddrs(ctx context.Context, dial names.Name, ep [16]byte) (a
 		return nil, false, false, false
 	}
 	key := string(dial.Wire())
+	acct := accountOfForward(g.h.srv.Load(), ep[:])
 	now := g.h.steady()
 	g.mu.Lock()
-	if m, bad := g.noA[key]; bad && now.Sub(m.at) < aRetry {
+	if m, bad := g.noA.get(acct, key); bad && now.Sub(m.at) < aRetry {
 		g.mu.Unlock()
 		if m.gated {
 			return nil, false, true, false
@@ -655,9 +705,9 @@ func (g *Grants) dialAddrs(ctx context.Context, dial names.Name, ep [16]byte) (a
 		gated = g.gateRefused(dial)
 		if gated {
 			g.mu.Lock()
-			if cur, ok := g.noA[key]; ok && cur.at.Equal(m.at) {
+			if cur, ok := g.noA.get(acct, key); ok && cur.at.Equal(m.at) {
 				cur.gated = true
-				g.noA[key] = cur
+				g.noA.put(acct, key, cur)
 			}
 			g.mu.Unlock()
 		}
@@ -671,9 +721,9 @@ func (g *Grants) dialAddrs(ctx context.Context, dial names.Name, ep [16]byte) (a
 	}
 	g.aWaits[ep]++
 	g.mu.Unlock()
-	actx := account.WithSource(account.With(ctx, accountOfForward(g.h.srv.Load(), ep[:])), account.Source{Endpoint: ep})
+	actx := account.WithSource(account.With(ctx, acct), account.Source{Endpoint: ep})
 	cctx, cancel := context.WithTimeout(actx, aWait)
-	ans, err := g.h.cfg.Resolver.Lookup(cctx, dial, sharedpolicy.TypeA, p)
+	ans, turned, err := g.lookupDial(cctx, dial, p)
 	cancel()
 	g.mu.Lock()
 	if g.aWaits[ep]--; g.aWaits[ep] <= 0 {
@@ -683,6 +733,10 @@ func (g *Grants) dialAddrs(ctx context.Context, dial names.Name, ep [16]byte) (a
 		// The caller went away, which says nothing of the name: no mark, no answer.
 		g.mu.Unlock()
 		return nil, false, false, false
+	}
+	if turned {
+		g.mu.Unlock()
+		return nil, false, g.gateRefused(dial), true
 	}
 	failed := true
 	if err == nil && ans != nil && !ans.Failed {
@@ -697,10 +751,7 @@ func (g *Grants) dialAddrs(ctx context.Context, dial names.Name, ep [16]byte) (a
 		if failed {
 			gated = g.gateRefused(dial)
 		}
-		if len(g.noA) >= maxNoA {
-			g.noA = map[string]noAMark{}
-		}
-		g.noA[key] = noAMark{at: now, gated: gated}
+		g.noA.put(acct, key, noAMark{at: now, gated: gated})
 	}
 	g.mu.Unlock()
 	return addrs, len(addrs) > 0, gated, false
@@ -716,10 +767,16 @@ func (g *Grants) gateRefused(dial names.Name) bool {
 	return ok && c != netclass.Injected
 }
 
-// noAMark is the 60 s memory of a name that had no A at its last lookup.
-type noAMark struct {
-	at    time.Time
-	gated bool // the Sanity Gate refused it, for a class other than injected
+// lookupDial is the lookup of dialAddrs; turned says it was turned away for its account's share
+// of the upstream's streams (policy.Resolver.LookupTurned).
+func (g *Grants) lookupDial(ctx context.Context, n names.Name, p sharedpolicy.ResolveParams) (
+	a *sharedpolicy.TrueAnswer, turned bool, err error) {
+	if f := g.h.cfg.LookupTurned; f != nil {
+		a, turned = f(ctx, n, sharedpolicy.TypeA, p)
+		return a, turned, nil
+	}
+	a, err = g.h.cfg.Resolver.Lookup(ctx, n, sharedpolicy.TypeA, p)
+	return a, false, err
 }
 
 // ---- the link's other messages
@@ -937,6 +994,7 @@ func (g *Grants) judgeTable() {
 	g.passMu.Lock()
 	defer g.passMu.Unlock()
 	g.lastPass.Store(int64(g.h.steady().Sub(g.start)))
+	g.imagePair() // the facts may name this node after its first image was served
 	j := g.judger()
 	g.table.Sweep(j)
 	if sv := g.h.srv.Load(); sv != nil {

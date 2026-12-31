@@ -114,7 +114,10 @@ func redirectProfile(t testing.TB, loc uint16) ([]byte, [32]byte) {
 	}
 	d, err := blob.Build(&blob.Spec{Default: blob.ActBypass, Rules: []blob.RuleSpec{
 		mk("pub.example.com", 1), mk("pub2.example.com", 2), mk("ir.example.com", 3), mk("pub3.example.com", 4),
-		mk("private.example.com", 5), mk("inject.example.com", 6), mk("loop.example.com", 7)}})
+		mk("private.example.com", 5), mk("inject.example.com", 6), mk("loop.example.com", 7),
+		// Names of the never-proxied list and of an Iranian TLD: with a rule for them, only the
+		// never-proxied check can refuse a forward for one (T404-trace-2).
+		mk("bank.example", 8), mk("*.bank.example", 9), mk("x.example.ir", 10)}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -552,7 +555,7 @@ func TestGrantsLookupOfAReplacedSession(t *testing.T) {
 		t.Fatal("a cancelled lookup charged a place")
 	}
 	g.mu.Lock()
-	marks := len(g.noA)
+	marks := g.noA.n
 	g.mu.Unlock()
 	if marks != 0 {
 		t.Fatal("a cancelled lookup marked a name as having no A")
@@ -656,20 +659,22 @@ func TestGrantsVerdictGateRefusalOnSkippedPaths(t *testing.T) {
 	}
 	// A noA mark written before the refusal was known.
 	g.mu.Lock()
-	g.noA = map[string]noAMark{key: {at: g.h.now(), gated: false}}
+	g.noA = noAMarks{}
+	g.noA.put(hit.Holders[0].Account, key, noAMark{at: g.h.now(), gated: false})
 	g.mu.Unlock()
 	if v := g.look(2, name); v.Kind != sock.VerdictNone {
 		t.Fatalf("a not-gated mark hid the Gate refusal: %+v", v)
 	}
 	g.mu.Lock()
-	remembered := g.noA[key].gated
+	mark, _ := g.noA.get(hit.Holders[0].Account, key)
+	remembered := mark.gated
 	g.mu.Unlock()
 	if !remembered {
 		t.Fatal("the mark must learn the refusal")
 	}
 	// The wait cap.
 	g.mu.Lock()
-	g.noA = map[string]noAMark{}
+	g.noA = noAMarks{}
 	g.aWaits[hit.Holders[0].Endpoint] = aWaitsEp
 	g.mu.Unlock()
 	if v := g.look(3, name); v.Kind != sock.VerdictNone {
@@ -731,7 +736,7 @@ func TestGrantsVerdictWaitCapGivesNone(t *testing.T) {
 		t.Fatal("setup: no Grant")
 	}
 	g.mu.Lock()
-	g.noA = map[string]noAMark{}
+	g.noA = noAMarks{}
 	g.aWaits[hit.Holders[0].Endpoint] = aWaitsEp
 	g.mu.Unlock()
 	if v := g.look(1, "pub3.example.com"); v.Kind != sock.VerdictNone {

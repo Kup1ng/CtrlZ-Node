@@ -3,11 +3,13 @@
 # ctrlz-xray@.service, unchanged, runs the pinned Xray on the runner's own systemd, the Xray manager reads it
 # with SystemdUnits, and the process is killed with SIGKILL and by its memory limit. The packaged
 # ctrlz-xrayctl.service, unchanged, is started before there is a release list and must see every one that is
-# renamed into place afterwards. Used by the job "xray lab" of the GitHub workflow, which fetches the binary.
+# renamed into place afterwards. Exits given by name run with port 53 closed to the uid ctrlz-xray by an nftables
+# table of this script (internal/xray/exitnames_systemd_xraylab_test.go). Used by the job "xray lab" of the GitHub
+# workflow, which fetches the binary.
 #
 # Needs: a running systemd, root or passwordless sudo, and CTRLZ_XRAY_BIN naming the pinned binary. It installs
-# the units, the accounts and the paths of a node, so it is for a throwaway host: it refuses one that has any of
-# them, and removes what it made on exit.
+# nftables when the host has no nft, and the units, the accounts and the paths of a node, so it is for a throwaway
+# host: it refuses one that has any of the latter, and removes what it made of them on exit.
 #
 # A skip is a failure: the verdict is read from the test's own output, so a test that skipped, or never ran,
 # cannot read as green.
@@ -40,11 +42,18 @@ for p in /etc/ctrlz /var/lib/ctrlz /usr/local/lib/ctrlz /usr/local/bin/ctrlz-nod
   fi
 done
 
+# The test of the exits by name closes port 53 with a table of its own.
+if ! command -v nft >/dev/null 2>&1 && [ ! -x /usr/sbin/nft ]; then
+  as_root apt-get update -qq
+  as_root apt-get install -y -qq --no-install-recommends nftables
+fi
+
 unitfile=/run/systemd/system/ctrlz-xray@.service
 ctlfile=/run/systemd/system/ctrlz-xrayctl.service
 work=$(mktemp -d)
 cleanup() {
   as_root systemctl stop ctrlz-xray@a.service ctrlz-xray@b.service ctrlz-xrayctl.service >/dev/null 2>&1 || true
+  as_root nft delete table inet ctrlz_xraylab >/dev/null 2>&1 || true
   as_root rm -rf "$unitfile" "$ctlfile" /run/systemd/system.control/ctrlz-xray@a.service.d
   as_root systemctl daemon-reload || true
   as_root rm -rf /etc/ctrlz /var/lib/ctrlz /usr/local/lib/ctrlz /usr/local/bin/ctrlz-node /run/ctrlz-xray-a /run/ctrlz-xray-b /run/ctrlz-xrayctl
@@ -76,11 +85,11 @@ as_root install -m 0644 packaging/systemd/ctrlz-xrayctl.service "$ctlfile"
 as_root systemctl daemon-reload
 systemctl --version | head -n 1
 
-tests="TestSystemdLabEndsAreReadInTheWaitAndCounted TestSystemdLabUnreadEndsAreCountedByNRestarts TestSystemdLabControlServiceSeesEveryNewList"
+tests="TestSystemdLabEndsAreReadInTheWaitAndCounted TestSystemdLabUnreadEndsAreCountedByNRestarts TestSystemdLabControlServiceSeesEveryNewList TestSystemdLabExitsGivenByNameNeedNoHostResolver TestSystemdLabARestartOfTheAgentKeepsTheHealth"
 re="^($(echo "$tests" | sed 's/ /|/g'))\$"
 status=0
 (cd internal/xray && as_root env CTRLZ_XRAY_BIN="$bin" CTRLZ_SYSTEMD_LAB=1 "$work/xray.test" \
-  -test.run "$re" -test.v -test.count=1 -test.timeout 10m) >"$work/out" 2>&1 || status=$?
+  -test.run "$re" -test.v -test.count=1 -test.timeout 15m) >"$work/out" 2>&1 || status=$?
 cat "$work/out"
 [ "$status" = 0 ] || { echo "xray-systemd-lab: the test failed" >&2; exit 1; }
 if grep -q -e '--- SKIP' -e 'no tests to run' "$work/out"; then

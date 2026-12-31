@@ -138,9 +138,13 @@ func (h *Handler) DomainTest(ctx context.Context, t *hubv1.DomainTest) *hubv1.Do
 		shapeDown(&final, &d.env.Self, false)
 	}
 	shapeReuse(&final, &d.env.Self)
-	if h.grants != nil && final.WantGrant && final.GrantKind == grant.KindBlockPage && !h.pageStands(ctx, in, stack, &d, &final, &qn) {
-		// A query is refused the page whatever is open or cached, so the test says the same.
-		final = refusedForm(ctx, in, stack, &d)
+	// A query is refused these whatever is open or cached, so the test says the same: the page
+	// that 5.7 withholds by the name alone, and a Grant the Put refuses for its names.
+	if h.grants != nil && final.WantGrant {
+		if final.GrantKind == grant.KindBlockPage && !h.pageStands(ctx, in, stack, &d, &final, &qn) ||
+			h.grants.refusedName(qn, outcomeOf(&final), d.pre.Params) {
+			final = refusedForm(ctx, in, stack, &d)
+		}
 	}
 	res.Action, res.Stage = commonv1.Action(final.Action), commonv1.Stage(final.Stage)
 	res.DecisionRef = wire.FormatDecisionRef(final.Ref)
