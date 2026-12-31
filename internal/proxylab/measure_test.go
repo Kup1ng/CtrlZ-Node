@@ -1,0 +1,94 @@
+package proxylab
+
+import (
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/miekg/dns"
+)
+
+// The figures of the lab's third run are among the rows, so that a change to the rules says what it
+// would have done with them.
+//
+// Mutations it catches: the node's own answers no longer held to the line; the node's share of a miss
+// not judged when the control is fit; a slow or lossy control that passes a window.
+func TestDNSLineJudgesTheNodeAndNotTheLab(t *testing.T) {
+	const limit = 51 * time.Millisecond
+	ms := func(f float64) time.Duration { return time.Duration(f * float64(time.Millisecond)) }
+	for name, c := range map[string]struct {
+		h    dnsHalves
+		want []string // a part of each fault
+	}{
+		"all well":                   {dnsHalves{ms(3), ms(1), ms(5), ms(8), 100, 100}, nil},
+		"silent64, run 3":            {dnsHalves{ms(69.2), ms(1.9), ms(76.8), ms(74.1), 673, 673}, []string{"lab's own fault"}},
+		"readers, run 3":             {dnsHalves{ms(802), ms(1.6), ms(1075), ms(1065), 2143, 2143}, []string{"lab's own fault"}},
+		"onetenant, run 3":           {dnsHalves{ms(50.2), ms(4.1), ms(68.1), ms(80), 1235, 1235}, nil},
+		"grants fill, run 3":         {dnsHalves{ms(30.8), ms(23.4), ms(34.3), ms(6.8), 619, 619}, nil},
+		"own answers slow":           {dnsHalves{ms(40), ms(60), ms(5), ms(2), 100, 100}, []string{"own answers"}},
+		"own answers slow, unfit":    {dnsHalves{ms(40), ms(60), ms(80), ms(80), 100, 100}, []string{"own answers"}},
+		"the node delays a miss":     {dnsHalves{ms(58), ms(1), ms(61), ms(5), 100, 100}, []string{"share of a miss"}},
+		"share under the added part": {dnsHalves{ms(55), ms(1), ms(59), ms(9.5), 100, 100}, nil},
+		"hidden in the whole":        {dnsHalves{ms(50), ms(1), ms(70), ms(2), 100, 100}, []string{"share of a miss"}},
+		"control lossy":              {dnsHalves{ms(58), ms(1), ms(61), ms(2), 100, 90}, []string{"lab's own fault"}},
+		"no control at all":          {dnsHalves{All: ms(58), Redirect: ms(1), Miss: ms(61)}, []string{"lab's own fault"}},
+	} {
+		got := c.h.judge(limit)
+		if len(got) != len(c.want) {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+			continue
+		}
+		for i := range got {
+			if !strings.Contains(got[i], c.want[i]) {
+				t.Errorf("%s: %q, want %q", name, got[i], c.want[i])
+			}
+		}
+	}
+}
+
+// Mutations it catches: a reply the node's client would not take (id, flags, question), no address
+// for an A question, one for another type, a panic on a cut query.
+func TestTheLabResolverAnswers(t *testing.T) {
+	site := [4]byte{11, 92, 0, 80}
+	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		q := new(dns.Msg).SetQuestion("W1-2.L3.Site.lab.", qtype)
+		q.CheckingDisabled = true
+		q.SetEdns0(1232, true)
+		b, err := q.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, name := answerQuery(b, make([]byte, 0, 512), site)
+		if name != "w1-2.l3.site.lab." {
+			t.Fatalf("the name asked: %q", name)
+		}
+		r := new(dns.Msg)
+		if err := r.Unpack(out); err != nil {
+			t.Fatal(err)
+		}
+		if !r.Response || r.Id != q.Id || r.Rcode != dns.RcodeSuccess || !r.RecursionDesired || !r.RecursionAvailable ||
+			!r.CheckingDisabled || len(r.Question) != 1 || r.Question[0] != q.Question[0] {
+			t.Fatalf("the reply to type %d: %v", qtype, r)
+		}
+		if qtype != dns.TypeA {
+			if len(r.Answer) != 0 {
+				t.Fatalf("type %d got an answer: %v", qtype, r.Answer)
+			}
+			continue
+		}
+		a, ok := r.Answer[0].(*dns.A)
+		if len(r.Answer) != 1 || !ok || !a.A.Equal(net.IP(site[:])) || a.Hdr.Ttl != resolverTTL || a.Hdr.Name != q.Question[0].Name {
+			t.Fatalf("the answer: %v", r.Answer)
+		}
+		// Cut anywhere in the question, it is no query.
+		for n := range 12 + len("W1-2.L3.Site.lab.") + 5 {
+			if out, _ := answerQuery(b[:n], nil, site); out != nil {
+				t.Fatalf("%d bytes of a query were answered", n)
+			}
+		}
+		if again, _ := answerQuery(out, nil, site); again != nil {
+			t.Fatal("a reply was answered")
+		}
+	}
+}
