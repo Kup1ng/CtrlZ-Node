@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -69,6 +70,12 @@ type Grants struct {
 	linkUp    atomic.Bool
 	listening atomic.Bool // what the proxy last said, false while the link is down
 	pxOpen    atomic.Uint32
+	// The grace of a proxy that is not there (proxyaway.go). proxyMu orders the changes of the
+	// three above and guards these two: graceUntil is when the grace of the present absence
+	// ends (0: it has none), since start, and graced when the last graces for a loss were given.
+	proxyMu    sync.Mutex
+	graceUntil time.Duration
+	graced     lossTimes
 
 	passMu sync.Mutex
 	// lastPass is when the last pass began, in nanoseconds of the steady clock since
@@ -121,6 +128,9 @@ func newGrants(h *Handler, o ProxyOptions) *Grants {
 	g.conns = grant.NewConns(o.Limits, h.steady, g.table.Count)
 	g.fwd = grant.NewFwdQueue(o.Limits)
 	g.lastPass.Store(int64(-passEvery)) // no pass yet: the first image is judged at once
+	// The Grants are made just before dns opens its listeners, and the proxy cannot have
+	// linked yet: the first absence begins here.
+	g.graceUntil, g.graced = proxyGrace, noLosses()
 	return g
 }
 
@@ -806,7 +816,8 @@ func (g *Grants) Closed(c *sock.LinkClosed) {
 // State is the proxy's own state frame. The refusal counts are the proxy's, since
 // its start.
 func (g *Grants) State(s *sock.LinkState) {
-	g.listening.Store(s.Listening)
+	g.proxySays(s.Listening, slices.ContainsFunc(s.Refused,
+		func(r sock.Refusal) bool { return r.Reason == sock.ReasonBindDown }))
 	g.pxOpen.Store(s.Open)
 	// A frame lists every refusal the proxy has counted since its start, so it replaces
 	// the last one: a proxy that sends new names in each frame cannot grow this map.
@@ -843,17 +854,13 @@ func (g *Grants) ProxyConfig() (sock.ProxyConfig, bool) {
 func (g *Grants) LinkUp(_ uint64, items []grant.OpenItem) {
 	g.conns.SetWidth(g.facts().Width, g.asn)
 	g.conns.Rebuild(items)
-	g.linkUp.Store(true)
-	g.listening.Store(false)
+	g.proxyLink(true)
 	g.pass()
 }
 
 // LinkDown: the proxy listens on nothing while there is no link, and the answers
-// leave own out (4.4).
-func (g *Grants) LinkDown() {
-	g.linkUp.Store(false)
-	g.listening.Store(false)
-}
+// leave own out once the grace of proxyaway.go is over (4.4).
+func (g *Grants) LinkDown() { g.proxyLink(false) }
 
 // Stats is `stats_res`: names only, never a value of a query.
 func (g *Grants) Stats() *sock.LinkStatsRes {
@@ -1131,7 +1138,8 @@ func (g *Grants) reportState() {
 // the peer's address, and whether answers may carry it (4.4). A peer is in the list
 // only when the Endpoint's pair is this node's pair; it is usable when it is not
 // proxy_blocked, not revoked (its SPKI empty in the applied table) and not down by
-// this node's own probe. Own is left out while the proxy is not listening.
+// this node's own probe. ProxyDown is the proxy's state as it is; what a short absence
+// of it does to an answer is decided over these facts (proxyaway.go).
 func (g *Grants) fillSelf(s *sharedpolicy.SelfAddrs, sv *Serving, rec *policyv1.EndpointRecord) {
 	f := g.facts()
 	s.ProxyDown = !g.Listening()

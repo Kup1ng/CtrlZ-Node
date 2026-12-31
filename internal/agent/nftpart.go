@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	hubv1 "github.com/Kup1ng/CtrlZ-Shared/gen/ctrlz/hub/v1"
@@ -25,6 +26,18 @@ const guardEvery = 5 * time.Second
 type nftPart struct {
 	g     *nft.Guard
 	every time.Duration
+	al    alert.Alerter
+	// owed is that the fault has cleared and the journal does not say so yet: the clear
+	// line is held to one a minute, and a heal that the bound swallowed would leave
+	// nft_failed as the last word of a healthy node.
+	owed atomic.Bool
+}
+
+// sayHealed writes the owed alert_clear, and keeps owing it while the journal refuses.
+func (p *nftPart) sayHealed() {
+	if p.owed.Load() && alert.TryClear(p.al, alert.NftFailed) {
+		p.owed.Store(false)
+	}
 }
 
 // wireNftGuard is the one block B4 adds to the boot code: the guard, the fault set
@@ -37,8 +50,20 @@ func wireNftGuard(cfg *Config) {
 		cfg.NftGuard = nft.NewGuard(cfg.Runner)
 	}
 	f := cfg.Faults
-	cfg.NftGuard.OnFailure(func(failed bool) { f.Set(hubv1.NodeFault_NODE_FAULT_NFT_FAILED, failed) })
-	cfg.Parts = append(cfg.Parts, &nftPart{g: cfg.NftGuard, every: guardEvery})
+	p := &nftPart{g: cfg.NftGuard, every: guardEvery, al: cfg.Alert}
+	cfg.NftGuard.OnFailure(func(failed bool) {
+		f.Set(hubv1.NodeFault_NODE_FAULT_NFT_FAILED, failed)
+		// The timer's own apply can fail with no pass of the system loop to say so, and a
+		// clear with no line before it would be all the journal holds of it. It has a
+		// subject of its own: a pass of the system loop says the cause right after this call,
+		// and the one line a minute of the code would drop that for this.
+		if failed && p.al != nil {
+			p.al.Alert(alert.Alert{Code: alert.NftFailed, Subject: "guard", Detail: "the table of the agent is not in the kernel as wanted"})
+		}
+		p.owed.Store(!failed)
+		p.sayHealed()
+	})
+	cfg.Parts = append(cfg.Parts, p)
 }
 
 func (p *nftPart) Run(ctx context.Context) {
@@ -50,6 +75,7 @@ func (p *nftPart) Run(ctx context.Context) {
 			return
 		case <-t.C:
 			p.g.Heal(ctx)
+			p.sayHealed()
 		}
 	}
 }

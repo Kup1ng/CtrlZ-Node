@@ -1353,3 +1353,38 @@ func TestTheReportedVersionIsTheOldestProcess(t *testing.T) {
 		t.Errorf("alert detail %q does not name both processes", got)
 	}
 }
+
+// Both units die in one pass, and the journal, which holds a code to a line a minute, must
+// name both.
+//
+// Mutation: the supervisor raises unbound_down with no Subject.
+func TestTwoDeadUnitsAreBothNamed(t *testing.T) {
+	s, r, _, _ := newSup(t, "1.19.2", "32768 39999")
+	ctx := context.Background()
+	_ = s.Start(ctx, Identified, nil)
+	_ = s.Start(ctx, Free, nil)
+	said := &subjects{}
+	s.cfg.Alert = said
+	r.Reply = func(c fake.Call) ([]byte, error) {
+		if c.Name == "unbound" {
+			return []byte("Version 1.24.0\n"), nil
+		}
+		if c.Name == "systemctl" && c.Args[0] == "is-active" {
+			return []byte("failed\n"), errors.New("exit 3")
+		}
+		return nil, nil
+	}
+	s.Check(ctx)
+	if got := strings.Join(said.down, ","); got != "identified,free" {
+		t.Errorf("unbound_down subjects %q", got)
+	}
+}
+
+// subjects keeps the Subject of each unbound_down.
+type subjects struct{ down []string }
+
+func (s *subjects) Alert(a alert.Alert) {
+	if a.Code == alert.UnboundDown {
+		s.down = append(s.down, a.Subject)
+	}
+}

@@ -116,6 +116,34 @@ func TestLogClearLineIsFixedAndBounded(t *testing.T) {
 	}
 }
 
+// A clear is written only for an alert that was: callers say a condition is over at
+// every success, raised or not (a root_chain that is empty, a catalogue pass, a bundle).
+//
+// Mutations: a clear is written whatever was raised; a written clear leaves the code
+// open, so every later success writes it again once a minute.
+func TestLogWritesNoClearForAnAlertNeverRaised(t *testing.T) {
+	var buf lockedBuf
+	now := time.Unix(1_800_000_000, 0)
+	l := &Log{W: &buf, Now: func() time.Time { return now }}
+	if !TryClear(l, RootRefused) {
+		t.Fatal("a clear with nothing to end is owed")
+	}
+	l.Alert(Alert{Code: CatalogFetch, Detail: "x"})
+	l.Clear(RootRefused) // another code's alert opens nothing here
+	l.Clear(CatalogFetch)
+	now = now.Add(2 * time.Minute)
+	l.Clear(CatalogFetch)
+	l.Alert(Alert{Code: PushRefused, Detail: "last"}) // the writer is in order
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(buf.String(), "last") && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	got := buf.String()
+	if n := strings.Count(got, "alert_clear"); n != 1 || !strings.Contains(got, "alert_clear code=catalog_fetch") {
+		t.Fatalf("%d clear lines, want the one of catalog_fetch:\n%s", n, got)
+	}
+}
+
 type lockedBuf struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -268,5 +296,37 @@ func TestLogDroppedLineDoesNotHoldItsCodeForAMinute(t *testing.T) {
 	}
 	if l.TryAlert(a) {
 		t.Fatal("a line written now did not start the minute")
+	}
+}
+
+// Two dead Unbounds in one minute are two lines: the bound counts the Subject with the code.
+// Each is still one line a minute, and a clear of the code ends what a Multi held for both.
+//
+// Mutations: the key is the code alone; the Subject is dropped from the Multi's memory, so
+// the second subject counts as taken; the Subject lifts the bound altogether.
+func TestLogCountsASubjectWithItsCode(t *testing.T) {
+	var buf lockedBuf
+	now := time.Unix(1_800_000_000, 0)
+	l := &Log{W: &buf, Now: func() time.Time { return now }}
+	var m Memory
+	mu := NewMulti(l, &m)
+	a := Alert{Code: UnboundDown, Subject: "identified", Detail: "identified"}
+	b := Alert{Code: UnboundDown, Subject: "free", Detail: "free"}
+	if !Raise(mu, a) || !Raise(mu, b) {
+		t.Fatal("the second thing of a code was held back")
+	}
+	now = now.Add(5 * time.Second)
+	if Raise(mu, a) || Raise(mu, b) {
+		t.Fatal("a repeat inside the minute reported written")
+	}
+	if m.Count(UnboundDown) != 4 {
+		t.Fatalf("the counter heard %d edges, want 4", m.Count(UnboundDown))
+	}
+	if !TryClear(mu, UnboundDown) {
+		t.Fatal("the clear was held back")
+	}
+	now = now.Add(time.Minute)
+	if !Raise(mu, a) || m.Count(UnboundDown) != 5 {
+		t.Fatalf("after the clear the alert is a new edge: counted %d", m.Count(UnboundDown))
 	}
 }

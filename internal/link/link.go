@@ -86,8 +86,8 @@ type Server struct {
 
 	// gate keeps the frames of a replaced session out of the Backend. A frame is
 	// handed to the Backend under the read side with a check that its session is
-	// still current; the replacement and the Backend's LinkUp (the rebuild) run under
-	// the write side. So no late moved, closed or state of the old proxy lands in the
+	// still current; the replacement with the Backend's LinkUp (the rebuild), and the
+	// end of the current session with its LinkDown, run under the write side. So no late moved, closed or state of the old proxy lands in the
 	// table the new proxy's open list built (ids restart with each proxy run).
 	gate sync.RWMutex
 
@@ -275,17 +275,7 @@ func (s *Server) serveProxy(ss *session) {
 	// connections are gone with it, and its `closed` frames must not reach the new
 	// table.
 	installed := s.install(ss, run, items)
-	defer func() {
-		s.mu.Lock()
-		last := s.cur == ss
-		if last {
-			s.cur = nil
-		}
-		s.mu.Unlock()
-		if last {
-			s.watched(s.cfg.Backend.LinkDown)
-		}
-	}()
+	defer s.remove(ss)
 	if !installed {
 		return
 	}
@@ -326,6 +316,27 @@ func (s *Server) installGated(ss *session, run uint64, items []sock.OpenItem) bo
 	}
 	s.cfg.Backend.LinkUp(run, open)
 	return true
+}
+
+// remove ends ss's time as the current session and tells the Backend that the link is
+// down, unless a newer proxy has taken the place. Both happen under the write side of
+// the gate, so no newer LinkUp can come between the check and the LinkDown: a late
+// LinkDown would leave dns thinking the proxy is away until the next relink. The order
+// of the locks is the same as in installGated, gate then mu.
+func (s *Server) remove(ss *session) {
+	s.watched(func() {
+		s.gate.Lock()
+		defer s.gate.Unlock()
+		s.mu.Lock()
+		last := s.cur == ss
+		if last {
+			s.cur = nil
+		}
+		s.mu.Unlock()
+		if last {
+			s.cfg.Backend.LinkDown()
+		}
+	})
 }
 
 // current runs f with the gate held for reading when ss is still the current

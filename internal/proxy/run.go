@@ -47,6 +47,12 @@ func ProductionOptions() Options {
 		Listen: func(addr string) (net.Listener, error) {
 			var lc net.ListenConfig
 			lc.SetMultipathTCP(false) // MPTCP off (5.2 step 1)
+			// With TCP_USER_TIMEOUT (tuneClient) the kernel gives an idle connection up 60 s
+			// after it last heard of its peer. Go's probes are 15 s apart, so a healthy one
+			// was reset when three of them or their answers were lost in a burst; 5 s apart
+			// there are about nine tries. A probe that is answered is followed by the next
+			// only after Idle again, so this costs a healthy connection nothing.
+			lc.KeepAliveConfig = net.KeepAliveConfig{Enable: true, Idle: 15 * time.Second, Interval: 5 * time.Second}
 			return lc.Listen(context.Background(), "tcp", addr)
 		},
 		Sys:      NewSys(),

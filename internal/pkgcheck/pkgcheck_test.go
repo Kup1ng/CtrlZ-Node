@@ -171,6 +171,7 @@ func TestMutantsAreFound(t *testing.T) {
 		{"the old port range", "sysctl/60-ctrlz.conf", "10240 39999", "32768 39999", "ip_local_port_range"},
 		{"conntrack at the P4 value", "sysctl/60-ctrlz.conf", "nf_conntrack_max = 524288", "nf_conntrack_max = 262144", "nf_conntrack_max must be 524288"},
 		{"a conntrack timeout dropped", "sysctl/60-ctrlz.conf", "-net.netfilter.nf_conntrack_tcp_timeout_time_wait = 30\n", "", "nf_conntrack_tcp_timeout_time_wait"},
+		{"the input queue left at the kernel's default", "sysctl/60-ctrlz.conf", "net.core.netdev_max_backlog = 16384", "net.core.netdev_max_backlog = 1000", "netdev_max_backlog"},
 		{"tcp_mem raised", "sysctl/60-ctrlz.conf", "net.ipv4.tcp_mem = 786432 1048576 1572864", "net.ipv4.tcp_mem = 786432 1048576 9999999", "tcp_mem"},
 		{"proxy with a second capability", "systemd/ctrlz-proxy.service", "CapabilityBoundingSet=CAP_NET_BIND_SERVICE", "CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW", "CAP_NET_BIND_SERVICE only"},
 		{"proxy with no descriptor limit", "systemd/ctrlz-proxy.service", "LimitNOFILE=524288", "LimitNOFILE=1024", "LimitNOFILE"},

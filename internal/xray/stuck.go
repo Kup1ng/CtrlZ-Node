@@ -33,6 +33,10 @@ type SockCounts struct {
 	Silent    map[string]int
 	Open      map[string]int
 	AllSilent int
+	// Ended is the stalled uploads that this count ended (stalled.go), and EndErr why
+	// one over the limit could not be.
+	Ended  int
+	EndErr error
 }
 
 // SocketCounter takes that dump. The real one is KernelSockets (NETLINK_SOCK_DIAG with
@@ -67,6 +71,8 @@ type stuckState struct {
 	allMarked  map[string]bool
 	allRebuild bool
 	lastCount  time.Time
+	// lastEnd is the last look that ended stalled uploads, by a count or in a pass.
+	lastEnd    time.Time
 	countFails int
 	// countOK is true from the first count that worked until the count has failed
 	// countFailLimit times in a row. It starts false: no slot starts before one count
@@ -230,7 +236,7 @@ func (m *Manager) checkSockets(ctx context.Context, now time.Time) {
 	if m.opt.Sockets == nil || now.Sub(s.lastCount) < m.t.SocketEvery {
 		return
 	}
-	s.lastCount = now
+	s.lastCount, s.lastEnd = now, now
 	m.refreshRemotes(ctx, now)
 	c, err := m.opt.Sockets.Count(ctx)
 	if err != nil {
@@ -259,6 +265,7 @@ func (m *Manager) checkSockets(ctx context.Context, now time.Time) {
 		m.clearNoSocketsRefusals()
 		m.nudge()
 	}
+	m.sayStalled(c.Ended, c.EndErr)
 	s.mu.Lock()
 	secure := s.secure
 	s.mu.Unlock()
@@ -299,6 +306,30 @@ func (m *Manager) checkSockets(ctx context.Context, now time.Time) {
 	}
 	m.checkAllSilent(c, now)
 	m.setFault(hubv1.NodeFault_NODE_FAULT_XRAY_STUCK, s.any())
+}
+
+// endStalled is the one part of the count that a pass does not leave out (5.5, "Stalled
+// uploads"): a pass holds the loop for minutes, in which one account can leave tens of
+// thousands of such sockets behind. It touches no streak or mark and asks for no rebuild,
+// which is why it may run between two configs where checkSockets may not.
+func (m *Manager) endStalled(ctx context.Context, now time.Time) {
+	s := &m.stuck
+	e, ok := m.opt.Sockets.(stalledEnder)
+	if !ok || now.Sub(s.lastEnd) < m.t.SocketEvery {
+		return
+	}
+	s.lastEnd = now
+	m.sayStalled(e.EndStalled(ctx))
+}
+
+// sayStalled reports what a look at the stalled uploads did.
+func (m *Manager) sayStalled(ended int, err error) {
+	if ended > 0 && m.opt.Alert != nil {
+		m.opt.Alert.Alert(alert.Alert{Code: alert.XrayUploadStalled, Detail: "uploads that an exit stopped taking were ended: over their limit, or left by an exit that had ended its side"})
+	}
+	if err != nil && m.opt.Alert != nil {
+		m.opt.Alert.Alert(alert.Alert{Code: alert.XrayUploadStalled, Detail: "uploads that an exit stopped taking are to be ended and the kernel did not end them"})
+	}
 }
 
 // nextBackoff is 10 min from the request, doubling (20, 40, at most 60 min) for a

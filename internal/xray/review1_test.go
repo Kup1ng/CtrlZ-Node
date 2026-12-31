@@ -242,7 +242,8 @@ func TestGuardOffStopsTheSlotsWhileTheLoopIsBusy(t *testing.T) {
 // B5-r1-8: the stuck latch is cleared when its request is merged into another one,
 // fails, or is dropped, so a later stuck remote can be rebuilt again.
 func TestStuckLatchIsClearedWhenItsRequestEndsInAnyWay(t *testing.T) {
-	m := New(Options{Timing: fastTiming(), Units: newUnits(), Alert: nil})
+	// A state directory, since the manager saves its state: without one that is the working directory.
+	m := New(Options{Timing: fastTiming(), Units: newUnits(), Alert: nil, StateDir: t.TempDir()})
 	// Merged into a request of another reason.
 	m.queueRebuild(rbAdd, "")
 	m.stuck.rebuilding = true

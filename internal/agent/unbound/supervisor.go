@@ -225,8 +225,8 @@ func (s *Supervisor) checkFloor(ctx context.Context, v string) error {
 }
 
 // refuse raises the alert and returns the error that stops the start.
-func (s *Supervisor) refuse(detail string, err error) error {
-	s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundRefused, Detail: detail})
+func (s *Supervisor) refuse(k Kind, detail string, err error) error {
+	s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundRefused, Subject: k.String(), Detail: detail})
 	return err
 }
 
@@ -262,26 +262,26 @@ func (s *Supervisor) start(ctx context.Context, k Kind, doNotQuery []netip.Prefi
 	s.forgetBinary()
 	v, err := s.Version(ctx)
 	if err != nil {
-		return false, s.refuse(k.String()+": version unreadable", err)
+		return false, s.refuse(k, k.String()+": version unreadable", err)
 	}
 	if err := s.checkFloor(ctx, v); err != nil {
-		return false, s.refuse(k.String()+": version below the floor", err)
+		return false, s.refuse(k, k.String()+": version below the floor", err)
 	}
 	p := s.params(k)
 	if err := p.Validate(); err != nil {
-		return false, s.refuse(k.String()+": parameters", err)
+		return false, s.refuse(k, k.String()+": parameters", err)
 	}
 	if k == Free {
 		b, err := s.cfg.Files.ReadFile(EphemeralPath)
 		if err != nil {
-			return false, s.refuse("free: ephemeral port range unreadable", fmt.Errorf("unbound: read the ephemeral port range: %w", err))
+			return false, s.refuse(k, "free: ephemeral port range unreadable", fmt.Errorf("unbound: read the ephemeral port range: %w", err))
 		}
 		lo, hi, err := ParseEphemeral(b)
 		if err != nil {
-			return false, s.refuse("free: ephemeral port range unreadable", err)
+			return false, s.refuse(k, "free: ephemeral port range unreadable", err)
 		}
 		if err := CheckRanges(s.cfg.Free, s.cfg.Identified, lo, hi); err != nil {
-			return false, s.refuse("free: outgoing port range overlaps another", err)
+			return false, s.refuse(k, "free: outgoing port range overlaps another", err)
 		}
 	}
 	path := s.confPath(k)
@@ -294,14 +294,14 @@ func (s *Supervisor) start(ctx context.Context, k Kind, doNotQuery []netip.Prefi
 				// An older agent's process is still up under this file: it keeps running with
 				// no supervision (no reload of its do-not-query list, no restart), which the
 				// owner has to know apart from a refusal to start.
-				s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundUnsupervised, Detail: k.String() + ": running, not taken over"})
+				s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundUnsupervised, Subject: k.String(), Detail: k.String() + ": running, not taken over"})
 			}
-			return false, s.refuse(k.String()+": pinned setting changed", err)
+			return false, s.refuse(k, k.String()+": pinned setting changed", err)
 		}
 	}
 	conf, err := Render(p)
 	if err != nil {
-		return false, s.refuse(k.String()+": render", err)
+		return false, s.refuse(k, k.String()+": render", err)
 	}
 	if err := s.cfg.Files.WriteFile(path, []byte(conf), 0o640); err != nil {
 		return false, fmt.Errorf("unbound: write the configuration of %s: %w", k, err)
@@ -313,7 +313,7 @@ func (s *Supervisor) start(ctx context.Context, k Kind, doNotQuery []netip.Prefi
 	already = s.active(ctx, k)
 	if !already {
 		if _, err := s.cfg.Runner.Run(ctx, nil, "systemctl", "start", s.unit(k)); err != nil {
-			return false, s.refuse(k.String()+": unit did not start", fmt.Errorf("unbound: start %s: %w", s.unit(k), err))
+			return false, s.refuse(k, k.String()+": unit did not start", fmt.Errorf("unbound: start %s: %w", s.unit(k), err))
 		}
 	}
 	s.setRan(k, v)
@@ -367,8 +367,8 @@ func (s *Supervisor) reconcile(ctx context.Context) error {
 		// The process keeps running on what it has, unsupervised, until someone looks.
 		if old, rerr := s.cfg.Files.ReadFile(s.confPath(k)); rerr == nil {
 			if verr := Verify(string(old), s.params(k)); verr != nil {
-				s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundRefused, Detail: k.String() + ": pinned setting changed"})
-				s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundUnsupervised, Detail: k.String() + ": running, not reloaded"})
+				s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundRefused, Subject: k.String(), Detail: k.String() + ": pinned setting changed"})
+				s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundUnsupervised, Subject: k.String(), Detail: k.String() + ": running, not reloaded"})
 				if firstErr == nil {
 					firstErr = fmt.Errorf("unbound: %s: %w", k, verr)
 				}
@@ -383,7 +383,7 @@ func (s *Supervisor) reconcile(ctx context.Context) error {
 			_, err = s.cfg.Runner.Run(ctx, nil, s.cfg.Control, "-c", s.confPath(k), "reload_keep_cache")
 		}
 		if err != nil {
-			s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundReloadFail, Detail: k.String()})
+			s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundReloadFail, Subject: k.String(), Detail: k.String()})
 			if firstErr == nil {
 				firstErr = fmt.Errorf("unbound: reload %s: %w", k, err)
 			}
@@ -489,7 +489,7 @@ func (s *Supervisor) Check(ctx context.Context) {
 			s.restartIfStale(ctx, k)
 			continue
 		}
-		s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundDown, Detail: k.String()})
+		s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundDown, Subject: k.String(), Detail: k.String()})
 		// The binary on disk may not be the one that was judged at the start: a package
 		// change can have replaced it since, and a unit that dies in that window would be
 		// brought back on a build below the floor. Ask the binary again before it runs.
@@ -500,7 +500,7 @@ func (s *Supervisor) Check(ctx context.Context) {
 		if err != nil {
 			// The same refusals as at the start: it stays down, and is looked at again on
 			// the next pass, so it comes back when the host is right again.
-			s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundRefused, Detail: k.String() + ": not restarted, a start check fails"})
+			s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundRefused, Subject: k.String(), Detail: k.String() + ": not restarted, a start check fails"})
 			continue
 		}
 		if _, err := s.cfg.Runner.Run(ctx, nil, "systemctl", "restart", s.unit(k)); err == nil {

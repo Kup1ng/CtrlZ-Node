@@ -86,8 +86,7 @@ func newPNodeWith(t testing.TB, node int, more func(in *image.Input, put func(st
 			PeerDown: func([16]byte) bool { return p.peerDown.Load() }}
 	}})
 	p.w.h.grants = p.g
-	p.g.linkUp.Store(true)
-	p.g.listening.Store(true)
+	proxyUp(p.g)
 	p.g.OnLocations(locs(true, "127.0.0.20:20001"))
 	p.g.imagePair() // the image was served before the Grants were there to be told
 	return p

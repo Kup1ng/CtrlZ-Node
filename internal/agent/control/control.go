@@ -108,6 +108,10 @@ type Client struct {
 	pushQ *queue[*signv1.Envelope]
 	revQ  *queue[*policyv1.Revocation]
 	cfgQ  *queue[stamped[*hubv1.NodeConfig]]
+	// Zone bundles and block intermediates wait apart, each with a worker (p4-nodes 7.3).
+	// The hub sends a zone's bundle once a stream, and intermediates that gather while the
+	// panel or the node's disk stands still must not push it out of a queue.
+	zoneQ *queue[*hubv1.CertBundle]
 	certQ *queue[*hubv1.CertBundle]
 	acmeQ *queue[*hubv1.AcmeChallenge]
 	roleQ *queue[stamped[*hubv1.RoleHold]]
@@ -147,6 +151,10 @@ func New(cfg Config) *Client {
 		pushQ: newQueue[*signv1.Envelope](4, true),
 		revQ:  newRevQueue(),
 		cfgQ:  newQueue[stamped[*hubv1.NodeConfig]](1, true),
+		// Every stream sends both live zones again, so a zone bundle that 16 newer ones push out
+		// has in practice a newer one for its zone behind it (p4-nodes 7.3), and
+		// a dropped intermediate is asked for again when a page needs it.
+		zoneQ: newQueue[*hubv1.CertBundle](16, true),
 		certQ: newQueue[*hubv1.CertBundle](16, true),
 		acmeQ: newQueue[*hubv1.AcmeChallenge](64, true),
 		// Only the newest verdict matters: a later one replaces what it overtook.
@@ -181,6 +189,10 @@ type Stats struct {
 	RevocationsLost uint64
 	// TestsDropped counts the Domain Test results the full third queue refused.
 	TestsDropped uint64
+	// ZoneCertsDropped and BlockCertsDropped count the CertBundles a full queue dropped:
+	// those of a zone and block intermediates.
+	ZoneCertsDropped  uint64
+	BlockCertsDropped uint64
 }
 
 // Stats returns the counters.
@@ -193,7 +205,8 @@ func (c *Client) Stats() Stats {
 		OutsideDropped: c.snd.outside.dropped.Load() + full, OutsideRepeats: rep, OutsideTooOld: old,
 		ReportsDropped: c.snd.reports.dropped.Load(), PushesDropped: c.pushQ.dropped.Load(),
 		ConfigsDropped: c.cfgQ.dropped.Load(), RevocationsLost: c.revQ.dropped.Load(),
-		TestsDropped: c.snd.tests.dropped.Load(),
+		TestsDropped:     c.snd.tests.dropped.Load(),
+		ZoneCertsDropped: c.zoneQ.dropped.Load(), BlockCertsDropped: c.certQ.dropped.Load(),
 	}
 }
 
@@ -215,6 +228,7 @@ func (c *Client) Run(ctx context.Context) {
 		start(func() { c.cfgQ.run(ctx, runStamped(f)) })
 	}
 	if f := c.cfg.CB.CertBundle; f != nil {
+		start(func() { c.zoneQ.run(ctx, f) })
 		start(func() { c.certQ.run(ctx, f) })
 	}
 	if f := c.cfg.CB.Acme; f != nil {
@@ -505,7 +519,12 @@ func (c *Client) dispatch(m *hubv1.HubMessage) {
 			c.ignored.Add(1)
 			return
 		}
-		c.certQ.push(b.CertBundle)
+		// The agent takes every other use for a zone's, so the split is the same one.
+		if b.CertBundle.GetUse() == hubv1.CertUse_CERT_USE_BLOCK_INTERMEDIATE {
+			c.certQ.push(b.CertBundle)
+		} else {
+			c.zoneQ.push(b.CertBundle)
+		}
 	case *hubv1.HubMessage_RoleHold:
 		// Allowed before the first ServerTime, like FreeDnsOff: the hub sends it first.
 		if wire.ValidateRoleHold(b.RoleHold) != nil {

@@ -513,7 +513,7 @@ func (m *Manager) runRebuild(ctx context.Context) {
 	// into this rebuild is left to supervise, or it would be counted by nobody: no step of a
 	// search, and a quiet hour that names a cause the process ended without.
 	old, oerr := m.opt.Units.Status(ctx, m.st.Slot)
-	m.noteRead(oerr)
+	m.noteRead(ctx, oerr)
 	if oerr != nil || m.endUnread(old) {
 		m.abandonIdle(ctx, idle)
 		return // the request stays and costs no try
@@ -1136,7 +1136,7 @@ func (m *Manager) recover(ctx context.Context) {
 	// whether the guard happens to be off at this start.
 	live, livePID := false, 0
 	st, err := m.opt.Units.Status(ctx, m.st.Slot)
-	m.noteRead(err)
+	m.noteRead(ctx, err)
 	// Unknown is not down: a slot that answers its greeting serves, and the first list says so.
 	if m.unread && m.guardOn && !m.socketsMissing() && m.opt.Prober.Greet(ctx, socksAddr(m.st.Slot, DirectPort)) {
 		m.slotUp = true

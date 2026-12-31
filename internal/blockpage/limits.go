@@ -12,6 +12,8 @@ package blockpage
 import (
 	"sync"
 	"time"
+
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
 )
 
 // Limits of 12 and 10.2. They are named here so a test and the unit's MemoryMax
@@ -27,7 +29,7 @@ const (
 	// ReadTimeout is the time to read a request, TLS handshake included, and
 	// ConnTimeout the life of a whole connection (10.2).
 	ReadTimeout = 5 * time.Second
-	ConnTimeout = 30 * time.Second
+	ConnTimeout = sock.BlockConnTimeout
 
 	// MaxConns bounds the connections the process serves at once: the node cap of
 	// kind 2 connections of 12 (2048) with a little room, so that a proxy that

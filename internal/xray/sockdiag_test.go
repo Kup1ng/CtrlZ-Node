@@ -84,14 +84,14 @@ func TestParseDiagReadsBothFamiliesAndTheByteCounter(t *testing.T) {
 	}
 }
 
-// The request asks for ESTABLISHED TCP of one family with the tcp_info extension.
+// The request asks for TCP of one family, ESTABLISHED and CLOSE_WAIT, with the tcp_info and memory extensions.
 func TestDiagRequestShape(t *testing.T) {
 	b := diagRequest(afInet6, 7)
 	if len(b) != nlHdrLen+56 || int(nativeEndian.Uint32(b)) != len(b) || nativeEndian.Uint16(b[4:]) != sockDiagByFamily {
 		t.Fatalf("header: % x", b[:nlHdrLen])
 	}
 	r := b[nlHdrLen:]
-	if r[0] != afInet6 || r[1] != 6 || r[2] != 1<<(inetDiagInfo-1) || nativeEndian.Uint32(r[4:]) != 1<<tcpEstablished {
+	if r[0] != afInet6 || r[1] != 6 || r[2] != 2|64 || nativeEndian.Uint32(r[4:]) != 1<<1|1<<4|1<<8|1<<9|1<<11 {
 		t.Fatalf("body: % x", r[:8])
 	}
 }

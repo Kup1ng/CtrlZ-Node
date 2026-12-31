@@ -403,6 +403,7 @@ func (a *Agent) sweepLoop(ctx context.Context) {
 		a.catalogRetryTick()
 		a.retryHeldBundles()
 		a.alertStaleBundles()
+		a.alertDroppedBundles()
 		a.retryZoneKeys()
 		now := a.hubNow()
 		a.mu.Lock()

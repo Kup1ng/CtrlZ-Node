@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"os"
 	"slices"
@@ -231,6 +232,8 @@ type Manager struct {
 	stateBad bool
 	unread   bool
 	gated    bool
+	// unreadLooks is the unread looks in a row that no stop of the agent explains (noteRead).
+	unreadLooks int
 	// staged: replaceSet is deciding, so nothing is saved until it commits.
 	staged bool
 	// silentAdds is the live adds in a row that the active slot's API did not answer.
@@ -286,6 +289,11 @@ type Manager struct {
 
 // New builds the manager. Nothing runs until Run.
 func New(o Options) *Manager {
+	// The state holds the running fragments with the exits' credentials; with no directory it
+	// would be written into whatever the working directory is.
+	if o.StateDir == "" {
+		panic("xray: Options.StateDir is empty")
+	}
 	t := o.Timing
 	if t.Tick == 0 {
 		t = DefaultTiming()
@@ -726,9 +734,15 @@ func (m *Manager) base(slot string) baseInput {
 	return baseInput{Slot: slot, APISock: m.opt.Layout.APISock(slot), Unbound: m.opt.Unbound, Blocked: blockedRanges(extra)}
 }
 
-// baseSignature changes when the base does (node addresses): 7.5 step 5 rebuilds.
+// baseSignature changes when the base does (node addresses, the receive buffers of the SOCKS
+// legs and of `direct`, the policy): 7.5 step 5 rebuilds. So a slot that an older agent started
+// gets the bounded buffers and the policy of today without waiting for a change of its own.
 func (m *Manager) baseSignature() string {
 	var b strings.Builder
+	fmt.Fprintf(&b, "legrcv=%d,", socksRcvBuf)
+	fmt.Fprintf(&b, "directrcv=%d,", directRcvBuf)
+	p, _ := json.Marshal(policyLevel()) // numbers only, the keys in order: it cannot fail
+	b.Write(p)
 	for _, p := range m.base("a").Blocked {
 		b.WriteString(p.String())
 		b.WriteByte(',')

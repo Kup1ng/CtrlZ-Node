@@ -360,10 +360,14 @@ func hangForever(c net.Conn, _ []byte) { time.Sleep(10 * time.Second) }
 func closeAtOnce(net.Conn, []byte) {}
 
 type fakeSys struct {
-	mu      sync.Mutex
-	moved   map[net.Conn]uint64
-	waiting map[net.Conn]int
-	mem     map[string]uint64
+	mu    sync.Mutex
+	moved map[net.Conn]uint64
+	mem   map[string]uint64
+	// queued is the send queue of a connection, and queuedAll that of every other one.
+	queued    map[net.Conn]int
+	queuedAll int
+	// held is the kernel's memory of a socket; one that is not in it cannot be read.
+	held map[net.Conn]int
 }
 
 func (f *fakeSys) Moved(c net.Conn) (uint64, bool) {
@@ -373,10 +377,22 @@ func (f *fakeSys) Moved(c net.Conn) (uint64, bool) {
 	return v, ok
 }
 
-func (f *fakeSys) Waiting(c net.Conn) (int, bool) {
+func (f *fakeSys) Queued(c net.Conn) (int, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	v, ok := f.waiting[c]
+	if v, ok := f.queued[c]; ok {
+		return v, true
+	}
+	return f.queuedAll, true
+}
+
+// Gone is false: no socket of these rigs is closed by its peer's reset unless a test's own Sys says so.
+func (f *fakeSys) Gone(net.Conn) bool { return false }
+
+func (f *fakeSys) Held(c net.Conn) (int, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	v, ok := f.held[c]
 	return v, ok
 }
 

@@ -36,6 +36,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/miekg/dns"
+
 	"github.com/Kup1ng/CtrlZ-Node/internal/xray"
 	"github.com/Kup1ng/CtrlZ-Node/internal/xraylab"
 )
@@ -82,6 +84,57 @@ func (b *behind) saw(path string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return slices.Contains(b.seen, path)
+}
+
+// tunnelNames stands where 1.1.1.1 does for a wireguard exit: the exits' server sends it what comes out
+// of the tunnel to UDP port 53. It records which types were asked of each name.
+type tunnelNames struct {
+	addr string
+	mu   sync.Mutex
+	got  map[string][]uint16
+}
+
+func newTunnelNames(t *testing.T) *tunnelNames {
+	t.Helper()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &tunnelNames{addr: pc.LocalAddr().String(), got: map[string][]uint16{}}
+	started := make(chan struct{})
+	srv := &dns.Server{PacketConn: pc, Handler: n, NotifyStartedFunc: func() { close(started) }}
+	go func() { _ = srv.ActivateAndServe() }()
+	<-started
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	return n
+}
+
+// ServeDNS implements dns.Handler: an A for every name and, so that a node that asks has something to
+// dial, an AAAA too.
+func (n *tunnelNames) ServeDNS(w dns.ResponseWriter, q *dns.Msg) {
+	m := new(dns.Msg)
+	m.SetReply(q)
+	m.RecursionAvailable = true
+	if len(q.Question) == 1 {
+		name, qtype := q.Question[0].Name, q.Question[0].Qtype
+		n.mu.Lock()
+		n.got[strings.ToLower(name)] = append(n.got[strings.ToLower(name)], qtype)
+		n.mu.Unlock()
+		h := dns.RR_Header{Name: name, Rrtype: qtype, Class: dns.ClassINET, Ttl: 1}
+		switch qtype {
+		case dns.TypeA:
+			m.Answer = append(m.Answer, &dns.A{Hdr: h, A: net.ParseIP("192.0.2.9").To4()})
+		case dns.TypeAAAA:
+			m.Answer = append(m.Answer, &dns.AAAA{Hdr: h, AAAA: net.ParseIP("2001:db8::9")})
+		}
+	}
+	_ = w.WriteMsg(m)
+}
+
+func (n *tunnelNames) asked(name string) []uint16 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return slices.Clone(n.got[dns.Fqdn(name)])
 }
 
 // wgKey is a key pair made for this run.
@@ -241,6 +294,7 @@ func TestSystemdLabExitsGivenByNameNeedNoHostResolver(t *testing.T) {
 	res.Set(wgName, loopback)
 	res.Set(dlName, loopback)
 	target := newBehind(t)
+	names := newTunnelNames(t)
 
 	// The server of both exits. Its freedom outbound sends whatever comes out of them to the target; the
 	// allow rule comes before the release's own rule against private targets for these inbounds.
@@ -259,9 +313,15 @@ func TestSystemdLabExitsGivenByNameNeedNoHostResolver(t *testing.T) {
 				"clients": []any{map[string]any{"id": uuid}}, "decryption": "none",
 			}, "streamSettings": map[string]any{"method": "xhttp", "xhttpSettings": map[string]any{"path": "/ctrlz"}}},
 		},
-		"outbounds": []any{map[string]any{"protocol": "freedom", "settings": map[string]any{
-			"redirect": target.addr, "finalRules": []any{map[string]any{"action": "allow"}},
-		}}},
+		"outbounds": []any{
+			map[string]any{"protocol": "freedom", "settings": map[string]any{
+				"redirect": target.addr, "finalRules": []any{map[string]any{"action": "allow"}},
+			}},
+			map[string]any{"tag": "names", "protocol": "freedom", "settings": map[string]any{
+				"redirect": names.addr, "finalRules": []any{map[string]any{"action": "allow"}},
+			}},
+		},
+		"routing": map[string]any{"rules": []any{map[string]any{"network": "udp", "port": "53", "outboundTag": "names"}}},
 	}, nil, net.JoinHostPort("127.0.0.1", strconv.Itoa(xhttpPort)))
 
 	slots, err := user.Lookup("ctrlz-xray")
@@ -288,7 +348,7 @@ func TestSystemdLabExitsGivenByNameNeedNoHostResolver(t *testing.T) {
 `, dnsTable, uid), "-f", "-")
 	t.Cleanup(func() { nft(t, "", "delete", "table", "inet", dnsTable) })
 
-	wg := fmt.Sprintf(`{"outbounds":[{"protocol":"wireguard","settings":{"secretKey":%q,"address":["10.9.0.2/32"],`+
+	wg := fmt.Sprintf(`{"outbounds":[{"protocol":"wireguard","settings":{"secretKey":%q,"address":["10.9.0.2/32","fd00:9::2/128"],`+
 		`"peers":[{"publicKey":%q,"endpoint":"%s:%d","allowedIPs":["0.0.0.0/0"]}]}}]}`, clientPrivate, serverPublic, wgName, wgPort)
 	split := fmt.Sprintf(`{"outbounds":[{"protocol":"vless","settings":{"address":"127.0.0.1","port":%[1]d,"id":%[2]q,`+
 		`"encryption":"none"},"streamSettings":{"method":"xhttp","xhttpSettings":{"path":"/ctrlz","downloadSettings":`+
@@ -323,6 +383,20 @@ func TestSystemdLabExitsGivenByNameNeedNoHostResolver(t *testing.T) {
 	}
 	if n := hostLookups(t); n != 0 {
 		t.Fatalf("Xray sent %d packets to a resolver on port 53", n)
+	}
+
+	// A name behind the wireguard exit is asked through the tunnel, not of the identified resolver, and as
+	// IPv4 only although the paste gave the tunnel an IPv6 address too (7.4).
+	// Mutation: the IPv6 entry left in "address", which has Xray ask AAAA.
+	const site = "site.behind.lab"
+	if _, ok := (xray.SocksProber{Timeout: 4 * time.Second}).Probe(context.Background(), socks[1], []string{"http://" + site + "/named"}); !ok || !target.saw("/named") {
+		t.Fatalf("a name behind the wireguard exit is not reached\n%s", l.Diag())
+	}
+	if got := names.asked(site); !slices.Contains(got, dns.TypeA) || slices.Contains(got, dns.TypeAAAA) {
+		t.Errorf("types asked through the tunnel for %s: %v, want A alone", site, got)
+	}
+	if n := len(res.Given(site)); n != 0 {
+		t.Errorf("the identified resolver was asked for %s", site)
 	}
 
 	// The control: without it, a rule that matches nothing would read the same as a node that asks nothing.

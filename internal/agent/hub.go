@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"syscall"
@@ -857,6 +858,26 @@ func upstreamHealth(in []sock.Health) []*hubv1.UpstreamHealth {
 		out = append(out, &hubv1.UpstreamHealth{Id: u.ID, Healthy: u.Healthy, LatencyMs: u.LatencyMS})
 	}
 	return out
+}
+
+// alertDroppedBundles says in one line, on the sweep, how many CertBundles a full queue
+// dropped since the last line: a dropped zone bundle comes again only with the next
+// stream or renewal, so it must not go without a trace (p4-nodes 7.3). A line that the
+// one-a-minute bound holds back is asked again with the whole count. It names no account,
+// zone or address, and the receive loop, which drops, logs nothing.
+func (a *Agent) alertDroppedBundles() {
+	a.sayDroppedBundles(a.ctl.Stats())
+}
+
+func (a *Agent) sayDroppedBundles(st control.Stats) {
+	zone, block := st.ZoneCertsDropped-a.zoneDropsSaid, st.BlockCertsDropped-a.blockDropsSaid
+	if zone == 0 && block == 0 {
+		return
+	}
+	detail := fmt.Sprintf("CertBundles dropped from a full queue: %d of a zone, %d block intermediates", zone, block)
+	if alert.Raise(a.al, alert.Alert{Code: alert.CertBundlesDropped, Detail: detail}) {
+		a.zoneDropsSaid, a.blockDropsSaid = st.ZoneCertsDropped, st.BlockCertsDropped
+	}
 }
 
 // alertStaleBundles says once, for each CertBundle that has waited longer than the

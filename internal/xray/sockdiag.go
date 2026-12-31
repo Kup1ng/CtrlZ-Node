@@ -21,8 +21,8 @@ import (
 // sockets of a silent TLS or REALITY handshake, so a manager does not start a slot
 // without a counter (Options.Sockets).
 //
-// One value serves the manager's loop alone: Count is not called concurrently, and the
-// mutex is only there so a test may look at it from another goroutine.
+// One value serves the manager's loop alone: Count and EndStalled are not called
+// concurrently, and the mutex is only there so a test may look at it from another goroutine.
 type KernelSockets struct {
 	// User is the account whose sockets are counted, ctrlz-xray (both slots share it).
 	User string
@@ -35,6 +35,13 @@ type KernelSockets struct {
 	first map[uint32]time.Time // inode -> when the agent first saw the socket
 	// infoOK is set once a dump has shown tcp_info on a socket the count opened itself.
 	infoOK bool
+	// stalls holds, by the sock id with its cookie, the sockets whose data waits and since
+	// when (stalled.go). Not by inode: a socket that Xray has closed has none.
+	stalls map[[diagIDLen]byte]stallMark
+	// slots holds the cgroups that sockets of the account were seen in, and when last.
+	slots map[uint64]time.Time
+	// memLimit is set by a lab test in place of LimitStalledMemory, which it cannot fill.
+	memLimit uint64
 }
 
 // NewKernelSockets counts the sockets of the account that both Xray slots run as.
@@ -44,11 +51,32 @@ func NewKernelSockets() *KernelSockets { return &KernelSockets{User: sock.UserXr
 // (90 s) and the 10 s of the exit leg that outlives its place (5.5 rule 2).
 const silentAge = 100 * time.Second
 
-// counted says whether the count looks at the socket: ESTABLISHED, of the uid, and not a
-// dial to a loopback address (no exit).
-func (s diagSock) counted(uid uint32) bool {
-	return s.uid == uid && s.state == tcpEstablished && s.remote.IsValid() && !s.remote.Addr().Unmap().IsLoopback()
+// mine says whether the socket is an exit's of the account: of the uid, not a dial to a
+// loopback address (no exit), and in a state in which a process still holds it.
+func (s diagSock) mine(uid uint32) bool {
+	return s.uid == uid && (s.state == tcpEstablished || s.state == tcpCloseWait) && s.external()
 }
+
+// external says whether the other end is not on this host.
+func (s diagSock) external() bool {
+	return s.remote.IsValid() && !s.remote.Addr().Unmap().IsLoopback()
+}
+
+// closed says whether the socket is one that its process has closed and the kernel still
+// keeps until the peer has taken what waits.
+func (s diagSock) closed() bool {
+	return s.state == tcpFinWait1 || s.state == tcpClosing || s.state == tcpLastAck
+}
+
+// peerEnded says whether the other end has ended its side: CLOSE_WAIT while the process holds the
+// socket, LAST_ACK or CLOSING once it has closed it.
+func (s diagSock) peerEnded() bool {
+	return s.state == tcpCloseWait || s.state == tcpLastAck || s.state == tcpClosing
+}
+
+// counted says whether the silent and open tallies look at the socket. They are of
+// ESTABLISHED sockets only (5.5 rule 2); the rule of stalled.go also looks at CLOSE_WAIT.
+func (s diagSock) counted(uid uint32) bool { return s.mine(uid) && s.state == tcpEstablished }
 
 // diagSock is the part of one inet_diag_msg and its tcp_info that the count reads.
 type diagSock struct {
@@ -59,9 +87,31 @@ type diagSock struct {
 	// or one too short to hold it: such a socket is never called silent.
 	recv  uint64
 	known bool
+	// acked, unacked and notsent are tcpi_bytes_acked, tcpi_unacked and
+	// tcpi_notsent_bytes; all zero when the kernel's tcp_info ends before them, so such
+	// a socket is never called stalled.
+	acked            uint64
+	unacked, notsent uint32
+	// sent is tcpi_bytes_sent less tcpi_bytes_retrans, the offset of the last new byte that
+	// went out; sentKnown is false when the kernel's tcp_info ends before them (Linux 4.19).
+	sent      uint64
+	sentKnown bool
+	// mem is what the socket holds in memory, its send queue and its receive queue
+	// (SK_MEMINFO_WMEM_QUEUED and _RMEM_ALLOC): the figure the slot's cgroup is charged.
+	mem uint64
+	// sndFull is true when the send queue is over two thirds of the send buffer
+	// (SK_MEMINFO_SNDBUF): the kernel wakes a writer that waited only below that.
+	sndFull bool
+	// cgroup is the id of the cgroup the socket was made in, which it keeps after its
+	// process has closed it; 0 when the kernel does not say.
+	cgroup uint64
+	// family and id (struct inet_diag_sockid, with the kernel's cookie) are what names
+	// exactly this socket to SOCK_DESTROY.
+	family uint8
+	id     [diagIDLen]byte
 }
 
-// Count dumps the established TCP sockets of both families and tallies those of the account.
+// Count dumps the TCP sockets of both families and tallies those of the account.
 func (k *KernelSockets) Count(ctx context.Context) (SockCounts, error) {
 	uid, err := k.lookupUID()
 	if err != nil {
@@ -101,15 +151,23 @@ func (k *KernelSockets) Count(ctx context.Context) (SockCounts, error) {
 	if err := requireInfo(all); err != nil {
 		return SockCounts{}, err
 	}
-	now := time.Now()
-	if k.Now != nil {
-		now = k.Now()
-	}
-	return k.tally(all, uid, now), nil
+	now := k.now()
+	c := k.tally(all, uid, now)
+	c.Ended, c.EndErr = k.endStalled(ctx, all, uid, now)
+	return c, nil
 }
 
-// dump reads both families and keeps the sockets the count looks at. With a probe it
-// also notes whether the probe's own connection was shown with tcp_info.
+func (k *KernelSockets) now() time.Time {
+	if k.Now != nil {
+		return k.Now()
+	}
+	return time.Now()
+}
+
+// dump reads both families and keeps the sockets the count looks at, and the closed ones
+// of any account that still hold data for another host, of which stalled.go picks those of
+// the slots. With a probe it also notes whether the probe's own connection was shown with
+// tcp_info.
 func (k *KernelSockets) dump(ctx context.Context, uid uint32, probe *infoProbe) ([]diagSock, error) {
 	var all []diagSock
 	for _, fam := range []uint8{afInet, afInet6} {
@@ -119,7 +177,7 @@ func (k *KernelSockets) dump(ctx context.Context, uid uint32, probe *infoProbe) 
 				if probe != nil && probe.sees(s) {
 					probe.seen = true
 				}
-				if !s.counted(uid) {
+				if !s.mine(uid) && !(s.closed() && s.external() && s.waiting()) {
 					continue
 				}
 				all = append(all, s)
@@ -241,18 +299,43 @@ const (
 	afInet         = 2
 	afInet6        = 10
 	tcpEstablished = 1
+	tcpFinWait1    = 4
+	tcpCloseWait   = 8
+	tcpLastAck     = 9
+	tcpClosing     = 11
+	// diagStates is what the dump asks for. CLOSE_WAIT is an exit whose peer has ended its
+	// side while data may still wait for it, and the closed states are those in which the
+	// kernel keeps such data after Xray has closed the socket (stalled.go).
+	diagStates   = 1<<tcpEstablished | 1<<tcpCloseWait | closedStates
+	closedStates = 1<<tcpFinWait1 | 1<<tcpLastAck | 1<<tcpClosing
 
 	nlmsgError       = 2
 	nlmsgDone        = 3
 	sockDiagByFamily = 20
+	sockDestroy      = 21 // SOCK_DESTROY
 
-	inetDiagInfo = 2 // INET_DIAG_INFO, the attribute that carries tcp_info
+	inetDiagInfo      = 2 // INET_DIAG_INFO, the attribute that carries tcp_info
+	inetDiagSKMemInfo = 7 // INET_DIAG_SKMEMINFO, the attribute that carries the socket's memory
+	// inetDiagCgroupID is INET_DIAG_CGROUP_ID, which the kernel sends unasked (Linux 5.7).
+	inetDiagCgroupID = 21
+	// The three of its u32 values that are read, by index (linux/sock_diag.h).
+	skMemRmemAlloc  = 0
+	skMemSndbuf     = 3
+	skMemWmemQueued = 5
 
 	nlHdrLen   = 16
 	diagMsgLen = 72 // struct inet_diag_msg
+	diagIDOff  = 4  // idiag_id in it
+	diagIDLen  = 48 // struct inet_diag_sockid
 	// tcpiBytesReceived is the offset of tcpi_bytes_received in struct tcp_info (Linux
-	// 4.1 and later), checked against x/sys's TCPInfo by the Linux test.
+	// 4.1 and later), checked against x/sys's TCPInfo by the Linux test, as are the
+	// other three (tcpi_notsent_bytes is of Linux 4.6).
 	tcpiBytesReceived = 128
+	tcpiUnacked       = 24
+	tcpiBytesAcked    = 120
+	tcpiNotsentBytes  = 144
+	tcpiBytesSent     = 200
+	tcpiBytesRetrans  = 208
 )
 
 var nativeEndian = binary.NativeEndian
@@ -296,6 +379,8 @@ func parseOne(b []byte) (diagSock, bool) {
 	}
 	var s diagSock
 	family := b[0]
+	s.family = family
+	copy(s.id[:], b[diagIDOff:diagIDOff+diagIDLen])
 	s.state = b[1]
 	port := binary.BigEndian.Uint16(b[6:8]) // idiag_dport
 	switch family {
@@ -322,6 +407,26 @@ func parseOne(b []byte) (diagSock, bool) {
 			s.recv = nativeEndian.Uint64(attrs[4+tcpiBytesReceived:])
 			s.known = true
 		}
+		if t == inetDiagInfo && l >= 4+tcpiNotsentBytes+4 {
+			info := attrs[4:l]
+			s.unacked = nativeEndian.Uint32(info[tcpiUnacked:])
+			s.acked = nativeEndian.Uint64(info[tcpiBytesAcked:])
+			s.notsent = nativeEndian.Uint32(info[tcpiNotsentBytes:])
+		}
+		if t == inetDiagInfo && l >= 4+tcpiBytesRetrans+8 {
+			info := attrs[4:l]
+			s.sent = nativeEndian.Uint64(info[tcpiBytesSent:]) - nativeEndian.Uint64(info[tcpiBytesRetrans:])
+			s.sentKnown = true
+		}
+		if t == inetDiagSKMemInfo && l >= 4+4*(skMemWmemQueued+1) {
+			v := attrs[4:l]
+			queued, sndbuf := uint64(nativeEndian.Uint32(v[4*skMemWmemQueued:])), uint64(nativeEndian.Uint32(v[4*skMemSndbuf:]))
+			s.mem = uint64(nativeEndian.Uint32(v[4*skMemRmemAlloc:])) + queued
+			s.sndFull = sndbuf > 0 && 3*queued > 2*sndbuf
+		}
+		if t == inetDiagCgroupID && l >= 4+8 {
+			s.cgroup = nativeEndian.Uint64(attrs[4:])
+		}
 		next := (l + 3) &^ 3
 		if next >= len(attrs) {
 			break
@@ -331,8 +436,9 @@ func parseOne(b []byte) (diagSock, bool) {
 	return s, true
 }
 
-// diagRequest is the dump request for the established sockets of one family, with the
-// tcp_info extension: nlmsghdr, then struct inet_diag_req_v2 with an empty socket id.
+// diagRequest is the dump request for the sockets of one family in the states of
+// diagStates, with the tcp_info and memory extensions: nlmsghdr, then struct
+// inet_diag_req_v2 with an empty socket id.
 func diagRequest(family uint8, seq uint32) []byte {
 	const total = nlHdrLen + 56
 	b := make([]byte, total)
@@ -342,10 +448,37 @@ func diagRequest(family uint8, seq uint32) []byte {
 	nativeEndian.PutUint32(b[8:], seq)
 	r := b[nlHdrLen:]
 	r[0] = family
-	r[1] = 6                                         // IPPROTO_TCP
-	r[2] = 1 << (inetDiagInfo - 1)                   // idiag_ext: the tcp_info attribute
-	nativeEndian.PutUint32(r[4:], 1<<tcpEstablished) // idiag_states
+	r[1] = 6                                              // IPPROTO_TCP
+	r[2] = 1<<(inetDiagInfo-1) | 1<<(inetDiagSKMemInfo-1) // idiag_ext: tcp_info and the memory
+	nativeEndian.PutUint32(r[4:], diagStates)             // idiag_states
 	return b
+}
+
+// destroyRequest asks the kernel to abort one socket of a dump: nlmsghdr, then struct
+// inet_diag_req_v2 with the socket's own id. The kernel compares the cookie in it, so a
+// pair of ports that was used again is not hit.
+func destroyRequest(s diagSock, seq uint32) []byte {
+	const total = nlHdrLen + 56
+	b := make([]byte, total)
+	nativeEndian.PutUint32(b[0:], total)
+	nativeEndian.PutUint16(b[4:], sockDestroy)
+	nativeEndian.PutUint16(b[6:], 0x1|0x4) // NLM_F_REQUEST | NLM_F_ACK
+	nativeEndian.PutUint32(b[8:], seq)
+	r := b[nlHdrLen:]
+	r[0] = s.family
+	r[1] = 6 // IPPROTO_TCP
+	nativeEndian.PutUint32(r[4:], diagStates)
+	copy(r[8:], s.id[:])
+	return b
+}
+
+// ackErrno reads the kernel's answer to one request: an NLMSG_ERROR that carries the
+// request's seq and a negated errno, 0 when it was done.
+func ackErrno(b []byte, seq uint32) (errno int, ok bool) {
+	if len(b) < nlHdrLen+4 || nativeEndian.Uint16(b[4:6]) != nlmsgError || nativeEndian.Uint32(b[8:12]) != seq {
+		return 0, false
+	}
+	return -int(int32(nativeEndian.Uint32(b[nlHdrLen:]))), true
 }
 
 // requireInfo fails a dump whose sockets of the account carry no tcp_info at all. That

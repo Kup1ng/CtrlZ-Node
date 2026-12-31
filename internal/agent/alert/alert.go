@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -71,12 +72,27 @@ const (
 	CertBundleDates      = "cert_bundle_dates"      // a zone CertBundle arrived outside its dates by the node clock
 	CertBundleUnreadable = "cert_bundle_unreadable" // a stored zone certificate did not load at start
 	CertBundleUnstored   = "cert_bundle_unstored"   // a good zone CertBundle could not be written; it is tried again
+	CertBundlesDropped   = "cert_bundles_dropped"   // CertBundles arrived faster than the agent took them; the oldest were dropped
+	XrayUploadStalled    = "xray_upload_stalled"    // uploads that stand, unread or unacknowledged, were ended or could not be (p4b-proxy 5.5)
 )
 
 // Alert is one condition.
 type Alert struct {
 	Code   string
 	Detail string
+	// Subject tells two things of one code apart, so that the line of the first does not
+	// swallow the line of the second (Log). It is a fixed name from the caller's own list,
+	// as the two Unbounds have, never an account, a zone or an address: Log keeps one
+	// entry for each value for as long as it lives.
+	Subject string
+}
+
+// key is what the bound of one line a minute counts by.
+func (a Alert) key() string {
+	if a.Subject == "" {
+		return a.Code
+	}
+	return a.Code + "/" + a.Subject
 }
 
 // Alerter receives alerts. Alert must not block and must be safe to call from
@@ -197,7 +213,7 @@ func (m *Memory) Codes() []string {
 	return out
 }
 
-// Log writes an alert as one line, at most once a minute for one code, so a
+// Log writes an alert as one line, at most once a minute for one code and Subject, so a
 // condition that is checked every minute is one line an hour, not sixty.
 //
 // The write is not made on the caller's goroutine. Alert is called from the Control
@@ -211,6 +227,11 @@ type Log struct {
 
 	mu   sync.Mutex
 	last map[string]time.Time
+	// open holds the codes that have an alert line with no clear line after it. Many
+	// callers say a condition is over at every success without keeping whether they
+	// raised it, so the one place that knows what the journal holds decides. It is per
+	// process: an alert of an earlier run is not cleared by this one.
+	open map[string]bool
 
 	once    sync.Once
 	q       chan string
@@ -226,16 +247,38 @@ func (l *Log) Alert(a Alert) { l.TryAlert(a) }
 // TryAlert implements Trier: false when the minute of the code has not ended or the
 // queue was full, so the caller can ask again at its next look.
 func (l *Log) TryAlert(a Alert) bool {
-	return l.try(a.Code, fmt.Sprintf("ctrlz-agent alert code=%s detail=%q\n", a.Code, a.Detail))
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	key := a.key()
+	ok := l.try(key, fmt.Sprintf("ctrlz-agent alert code=%s detail=%q\n", a.Code, a.Detail))
+	// Refused by the bound, the journal has a line of this key from within the minute,
+	// which a clear may end. Dropped by a full queue with none before it, it has not.
+	if _, said := l.last[key]; said {
+		if l.open == nil {
+			l.open = map[string]bool{}
+		}
+		l.open[a.Code] = true
+	}
+	return ok
 }
 
 // Clear implements Clearer: one fixed line, held to the same one a minute for a code
 // as an alert is, under a key of its own so a clear never hides the next alert.
 func (l *Log) Clear(code string) { l.TryClear(code) }
 
-// TryClear implements Trier.
+// TryClear implements Trier. A code with no alert line to end has nothing to write,
+// and reports true: the caller owes no line.
 func (l *Log) TryClear(code string) bool {
-	return l.try("clear:"+code, fmt.Sprintf("ctrlz-agent alert_clear code=%s\n", code))
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.open[code] {
+		return true
+	}
+	if !l.try("clear:"+code, fmt.Sprintf("ctrlz-agent alert_clear code=%s\n", code)) {
+		return false
+	}
+	delete(l.open, code)
+	return true
 }
 
 // try queues line unless key wrote one in the last minute. The minute starts only when
@@ -243,13 +286,12 @@ func (l *Log) TryClear(code string) bool {
 // back for a minute, or the caller's next look (which is the retry the Trier contract
 // promises) would be refused for a line that was never written. write does not block,
 // so holding mu across it costs nothing and keeps two callers from both passing.
+// The caller holds mu.
 func (l *Log) try(key, line string) bool {
 	now := time.Now
 	if l.Now != nil {
 		now = l.Now
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.last == nil {
 		l.last = map[string]time.Time{}
 	}
@@ -320,7 +362,7 @@ func (m *Multi) Alert(a Alert) {
 // answer is true. A retry after false is told only to the members that have not yet
 // taken the line.
 func (m *Multi) TryAlert(a Alert) bool {
-	return m.try("a:"+a.Code, "c:"+a.Code, func(x Alerter) bool { return Raise(x, a) })
+	return m.try("a:"+a.key(), "c:"+a.Code, func(x Alerter) bool { return Raise(x, a) })
 }
 
 // TryClear implements Trier, as TryAlert does.
@@ -334,7 +376,11 @@ func (m *Multi) TryClear(code string) bool {
 func (m *Multi) try(key, other string, offer func(Alerter) bool) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.taken, other)
+	for k := range m.taken {
+		if k == other || strings.HasPrefix(k, other+"/") {
+			delete(m.taken, k)
+		}
+	}
 	done := m.taken[key]
 	if done == nil {
 		done = map[int]bool{}

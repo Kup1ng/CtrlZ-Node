@@ -56,7 +56,9 @@ type routed struct {
 	down bool
 }
 
-// decide is steps 5 to 9 of SC 5.2 with 6.5 item 3, for the query path and the Domain Test.
+// decideByHealth is steps 5 to 9 of SC 5.2 with 6.5 item 3; the query path and the Domain Test
+// reach it through decide, which adds 4.4's rule for a proxy that does not listen.
+//
 // The first pass sees the real health. Only when it ends as a Bypass with
 // location_unavailable does a second pass ask whether health was the only reason: when it
 // then gives a Redirect to a location, that is the decision, marked with the flag. In logs
@@ -70,7 +72,7 @@ type routed struct {
 //
 // The caller sets d.env and nothing else. The decision is written into d, which stays on the
 // caller's stack: nothing here may keep the pointer.
-func (h *Handler) decide(ctx context.Context, in *sharedpolicy.Input, stack *sharedpolicy.Stack, d *routed, r sharedpolicy.Resolver) {
+func (h *Handler) decideByHealth(ctx context.Context, in *sharedpolicy.Input, stack *sharedpolicy.Stack, d *routed, r sharedpolicy.Resolver) {
 	d.look, d.real = h.cfg.Resolver, d.env.Locs
 	if h.grants == nil || everyUp(stack.PairLocs, d.env.Locs) {
 		// Health cannot be why a decision loses its location, so there is nothing to add.

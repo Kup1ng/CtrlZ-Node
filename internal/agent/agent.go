@@ -344,6 +344,9 @@ type Agent struct {
 	// refusalUnsaid says that the line about a refused zone bundle is still to be
 	// written (certMu).
 	refusalUnsaid bool
+	// zoneDropsSaid and blockDropsSaid are how many dropped CertBundles the lines written
+	// so far have counted (the sweep's own).
+	zoneDropsSaid, blockDropsSaid uint64
 	// dnsKey is what the dns process was started with: "" for the Plain-only
 	// fallback, else the bind address of its NodeConfig. When a NodeConfig changes
 	// it, dns is restarted (it binds its listeners once, at start).

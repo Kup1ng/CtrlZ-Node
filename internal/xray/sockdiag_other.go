@@ -12,3 +12,7 @@ import (
 func dumpTCP(context.Context, uint8, func([]byte) error) error {
 	return errors.New("socket count: NETLINK_SOCK_DIAG exists on Linux only")
 }
+
+func endTCP(context.Context, []diagSock) (int, error) {
+	return 0, errors.New("end socket: SOCK_DESTROY exists on Linux only")
+}

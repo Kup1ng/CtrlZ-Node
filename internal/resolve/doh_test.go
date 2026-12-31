@@ -505,16 +505,17 @@ func TestDoHClientRecoversAfterStalledHandshakes(t *testing.T) {
 }
 
 // Queries in flight past what the connections carry wait for a stream: they open
-// no connection. MaxConnsPerHost does not hold this by itself (see doh.go).
-// Mutation caught: the dialer refusing no dial, where this burst opens more
-// than the bound.
+// no connection once the pool is full. MaxConnsPerHost does not hold the bound by
+// itself (see doh.go). Mutations caught: the dialer refusing no dial, where a
+// burst opens more than the bound; connections that do not last from one burst to
+// the next, where the pool is never full and quiet.
 //
 // The servers here and below allow 100 streams, what net/http assumes of a new
 // connection until it has read the server's own figure: with a lower one a burst
 // onto a fresh connection can overrun it, and the server resets those streams.
 func TestDoHClientNeverDialsPastItsBound(t *testing.T) {
 	cert, roots := testCert(t)
-	at, srv := startDoHStreams(t, cert, 200*time.Millisecond, 100)
+	at, _ := startDoHStreams(t, cert, 200*time.Millisecond, 100)
 	u, err := NewUpstream(Config{Kind: commonv1.UpstreamKind_UPSTREAM_KIND_DOH, Address: at.String(), RootCAs: roots, Timeout: 20 * time.Second})
 	if err != nil {
 		t.Fatal(err)
@@ -522,23 +523,40 @@ func TestDoHClientNeverDialsPastItsBound(t *testing.T) {
 	t.Cleanup(func() { _ = u.Close() })
 	c := u.u.(*dohClient)
 	const over = dohMaxConns*100 + 400 // more than the connections carry
-	var warm int64
-	for wave := range 3 {
-		if n, err := atOnce(context.Background(), u, over, "a.example.com"); n != 0 {
-			t.Fatalf("wave %d: %d of %d failed: %v", wave, n, over, err)
-		}
+	// The count is the client's: a server sees a closed connection later than the client
+	// lets go of its slot.
+	pool := func() (live, total int) {
 		c.mu.Lock()
-		peak := c.peak
-		c.mu.Unlock()
-		if peak > dohMaxConns {
-			t.Fatalf("wave %d: %d connections at once, want at most %d", wave, peak, dohMaxConns)
+		defer c.mu.Unlock()
+		if c.peak > dohMaxConns {
+			t.Fatalf("%d connections at once, want at most %d", c.peak, dohMaxConns)
 		}
-		if wave == 0 {
-			warm = srv.hits.conns.Load()
+		return len(c.conns), c.total
+	}
+	burst := func() {
+		t.Helper()
+		if n, err := atOnce(context.Background(), u, over, "a.example.com"); n != 0 {
+			t.Fatalf("%d of %d failed: %v", n, over, err)
 		}
 	}
-	if got := srv.hits.conns.Load(); got != warm {
-		t.Fatalf("%d handshakes after the first burst, %d after it: the pool churns", warm, got)
+	// The pool dials only while a query finds no stream, so one burst can end before
+	// the pool is full: where handshakes are slow against the answers, the streams
+	// given back take the rest of the burst.
+	for wave := 0; ; wave++ {
+		if wave == 12 {
+			t.Fatal("the pool is never full and quiet over a whole burst: it churns")
+		}
+		_, before := pool()
+		burst()
+		if live, total := pool(); live == dohMaxConns && total == before {
+			break
+		}
+	}
+	_, warm := pool()
+	burst()
+	burst()
+	if live, total := pool(); live != dohMaxConns || total != warm {
+		t.Fatalf("%d dials to fill the pool, %d after two more bursts, %d open: the pool churns", warm, total, live)
 	}
 }
 

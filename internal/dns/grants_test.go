@@ -171,10 +171,17 @@ func newProxyWorldWith(t *testing.T, more func(in *image.Input, put func(string,
 		return ProxyFacts{Self: [16]byte(storetest.NodeID(0)), ProxyBind: netip.MustParseAddr("127.0.0.1"), DNSBind: netip.MustParseAddr("127.0.0.2")}
 	}})
 	w.h.grants = g
-	g.linkUp.Store(true)
-	g.listening.Store(true)
+	proxyUp(g)
 	g.OnLocations(locs(true, "127.0.0.20:20001"))
 	return w, g, rec
+}
+
+// proxyUp makes g a dns whose proxy has linked and listens, with nothing left of the grace of its
+// start: a test that then takes the listening away tests a proxy that stays away (proxyaway.go).
+func proxyUp(g *Grants) {
+	g.linkUp.Store(true)
+	g.listening.Store(true)
+	g.graceUntil = 0
 }
 
 func cfgL(id byte, loc uint32, socks string, exit string, prio, ms uint32) sock.LocationConfig {

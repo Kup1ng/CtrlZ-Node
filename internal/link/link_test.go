@@ -27,8 +27,12 @@ type fake struct {
 	moved   []sock.LinkMoved
 	states  []sock.LinkState
 	down    chan struct{}
-	cfgOK   bool
-	srv     *Server
+	// linked is what the last of LinkUp and LinkDown said; onDown, if set, runs
+	// inside LinkDown before it takes effect.
+	linked bool
+	onDown func()
+	cfgOK  bool
+	srv    *Server
 	// slowCtx is the context of the lookup of "slow.test", which waits for its end;
 	// staleAtUp is what a LinkUp saw of it.
 	slowCtx   chan context.Context
@@ -50,10 +54,19 @@ func (f *fake) LinkUp(run uint64, items []grant.OpenItem) {
 	f.mu.Lock()
 	f.staleAtUp = append(f.staleAtUp, f.lastSlow != nil && f.lastSlow.Err() != nil)
 	f.items = items
+	f.linked = true
 	f.mu.Unlock()
 	f.up <- run
 }
-func (f *fake) LinkDown() { f.down <- struct{}{} }
+func (f *fake) LinkDown() {
+	if f.onDown != nil {
+		f.onDown()
+	}
+	f.mu.Lock()
+	f.linked = false
+	f.mu.Unlock()
+	f.down <- struct{}{}
+}
 func (f *fake) Source(src netip.Addr) bool {
 	f.mu.Lock()
 	f.sources = append(f.sources, src)
@@ -416,5 +429,63 @@ func TestReplacedSessionIsCutOffBeforeTheRebuild(t *testing.T) {
 	ran := false
 	if srv.current(oldSession, func() { ran = true }) || ran {
 		t.Fatal("a frame of the replaced session reached the Backend")
+	}
+}
+
+// The LinkDown of a session that ended must not land after the LinkUp of the proxy
+// that came next: dns would take that proxy for away until it links again. The order
+// is forced from inside LinkDown: where the gate is not held for writing there, a newer
+// proxy is connected, and its LinkUp awaited, before the old LinkDown takes effect.
+//
+// Mutations: LinkDown is called outside the gate (the newer LinkUp lands first and is
+// undone); it is called under the read side (the newer proxy cannot get in while the
+// old LinkDown waits for it, so the wait runs out).
+func TestALateLinkDownCannotUndoANewerLinkUp(t *testing.T) {
+	f := newFake()
+	srv, ln := newServer(t, f)
+	connect := func(run uint64) *sockfake.Endpoint[sock.LinkMsg] {
+		d, p := sockfake.LinkPair()
+		ln.c <- d.Conn
+		_ = p.Send(&sock.LinkMsg{Type: sock.TLinkHello, Hello: &sock.LinkHello{Run: run}})
+		_ = p.Send(&sock.LinkMsg{Type: sock.TLinkOpen, Open: &sock.LinkOpen{Last: true}})
+		return p
+	}
+	awaitUp := func() {
+		t.Helper()
+		select {
+		case <-f.up:
+		case <-time.After(5 * time.Second):
+			t.Error("no LinkUp for the newer proxy")
+		}
+	}
+	var once sync.Once
+	var forced bool
+	f.onDown = func() {
+		once.Do(func() {
+			if srv.gate.TryRLock() {
+				srv.gate.RUnlock()
+				forced = true
+				connect(2)
+				awaitUp()
+			}
+		})
+	}
+	p1 := connect(1)
+	awaitUp()
+	p1.Close()
+	select {
+	case <-f.down:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the end of the link was not told")
+	}
+	if !forced {
+		connect(2)
+		awaitUp()
+	}
+	f.mu.Lock()
+	linked := f.linked
+	f.mu.Unlock()
+	if !linked {
+		t.Fatal("a late LinkDown undid the newer LinkUp")
 	}
 }

@@ -20,6 +20,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/test/bufconn"
 
@@ -91,10 +92,23 @@ func New() *Hub {
 // credentials, but the in-memory listener needs none).
 func (h *Hub) Start(opts ...grpc.ServerOption) {
 	h.lis = bufconn.Listen(1 << 20)
+	h.StartOn(h.lis, opts...)
+}
+
+// StartOn serves on a listener the caller made. It is for a lab whose node is a real process and
+// dials the hub by address (internal/proxylab), with the TLS credentials in opts. Dial is not for
+// such a hub.
+func (h *Hub) StartOn(lis net.Listener, opts ...grpc.ServerOption) {
+	// The node pings every 10 s, also with no stream. The Panel serves gRPC through net/http, which
+	// counts no pings; a grpc.Server of its own policy ends such a connection with too_many_pings,
+	// so the policy here allows what the node sends. A caller may give a stricter one.
+	opts = append([]grpc.ServerOption{grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+		MinTime: time.Second, PermitWithoutStream: true,
+	})}, opts...)
 	opts = append(opts, grpc.StatsHandler(h))
 	h.srv = grpc.NewServer(opts...)
 	hubv1.RegisterNodeHubServer(h.srv, h)
-	go func() { _ = h.srv.Serve(h.lis) }()
+	go func() { _ = h.srv.Serve(lis) }()
 }
 
 // Stop ends the hub: every stream is cancelled.

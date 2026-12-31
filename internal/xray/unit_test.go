@@ -3,8 +3,12 @@ package xray
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"strings"
@@ -274,5 +278,168 @@ func TestSocksProbe(t *testing.T) {
 	}
 	if p.Greet(context.Background(), "127.0.0.1:1") {
 		t.Error("greeting answered by nothing")
+	}
+}
+
+// Every SOCKS inbound, in the slot's file and in a live add, fixes the receive buffer of the
+// legs it accepts: a leg that ctrlz-proxy has reset keeps what waits in it until Xray closes it,
+// and left to the kernel that is up to 2 MiB a leg (p4b-proxy 5.5). The signature of the base
+// holds it, so a slot that an older agent started is rebuilt with it.
+//
+// Mutations it catches: an inbound with no sockopt; the option named at another level or number;
+// the signature of the blocked ranges alone.
+func TestEverySOCKSInboundBoundsItsReceiveBuffer(t *testing.T) {
+	rec := runRec{ID: hexID(7), Gen: 3, Port: 20001, Outs: 1, Hash: "h",
+		Frag: mustNormalize(t, `{"outbounds":[{"protocol":"socks","settings":{"address":"203.0.113.5","port":1080}}]}`)}
+	base := baseInput{Slot: "a", APISock: "/run/ctrlz-xray-a/api.sock", Unbound: "127.0.0.10:5300"}
+	whole, err := slotConfig(base, []runRec{rec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	added, err := renderConfig(base, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, err := json.Marshal(map[string]any{"inbounds": []any{added.inbound}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for what, b := range map[string][]byte{"the slot's file": whole, "a live add": live} {
+		var cfg struct {
+			Inbounds []struct {
+				Tag    string `json:"tag"`
+				Stream struct {
+					Sockopt struct {
+						Custom []map[string]string `json:"customSockopt"`
+					} `json:"sockopt"`
+				} `json:"streamSettings"`
+			} `json:"inbounds"`
+		}
+		if err := json.Unmarshal(b, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.Inbounds) == 0 {
+			t.Fatalf("%s holds no inbound", what)
+		}
+		for _, in := range cfg.Inbounds {
+			// SOL_SOCKET and SO_RCVBUF of Linux, as Xray takes them: numbers in strings.
+			want := map[string]string{"system": "linux", "level": "1", "opt": "8", "value": "131072", "type": "int"}
+			if got := in.Stream.Sockopt.Custom; len(got) != 1 || !maps.Equal(got[0], want) {
+				t.Errorf("%s, %s: customSockopt %v, want %v", what, in.Tag, got, want)
+			}
+		}
+	}
+
+	m := &Manager{}
+	policy, err := json.Marshal(policyLevel())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.baseSignature() == signatureOf(m, fmt.Sprintf("directrcv=%d,", directRcvBuf)+string(policy)) {
+		t.Error("the signature of the base does not hold the receive buffer of the legs")
+	}
+}
+
+// A site that leaves out a byte fills the socket that Xray dialled to it, which nothing else
+// looks at: `direct` fixes the receive buffer of that socket, and the slot that an older agent
+// started is rebuilt with it (p4b-proxy 5.4). An exit's own socket, a freedom hop's included, is
+// left to the kernel.
+//
+// Mutations it catches: `direct` with no sockopt; the buffer left out of the signature of the
+// base; the option given to the outbounds of a config.
+func TestDirectBoundsTheReceiveBufferOfASitesSocket(t *testing.T) {
+	rec := runRec{ID: hexID(7), Gen: 3, Port: 20001, Outs: 2, Hash: "h",
+		Frag: mustNormalize(t, `{"outbounds":[{"protocol":"socks","settings":{"address":"203.0.113.5","port":1080},`+
+			`"streamSettings":{"sockopt":{"dialerProxy":"h"}}},{"tag":"h","protocol":"freedom","settings":{"fragment":`+
+			`{"packets":"tlshello","length":"100-200","interval":"10-20"}}}]}`)}
+	whole, err := slotConfig(baseInput{Slot: "a", APISock: "/run/ctrlz-xray-a/api.sock", Unbound: "127.0.0.10:5300"}, []runRec{rec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Outbounds []struct {
+			Tag    string `json:"tag"`
+			Stream struct {
+				Sockopt struct {
+					Strategy string              `json:"domainStrategy"`
+					Custom   []map[string]string `json:"customSockopt"`
+				} `json:"sockopt"`
+			} `json:"streamSettings"`
+		} `json:"outbounds"`
+	}
+	if err := json.Unmarshal(whole, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	for _, o := range cfg.Outbounds {
+		got := o.Stream.Sockopt.Custom
+		if o.Tag != "direct" {
+			if len(got) != 0 {
+				t.Errorf("outbound %s: customSockopt %v, want none", o.Tag, got)
+			}
+			continue
+		}
+		seen++
+		want := map[string]string{"system": "linux", "level": "1", "opt": "8", "value": "262144", "type": "int"}
+		if len(got) != 1 || !maps.Equal(got[0], want) || o.Stream.Sockopt.Strategy != "ForceIPv4" {
+			t.Errorf("direct: domainStrategy %q and customSockopt %v, want ForceIPv4 and %v", o.Stream.Sockopt.Strategy, got, want)
+		}
+	}
+	// blocked, direct, the config's exit and its hop.
+	if seen != 1 || len(cfg.Outbounds) != 4 {
+		t.Fatalf("%d outbounds named direct of %d, want 1 of 4", seen, len(cfg.Outbounds))
+	}
+
+	m := &Manager{}
+	policy, err := json.Marshal(policyLevel())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.baseSignature() == signatureOf(m, fmt.Sprintf("legrcv=%d,", socksRcvBuf)+string(policy)) {
+		t.Error("the signature of the base does not hold the receive buffer of direct")
+	}
+}
+
+// signatureOf is the signature of a base that holds the blocked ranges and before alone.
+func signatureOf(m *Manager, before string) string {
+	s := before
+	for _, p := range m.base("a").Blocked {
+		s += p.String() + ","
+	}
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:8])
+}
+
+// uplinkOnly is how long Xray holds the SOCKS leg once the exit has ended, so how late the client
+// sees the end of a page with no length, and it has to stay under the silence after which
+// ctrlz-proxy resets a half closed client. The values are read from the file a slot starts from,
+// and a slot that runs with others is rebuilt.
+//
+// Mutations it catches: 10 s again; 0, which ends a chain at once; a lower downlinkOnly; the policy
+// left out of the signature of the base.
+func TestThePolicyEndsALegSoonAfterTheExitHasEnded(t *testing.T) {
+	b, err := slotConfig(baseInput{Slot: "a", APISock: "/run/ctrlz-xray-a/api.sock", Unbound: "127.0.0.10:5300"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Policy struct {
+			Levels map[string]struct {
+				UplinkOnly   *int `json:"uplinkOnly"`
+				DownlinkOnly *int `json:"downlinkOnly"`
+			} `json:"levels"`
+		} `json:"policy"`
+	}
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	level := cfg.Policy.Levels["0"]
+	if level.UplinkOnly == nil || level.DownlinkOnly == nil || *level.UplinkOnly != 1 || *level.DownlinkOnly != 10 {
+		t.Fatalf("policy level 0 is %+v, want uplinkOnly 1 and downlinkOnly 10", cfg.Policy.Levels)
+	}
+
+	m := &Manager{}
+	if m.baseSignature() == signatureOf(m, fmt.Sprintf("legrcv=%d,directrcv=%d,", socksRcvBuf, directRcvBuf)) {
+		t.Error("the signature of the base does not hold the policy")
 	}
 }

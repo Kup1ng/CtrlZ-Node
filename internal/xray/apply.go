@@ -293,17 +293,43 @@ func (m *Manager) waitsForAdmin(c *cfgRec) bool {
 
 // between is what the loop looks at between two configs of a long reconcile: a first
 // import of 64 configs takes minutes (5 s of trial each), and an end of the process,
-// a hang or the end of a drain must not wait for all of it. It touches no config.
+// a hang, the end of a drain or the health of the exits must not wait for all of it.
+// It applies no config.
 func (m *Manager) between(ctx context.Context) {
 	if !m.guardOn || m.guardLost() {
 		return
 	}
 	now := m.opt.Now()
+	// Health goes on during a pass (7.5, lane PROXYPLACES): a pass holds the loop for minutes, and
+	// without this no probe would be judged or started, so an exit that died would stay healthy for
+	// dns until the pass ends. The results come first, so that none is counted for a process that the
+	// look below finds to be new.
+	m.takeProbes()
 	m.supervise(ctx)
 	m.expireRetired(ctx, now)
 	m.superviseDrain(ctx, now)
+	if m.slotUp {
+		m.launchProbes(ctx, now)
+	}
 	m.hangCheck(ctx, now)
+	m.endStalled(ctx, now)
 	m.settleLeaving(ctx)
+	if !m.guardLost() {
+		m.refreshView()
+		m.publish()
+	}
+}
+
+// takeProbes judges the probe results that wait, without waiting for one.
+func (m *Manager) takeProbes() {
+	for {
+		select {
+		case r := <-m.probeCh:
+			m.onProbe(r)
+		default:
+			return
+		}
+	}
 }
 
 // ensureActive starts the active slot from its file when it is not up (7.5 end).
@@ -1153,9 +1179,19 @@ func maxTime(a, b time.Time) time.Time {
 
 // noteRead keeps whether the last look at the active unit got an answer. While none comes
 // nothing goes in (hostFault), and the operator is told once when it stops.
-func (m *Manager) noteRead(err error) {
-	if err != nil && !m.unread {
-		m.opt.Alert.Alert(alert.Alert{Code: "xray_slot_stop_failed", Detail: "the service manager does not answer about the active Xray slot"})
+//
+// The telling waits for a second unread look in a row, and never comes for a look whose ctx has
+// ended: an ordinary stop of the agent kills the `systemctl show` that is running, and the child
+// can die a moment before the ctx says so.
+func (m *Manager) noteRead(ctx context.Context, err error) {
+	switch {
+	case err == nil:
+		m.unreadLooks = 0
+	case ctx.Err() == nil:
+		m.unreadLooks++
+		if m.unreadLooks == 2 {
+			m.opt.Alert.Alert(alert.Alert{Code: "xray_slot_stop_failed", Detail: "the service manager does not answer about the active Xray slot"})
+		}
 	}
 	m.unread = err != nil
 	m.gated = m.gated || m.unread
@@ -1171,7 +1207,7 @@ func (m *Manager) noteRead(err error) {
 // can be slow), so a look can find the new process and nothing of how the old one ended.
 func (m *Manager) supervise(ctx context.Context) {
 	st, err := m.opt.Units.Status(ctx, m.st.Slot)
-	m.noteRead(err)
+	m.noteRead(ctx, err)
 	if err != nil {
 		// Unknown is not down: a slot that answers its greeting serves.
 		if !m.slotUp && m.opt.Prober.Greet(ctx, socksAddr(m.st.Slot, DirectPort)) {
@@ -2204,7 +2240,12 @@ func (m *Manager) spread(id string) time.Duration {
 }
 
 func (m *Manager) launchProbes(ctx context.Context, now time.Time) {
-	for _, r := range m.st.Running {
+	// The longest due go first. A pass looks only once a config, 5 s and more apart, so more can be due
+	// than there are places, and in the order of the list the exits late in it would have no turn before
+	// the ones at its start are due again: their health would stand still for the whole pass (7.5).
+	due := slices.Clone(m.st.Running)
+	slices.SortStableFunc(due, func(a, b runRec) int { return m.nextPr[a.ID].Compare(m.nextPr[b.ID]) })
+	for _, r := range due {
 		if m.probing[r.ID] {
 			continue
 		}

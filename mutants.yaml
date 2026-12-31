@@ -15,6 +15,7 @@
 # The list is ordered by what a user would feel first.
 
 rules:
+  - {id: resend, from: "p4-nodes 7.7, one lost datagram to a plain upstream is not a SERVFAIL"}
   - {id: a1, from: "p5-analytics 11.2 A1, the analytics level of a query"}
   - {id: N5, from: "p4-nodes 11.2 N5 and 7.5, step-1 limits, listeners and the firewall table"}
   - {id: N6, from: "p4-nodes 11.2 N6, upstreams are built in one place"}
@@ -40,6 +41,7 @@ rules:
   - {id: proxy, from: "p4b-proxy 5.1 to 5.6, 15.2 and 15.3, the proxy process, its link and the rules around Xray"}
   - {id: blockpage, from: "p4b-proxy 10, 15.1 and 15.11, the block process, the agent's part of it and their two sockets"}
   - {id: grants, from: "p4b-proxy 4.1 to 4.6, 15.1 and 15.11 to 15.13, the Grant table and the table of open connections"}
+  - {id: certs, from: "p4-nodes 7.3, the CertBundles the hub sends and the agent takes"}
 
 mutants:
   # --- analytics levels: what is recorded about a tenant's queries ---
@@ -270,9 +272,6 @@ mutants:
     linux: true
     why: A NodeConfig that does not validate is printed whole, with the key an old hub puts in it.
     edits:
-      - file: internal/agent/hub.go
-        old: "\t\"errors\"\n\t\"slices\""
-        new: "\t\"errors\"\n\t\"fmt\"\n\t\"slices\""
       - file: internal/agent/hub.go
         old: 'a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: "a NodeConfig did not validate"})'
         new: 'a.al.Alert(alert.Alert{Code: alert.ConfigFallback, Detail: fmt.Sprintf("a NodeConfig did not validate: %+v", c)})'
@@ -2368,9 +2367,9 @@ mutants:
     rule: grants
     why: "The redo of an alone Grant waits again for a lookup that already failed (15.11)."
     edits:
-      - file: internal/dns/handler.go
-        old: "e2.Self.PeerProxyUsable = false\n\t\tfinal = sharedpolicy.Decide(ctx, in, stack, &e2, d.look)"
-        new: "e2.Self.PeerProxyUsable = false\n\t\tfinal = sharedpolicy.Decide(ctx, in, stack, &e2, h.cfg.Resolver)"
+      - file: internal/dns/proxyaway.go
+        old: "final := sharedpolicy.Decide(ctx, in, stack, &env, d.look)"
+        new: "final := sharedpolicy.Decide(ctx, in, stack, &env, h.cfg.Resolver)"
     must_fail:
       - pkg: ./internal/dns
         tests: [TestADownRedirectDoesNotWaitForALookup]
@@ -3767,3 +3766,1824 @@ mutants:
     must_fail:
       - pkg: ./internal/dns
         tests: [TestAPageIsGivenOnlyWhereThePolicyClosesTheSite]
+
+  # --- lane PROXYPLACES: a gone client's place, health during a pass, the CertBundle queues ---
+  - id: proxy-gone-client-leg-not-watched
+    rule: proxy
+    why: "A client that has gone keeps its place for Xray's 10 s of downlinkOnly, and at 1000 new connections a second the places run out (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "if cn.boundsSilence(t) {"
+        new: "if false && cn.boundsSilence(t) {"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAGoneClientFreesItsPlaceWithinTheBound]
+
+  - id: proxy-gone-client-leg-closed-not-reset
+    rule: proxy
+    why: "Xray reads a FIN in place of a reset and keeps the exit's connection for 10 s in no cap (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "_ = l.SetLinger(0)"
+        new: "_ = l.SetLinger(-1)"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAGoneClientFreesItsPlaceWithinTheBound]
+
+  - id: proxy-silence-too-short-for-the-exits-own-end
+    rule: proxy
+    why: "A half closed client through an exit server that waits 1 s of its own has its finished download reset (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/proxy.go
+        old: "o.ClientGone = 2500 * time.Millisecond"
+        new: "o.ClientGone = 1500 * time.Millisecond"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTheWatchOutlastsTheExitsOwnEnd]
+
+  - id: proxy-silence-cut-ends-with-a-fin
+    rule: proxy
+    why: "A download that the watch cuts reads as whole where its answer has no length (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "resetOnClose(cn.c)\n\t\t\t\tcn.kill()\n\t\t\t\treturn\n\t\t\t}"
+        new: "cn.kill()\n\t\t\t\treturn\n\t\t\t}"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAHalfClosedDownloadThatIsCutReadsAsAnError]
+
+  - id: proxy-silence-counted-from-the-clients-end
+    rule: proxy
+    why: "A half closed download that still flows is cut when the bound has passed since the FIN (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "last, since = n, now"
+        new: "last = n"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAHalfClosedDownloadKeepsItsPlaceWhileBytesMove]
+
+  - id: proxy-silence-of-the-client-socket-alone
+    rule: proxy
+    why: "A leg that still takes an upload is cut because the client socket is silent (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "return a + b"
+        new: "_ = b\n\treturn a"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTheSilenceIsOfBothSockets]
+
+  - id: proxy-silence-of-the-leg-alone
+    rule: proxy
+    why: "A client that still reads what is buffered for it is cut because the leg is silent (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "return a + b"
+        new: "_ = a\n\treturn b"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTheSilenceIsOfBothSockets]
+
+  - id: proxy-silence-watched-after-the-target-ended
+    rule: proxy
+    why: "Every connection the site closes first keeps its place for the bound as well (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "case <-ended:\n\t\t\treturn"
+        new: "case <-ended:\n\t\t\tended = nil"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestATargetThatEndsFirstWaitsForNoBound]
+
+  - id: proxy-silence-bounds-the-block-process-leg
+    rule: proxy
+    why: "The block process never sees the FIN of a client that half closes (p4b-proxy 10.2)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "kind != sock.VerdictProxy || cn.p.o.Sys == nil"
+        new: "kind == 0 || cn.p.o.Sys == nil"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAClientThatEndsFirstStillSendsItsFINToTheBlockProcess]
+
+  - id: proxy-silence-of-a-leg-with-no-figures
+    rule: proxy
+    why: "A leg whose bytes cannot be read is ended after the bound whatever flows on it (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "return ok\n}"
+        new: "return ok || true\n}"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestALegWithNoFiguresKeepsItsFIN]
+
+  - id: xray-pass-shows-nothing
+    rule: xray
+    why: "The Heartbeat shows no config of a pass until the pass ends, minutes on a first import (p4b-proxy 7.5)."
+    edits:
+      - file: internal/xray/apply.go
+        old: "m.refreshView()\n\t\tm.publish()\n\t}\n}\n\n// takeProbes"
+        new: "m.publish()\n\t}\n}\n\n// takeProbes"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestTheHeartbeatShowsAConfigWhileThePassGoesOn]
+
+  - id: xray-pass-judges-no-probe
+    rule: xray
+    why: "An exit that dies during a pass stays healthy for dns until the pass ends (p4b-proxy 7.5)."
+    edits:
+      - file: internal/xray/apply.go
+        old: "m.takeProbes()\n\tm.supervise(ctx)"
+        new: "m.supervise(ctx)"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestAnExitThatDiesDuringAPassIsSeenInIt]
+
+  - id: xray-pass-starts-no-probe
+    rule: xray
+    why: "No probe runs while a pass goes on, so an exit that dies in it is not seen (p4b-proxy 7.5)."
+    edits:
+      - file: internal/xray/apply.go
+        old: "if m.slotUp {\n\t\tm.launchProbes(ctx, now)\n\t}\n\tm.hangCheck(ctx, now)"
+        new: "m.hangCheck(ctx, now)"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestAnExitThatDiesDuringAPassIsSeenInIt]
+
+  - id: xray-pass-counts-an-old-result-for-a-new-process
+    rule: xray
+    why: "A probe answered by the process that has ended makes the exit healthy on the new one, which nothing has probed (p4b-proxy 7.5)."
+    edits:
+      - file: internal/xray/apply.go
+        old: "m.takeProbes()\n\tm.supervise(ctx)"
+        new: "m.supervise(ctx)\n\tm.takeProbes()"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestAResultThatWaitsIsNotCountedForTheNewProcess]
+
+  - id: xray-probes-in-list-order
+    rule: xray
+    why: "In a pass over many configs the exits late in the list are not probed until it ends, so one that died there stays healthy (p4b-proxy 7.5)."
+    edits:
+      - file: internal/xray/apply.go
+        old: "return m.nextPr[a.ID].Compare(m.nextPr[b.ID])"
+        new: "return 0"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestEveryExitIsProbedWhenTheLooksAreFarApart]
+
+  - id: certs-zone-bundle-shares-the-queue
+    rule: certs
+    why: "Block intermediates push the zone's certificate out of the queue, and the hub sends it once a stream (p4-nodes 7.3)."
+    edits:
+      - file: internal/agent/control/control.go
+        old: "c.zoneQ.push(b.CertBundle)"
+        new: "c.certQ.push(b.CertBundle)"
+    must_fail:
+      - pkg: ./internal/agent/control
+        tests: [TestIntermediatesDoNotPushAZoneBundleOut]
+
+  - id: certs-zone-queue-of-one
+    rule: certs
+    why: "Of two zones whose bundles arrive together one is pushed out (p4-nodes 7.3)."
+    edits:
+      - file: internal/agent/control/control.go
+        old: "zoneQ: newQueue[*hubv1.CertBundle](16, true),"
+        new: "zoneQ: newQueue[*hubv1.CertBundle](1, true),"
+    must_fail:
+      - pkg: ./internal/agent/control
+        tests: [TestIntermediatesDoNotPushAZoneBundleOut]
+
+  - id: certs-drops-not-counted
+    rule: certs
+    why: "A certificate is dropped from a full queue without a trace (p4-nodes 7.3)."
+    edits:
+      - file: internal/agent/control/control.go
+        old: "ZoneCertsDropped: c.zoneQ.dropped.Load(), BlockCertsDropped: c.certQ.dropped.Load(),\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/agent/control
+        tests: [TestIntermediatesDoNotPushAZoneBundleOut]
+
+  - id: certs-held-line-counted-as-said
+    rule: certs
+    why: "A line about dropped bundles that the one-a-minute bound holds back is never written (p4-nodes 7.3)."
+    edits:
+      - file: internal/agent/hub.go
+        old: "if alert.Raise(a.al, alert.Alert{Code: alert.CertBundlesDropped, Detail: detail}) {"
+        new: "if alert.Raise(a.al, alert.Alert{Code: alert.CertBundlesDropped, Detail: detail}) || true {"
+    must_fail:
+      - pkg: ./internal/agent
+        tests: [TestDroppedBundlesAreSaidOnceWithBothCounts]
+
+  - id: certs-drops-said-at-every-sweep
+    rule: certs
+    why: "One drop is said at every sweep for as long as the agent runs."
+    edits:
+      - file: internal/agent/hub.go
+        old: "a.zoneDropsSaid, a.blockDropsSaid = st.ZoneCertsDropped, st.BlockCertsDropped\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/agent
+        tests: [TestDroppedBundlesAreSaidOnceWithBothCounts]
+
+  - id: certs-dropped-intermediates-alone-not-said
+    rule: certs
+    why: "Dropped intermediates are said only when a zone bundle was dropped with them (p4-nodes 7.3)."
+    edits:
+      - file: internal/agent/hub.go
+        old: "if zone == 0 && block == 0 {"
+        new: "if zone == 0 {"
+    must_fail:
+      - pkg: ./internal/agent
+        tests: [TestDroppedBundlesAreSaidOnceWithBothCounts]
+
+  - id: certs-sweep-does-not-look-at-drops
+    rule: certs
+    linux: true
+    why: "The drops are counted and no line is ever written (p4-nodes 7.3)."
+    edits:
+      - file: internal/agent/dnslink.go
+        old: "a.alertDroppedBundles()"
+        new: "_ = a.alertDroppedBundles"
+    must_fail:
+      - pkg: ./internal/agent
+        tests: [TestTheSweepSaysThatCertBundlesWereDropped]
+
+  - id: proxy-cut-download-closed-with-a-fin
+    rule: proxy
+    why: "A download that the node cut reads at the client as a whole one when the answer had no length (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "resetOnClose(cn.c)\n\t\t\t\tcn.kill()"
+        new: "cn.kill()"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAHalfClosedDownloadThatIsCutReadsAsAnError]
+
+  - id: xray-stalled-uploads-all-ended
+    rule: xray
+    why: "Every upload to a receiver that pauses for 10 s is cut, on a node with nothing wrong (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "range old[:len(old)-LimitStalled] {"
+        new: "range old {"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestStalledUploadsOverTheLimitAreEndedOldestFirst]
+
+  - id: xray-stalled-without-an-age
+    rule: xray
+    why: "Uploads are cut at the first look that finds their window closed (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "if shut || now.Sub(m.since) >= stalledDataAge {"
+        new: "if shut || now.Sub(m.since) >= 0 {"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestStalledUploadsOverTheLimitAreEndedOldestFirst]
+
+  - id: xray-stalled-newest-ended-first
+    rule: xray
+    why: "The sockets left behind stay while the ones that just paused are cut (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "return c\n\t\t}"
+        new: "return -c\n\t\t}"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestStalledUploadsOverTheLimitAreEndedOldestFirst]
+
+  - id: xray-stalled-with-data-in-flight
+    rule: xray
+    why: "A short outage towards an exit is read as peers that stopped reading, and its connections are cut (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "s.known && s.unacked == 0 && s.notsent > 0"
+        new: "s.known && s.notsent > 0"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestDataThatStaysInFlightCountsAfterTheLongerAge]
+
+  - id: xray-stalled-spared-by-a-drip
+    rule: xray
+    why: "A peer that takes one byte every few seconds keeps every socket it was sent (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "carried-m.carried >= stalledProgress"
+        new: "carried > m.carried"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestOnlyRealProgressStartsTheStallAgain]
+
+  - id: xray-stalled-ending-not-said
+    rule: xray
+    why: "Uploads are cut on a node and nothing says so (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stuck.go
+        old: "if ended > 0 && m.opt.Alert != nil {"
+        new: "if false && ended > 0 && m.opt.Alert != nil {"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestAnEndedStalledUploadIsSaid]
+
+  - id: xray-stalled-in-flight-never-counted
+    rule: xray
+    why: "A site that stops acknowledging keeps every socket it was sent, in no bound (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "shut || now.Sub(m.since) >= stalledDataAge {"
+        new: "shut {"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestDataThatStaysInFlightCountsAfterTheLongerAge]
+
+  - id: xray-stalled-forgotten-by-a-segment-in-flight
+    rule: xray
+    why: "A peer that leaves one segment unacknowledged across a look starts its socket again (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "|| !s.waiting() {"
+        new: "|| !s.closedWindow() {"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestOnlyRealProgressStartsTheStallAgain]
+
+  - id: xray-stalled-one-remote-ends-another
+    rule: xray
+    why: "The pile of one site ends the paused upload of another tenant to another address (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "slices.SortStableFunc(old, func(a, b aged) int { return b.rank - a.rank })\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestTheRemoteWithTheMostStalledSocketsPaysFirst]
+
+  - id: xray-stalled-not-ended-in-a-pass
+    rule: xray
+    why: "The bound on stalled uploads is off for as long as a pass holds the loop (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/apply.go
+        old: "m.endStalled(ctx, now)\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestStalledUploadsAreEndedDuringAPass]
+
+  # --- the grace of a proxy that is not there (lane DNSSTART, p4b-proxy 4.4) ---
+  - id: proxyaway-no-grace-at-start
+    rule: grants
+    why: "The second after a restart of dns answers a Redirect with the site's own address, which the device keeps (p4b-proxy 4.4)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "g.graceUntil, g.graced = proxyGrace, noLosses()\n"
+        new: "g.graced = noLosses()\n"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestARestartOfDNSHoldsARedirectUntilTheProxyListens]
+
+  - id: proxyaway-not-listening-frame-ends-the-grace
+    rule: grants
+    why: "The frame a proxy sends right after it links again, before it has its config, ends the grace and the site opens directly (p4b-proxy 4.4)."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "g.listening.Store(listening)\n"
+        new: "g.graceUntil = 0\n\t\tg.listening.Store(listening)\n"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestARestartOfDNSHoldsARedirectUntilTheProxyListens]
+
+  - id: proxyaway-grace-never-ends
+    rule: grants
+    why: "A proxy that stays away keeps every redirected site closed (p4b-proxy 4.4, 6.5 \"no address\")."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "return g.Listening() || g.elapsed() < g.graceUntil"
+        new: "return g.Listening() || g.graceUntil > 0"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestARestartOfDNSHoldsARedirectUntilTheProxyListens]
+
+  - id: proxyaway-a-relink-renews-the-grace
+    rule: grants
+    why: "A grace is given again each time the proxy links, so one absence is as long as its relinks (p4b-proxy 4.4)."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "if g.Listening() {"
+        new: "if g.Listening() || up {"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestARestartOfTheProxyHoldsARedirect, TestARestartOfDNSHoldsARedirectUntilTheProxyListens]
+
+  - id: proxyaway-no-grace-for-a-lost-proxy
+    rule: grants
+    why: "A restart of the proxy alone sends a redirected site directly (p4b-proxy 4.4)."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "g.graceUntil = now + proxyGrace"
+        new: "g.graceUntil = now"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestARestartOfTheProxyHoldsARedirect]
+
+  - id: proxyaway-a-replaced-session-is-not-seen
+    rule: grants
+    why: "A new proxy that takes the link of one that still listens gets no grace, for it calls no LinkDown (p4b-proxy 4.4)."
+    edits:
+      - file: internal/dns/grants.go
+        old: "g.proxyLink(true)"
+        new: "g.listening.Store(false)\n\tg.linkUp.Store(true)"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestARestartOfTheProxyHoldsARedirect]
+
+  - id: proxyaway-a-loop-renews-the-grace
+    rule: grants
+    why: "A proxy that crashes in a loop keeps its sites closed for good (p4b-proxy 4.4)."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "now-g.graced[0] >= lossWindow"
+        new: "now >= 0"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAProxyThatDiesInALoopGetsTwoGracesAMinute]
+
+  - id: proxyaway-one-grace-a-window
+    rule: grants
+    why: "A second restart of the proxy within a minute of the first sends a redirected site directly (p4b-proxy 4.4)."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "now-g.graced[0] >= lossWindow"
+        new: "now-g.graced[lossGraces-1] >= lossWindow"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAProxyThatDiesInALoopGetsTwoGracesAMinute]
+
+  - id: proxyaway-the-graces-are-not-moved-on
+    rule: grants
+    why: "The newest grace is written over the oldest before it, so only one is remembered and a second restart within a minute gets none (p4b-proxy 4.4)."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "g.graced[lossGraces-1] = now"
+        new: "g.graced[0] = now"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAProxyThatDiesInALoopGetsTwoGracesAMinute]
+
+  - id: proxyaway-a-restart-soon-after-a-start-is-not-covered
+    rule: grants
+    why: "A restart of the proxy in the first minute of dns gets no grace (p4b-proxy 4.4)."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "t[i] = -lossWindow"
+        new: "t[i] = 0"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAProxyThatDiesInALoopGetsTwoGracesAMinute]
+
+  - id: proxyaway-a-report-during-a-query-ends-the-grace
+    rule: grants
+    why: "A proxy that reports while a query is decided is taken for one past its grace, and the client gets the true address the moment the proxy came up (p4b-proxy 4.4)."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "return g.Listening() || g.elapsed() < g.graceUntil"
+        new: "return !g.Listening() && g.elapsed() < g.graceUntil"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAProxyThatReportsDuringAQueryIsNamed]
+
+  - id: proxyaway-a-proxy-that-cannot-listen-is-waited-for
+    rule: grants
+    why: "A proxy that says it cannot bind is waited for although nothing will come (p4b-proxy 4.4)."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "g.graceUntil = 0\n\t\tg.listening.Store(false)\n"
+        new: "g.graceUntil = g.elapsed() + proxyGrace\n\t\tg.listening.Store(false)\n"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAProxyThatCannotListenGetsNoGrace]
+
+  - id: proxyaway-our-address-beside-a-usable-peer
+    rule: grants
+    why: "In the grace an answer names our own address, on which nothing listens, before the peer that serves (p4b-proxy 4.4)."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "&& !(s.PeerProxyIP.IsValid() && s.PeerProxyUsable)"
+        new: ""
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAUsablePeerIsNamedDuringTheGrace]
+
+  - id: proxyaway-a-blocked-address-is-not-held
+    rule: grants
+    why: "A node with a blocked proxy address and no usable peer names that address in every answer but those of a restart, which go direct (p4b-proxy 4.4)."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "s.ProxyDown && s.ProxyIP.IsValid() &&"
+        new: "s.ProxyDown && !s.ProxyBlocked && s.ProxyIP.IsValid() &&"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestABlockedNodeWithNoPeerIsHeld]
+
+  - id: proxyaway-a-branded-block-is-held
+    rule: grants
+    why: "In the grace a Branded block names a proxy that refuses, where 0.0.0.0 blocks (p4b-proxy 4.4)."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "if f := &asListening.final; !f.WantGrant || f.GrantKind != grant.KindBlockPage {"
+        new: "if f := &asListening.final; f != nil {"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestABrandedBlockIsNotHeld]
+
+  - id: proxyaway-the-bypass-keeps-the-sites-ttl
+    rule: grants
+    why: "Past the grace the device keeps the direct address for the site's TTL and does not come back to the rule (p4b-proxy 4.4)."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "\t\t\tshortenBypass(&d.final)\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestTheGraceAndTheShortBypassAreTheRedirectingTenantsOwn]
+
+  - id: proxyaway-every-unavailable-bypass-is-cut
+    rule: grants
+    why: "A location the admin removed is asked for every 30 s by every device while the proxy of the node is away (p4b-proxy 4.4)."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "if redirectsToLocation(&asListening.final) {"
+        new: "if asListening.final.Answer.RCode == 0 {"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestALocationOutOfTheSetKeepsTheSitesTTL]
+
+  - id: proxyaway-the-negative-answer-is-not-cut
+    rule: grants
+    why: "The NODATA of AAAA and HTTPS of a redirected name is kept for the site's negative TTL (p4b-proxy 4.4)."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "f.Answer.Answer, f.Answer.Authority = short(f.Answer.Answer), short(f.Answer.Authority)"
+        new: "f.Answer.Answer = short(f.Answer.Answer)"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestTheGraceAndTheShortBypassAreTheRedirectingTenantsOwn]
+
+  - id: proxyaway-the-second-decision-asks-again
+    rule: grants
+    why: "A query past the grace waits for a dead upstream twice (p4b-proxy 6.5 \"no wait for a lookup\")."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "once := &onceResolver{inner: r}"
+        new: "once := r"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAProxyThatStaysAwayCostsOneLookup]
+
+  - id: proxyaway-an-alone-grant-goes-direct-in-the-grace
+    rule: grants
+    why: "A peer that refuses the forward in the grace sends the site directly (p4b-proxy 4.2, 4.4)."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "if lost && h.grants.mayNameOwn() {"
+        new: "if lost && h.grants.mayNameOwn() && h == nil {"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestARefusedForwardInTheGrace]
+
+  - id: proxyaway-an-alone-grant-shaped-with-the-peer
+    rule: grants
+    why: "A down answer held for an alone Grant is cut to the peer's address, which it does not have: an empty answer (p4b-proxy 4.4, 6.5)."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "\t\td.env = &held\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestARefusedForwardInTheGrace]
+
+  - id: proxyaway-an-alone-bypass-keeps-the-sites-ttl
+    rule: grants
+    why: "A refused forward past the grace leaves the direct address cached for the site's TTL (p4b-proxy 4.4)."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "\t\tshortenBypass(&final)\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestARefusedForwardInTheGrace]
+
+  - id: resend-never-sent
+    rule: resend
+    why: "One lost datagram to a plain upstream is a SERVFAIL after the whole timeout."
+    edits:
+      - file: internal/resolve/plain.go
+        old: '_, _ = conn.Write(wire)'
+        new: '_ = wire'
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestPlainSendsALostQueryAgain, TestPlainSendsTwiceAtMost]
+
+  - id: resend-more-than-once
+    rule: resend
+    why: "Every unanswered query is sent three times to an upstream."
+    edits:
+      - file: internal/resolve/plain.go
+        old: '_, _ = conn.Write(wire)'
+        new: '_, _ = conn.Write(wire); _, _ = conn.Write(wire)'
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestPlainSendsTwiceAtMost]
+
+  - id: resend-without-budget
+    rule: resend
+    why: "An upstream that is slow to everything gets every query twice."
+    edits:
+      - file: internal/resolve/plain.go
+        old: ' || !c.resends.take(ctx)'
+        new: ''
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestPlainResendsAreBounded]
+
+  - id: resend-ignores-the-callers-deadline
+    rule: resend
+    why: "A query whose share of the deadline is shorter than the timeout is never sent again."
+    edits:
+      - file: internal/resolve/plain.go
+        old: 'time.Until(dl) / 2'
+        new: 'c.timeout/2 + 0*time.Until(dl)'
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestPlainResendsWithinTheCallersDeadline]
+
+  - id: resend-one-account-takes-the-whole-burst
+    rule: resend
+    why: "One tenant with names that never answer uses up the resends of every other tenant of the node."
+    edits:
+      - file: internal/resolve/plain.go
+        old: 'if v+resendCost > resendCost*accountBurst {'
+        new: 'if v+resendCost > resendCost*resendBurst {'
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestPlainResendsAreSharedBetweenAccounts]
+
+  - id: resend-accounts-unbounded
+    rule: resend
+    why: "The record of the accounts that resent grows with every account the node has seen."
+    edits:
+      - file: internal/resolve/plain.go
+        old: 'if !ok && len(b.of) >= resendAccounts {'
+        new: 'if !ok && len(b.of) < 0 {'
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestPlainRemembersABoundedNumberOfAccounts]
+
+  - id: resend-a-paid-up-account-is-kept
+    rule: resend
+    why: "An account that owes nothing stays in the record and pushes out one that does."
+    edits:
+      - file: internal/resolve/plain.go
+        old: 'delete(b.of, id)'
+        new: 'b.of[id] = 0'
+    must_fail:
+      - pkg: ./internal/resolve
+        tests: [TestPlainRemembersABoundedNumberOfAccounts]
+
+  - id: xray-stalled-memory-unbounded
+    rule: xray
+    why: "A few hundred sockets whose peer stopped acknowledging hold more than the slots may, under the number, and the proxy's trim resets other tenants' downloads every second (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "if sum > limit {"
+        new: "if false && sum > limit {"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestStalledUploadsAreBoundedByTheirMemory]
+
+  - id: xray-stalled-memory-only-once-counted
+    rule: xray
+    why: "Data in flight holds its memory for 30 s before any bound sees it (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "if now.Sub(m.held) >= stalledAge {"
+        new: "if now.Sub(m.held) >= stalledDataAge {"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestStalledUploadsAreBoundedByTheirMemory]
+
+  - id: xray-stalled-smallest-ended-for-memory
+    rule: xray
+    why: "Over the memory bound the paused uploads of others are ended and the large sockets stay (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "cmp.Compare(b.mem, a.mem)"
+        new: "cmp.Compare(a.mem, b.mem)"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestStalledUploadsAreBoundedByTheirMemory]
+
+  - id: xray-stalled-leg-not-counted
+    rule: xray
+    why: "The legs of reset uploads hold up to 256 KiB each in the slot in no bound, and the proxy's trim resets other tenants' downloads for it (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "a.mem += legMemory"
+        new: "a.mem += 0"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestTheLegBehindAStalledSocketCountsInItsMemory]
+
+  - id: xray-stalled-leg-counted-beside-a-closed-socket
+    rule: xray
+    why: "A socket that Xray has closed has no leg, and is ended for memory that nobody holds (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "if mine && s.writeBlocked() {"
+        new: "if s.writeBlocked() {"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestTheLegBehindAStalledSocketCountsInItsMemory]
+
+  - id: xray-stalled-leg-counted-beside-an-unblocked-write
+    rule: xray
+    why: "A short outage towards an exit leaves thousands of connections with a ping in flight, and a leg counted beside each ends most of them, of every tenant (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "if mine && s.writeBlocked() {"
+        new: "if mine {"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestAShortOutageTowardsAnExitEndsNothing, TestTheLegCountsBesideAWriteThatCanBeWaiting]
+
+  - id: xray-stalled-leg-not-counted-behind-a-full-send-buffer
+    rule: xray
+    why: "A write that waits on a full send buffer with everything in flight has its leg in no bound (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "return s.notsent >= notsentLowat/2 || s.sndFull"
+        new: "return s.notsent >= notsentLowat/2"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestTheLegCountsBesideAWriteThatCanBeWaiting]
+
+  - id: xray-stalled-lone-fin-taken-for-data
+    rule: xray
+    why: "Every connection of a site that ends its side and then says nothing is ended and alerts the operator of stalled uploads that do not exist (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "return !s.closed() || s.unacked > 1 || s.notsent > 1 || s.mem >= finFloor"
+        new: "return true"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestALoneFinIsNoStalledUpload]
+
+  - id: xray-stalled-data-behind-a-fin-taken-for-none
+    rule: xray
+    why: "An upload that Xray closed to a peer that takes nothing is in no bound (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "return !s.closed() || s.unacked > 1 || s.notsent > 1 || s.mem >= finFloor"
+        new: "return !s.closed()"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestALoneFinIsNoStalledUpload, TestASocketThatXrayClosedCountsInTheMemory]
+
+  - id: xray-stalled-memory-whatever-the-remote
+    rule: xray
+    why: "A site's pile of sockets ends the larger paused upload of another tenant to another address (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "slices.SortStableFunc(holding, func(a, b aged) int { return cmp.Compare(b.share, a.share) })\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestTheMemoryBoundTakesFromTheRemoteThatHoldsTheMost]
+
+  - id: xray-socks-leg-receive-buffer-unbounded
+    rule: xray
+    why: "Every reset leg of a stalled upload keeps up to 2 MiB in the slot until connIdle (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/render.go
+        old: "[]any{rcvbuf}}},"
+        new: "[]any{rcvbuf}[:0]}},"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestEverySOCKSInboundBoundsItsReceiveBuffer]
+
+  - id: xray-socks-leg-bound-not-in-the-base
+    rule: xray
+    why: "A slot that an older agent started keeps unbounded legs until some other change rebuilds it (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/manager.go
+        old: "fmt.Fprintf(&b, \"legrcv=%d,\", socksRcvBuf)"
+        new: "_ = fmt.Sprint(socksRcvBuf)"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestEverySOCKSInboundBoundsItsReceiveBuffer]
+
+  - id: xray-direct-receive-buffer-unbounded
+    rule: xray
+    why: "A site that leaves out a byte fills the socket that direct dialled with 2 MiB of the slots memory, which nothing looks at (p4b-proxy 5.4)."
+    edits:
+      - file: internal/xray/render.go
+        old: "[]any{fixedRcvBuf(directRcvBuf)},"
+        new: "[]any{fixedRcvBuf(directRcvBuf)}[:0],"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestDirectBoundsTheReceiveBufferOfASitesSocket]
+
+  - id: xray-direct-receive-buffer-twice-as-large
+    rule: xray
+    why: "One account holds more behind holes than the slots value (p4b-proxy 5.4)."
+    edits:
+      - file: internal/xray/render.go
+        old: "const directRcvBuf = 256 << 10"
+        new: "const directRcvBuf = 512 << 10"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestDirectBoundsTheReceiveBufferOfASitesSocket]
+
+  - id: xray-direct-bound-not-in-the-base
+    rule: xray
+    why: "A slot that an older agent started keeps the unbounded socket of direct until some other change rebuilds it (p4b-proxy 5.4)."
+    edits:
+      - file: internal/xray/manager.go
+        old: "fmt.Fprintf(&b, \"directrcv=%d,\", directRcvBuf)"
+        new: "_ = fmt.Sprint(directRcvBuf)"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestDirectBoundsTheReceiveBufferOfASitesSocket]
+
+  - id: xray-stalled-live-stream-taken-for-a-stall
+    rule: xray
+    why: "A WebSocket or game stream of small packets, each acknowledged at once, is ended as one of the longest stalled of its exit (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: " || s.acked > m.point {"
+        new: " {"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestAStreamWhosePacketsAreTakenIsNeverStalled]
+
+  - id: xray-stalled-freed-by-a-trickle
+    rule: xray
+    why: "Any acknowledgement starts a blocked socket again, so a peer that takes a few bytes keeps every socket it was sent (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "return s.sent + uint64(s.notsent)"
+        new: "return s.acked"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestATrickleDoesNotTakeWhatWaited]
+
+  - id: xray-stalled-ended-peer-under-the-limit-kept
+    rule: xray
+    why: "A site that ends its side keeps what waits for it: Xray closes the socket 1 s later and the kernel holds it under no account, tens of thousands of them for one tenant (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "if s.peerEnded() && "
+        new: "if false && "
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestASocketWhosePeerEndedItsSideIsEndedAtTheSecondCount]
+
+  - id: xray-stalled-ended-peer-that-xray-closed-kept
+    rule: xray
+    why: "Xray closes the socket of a site that has ended its side within seconds, before the count sees it held: what waits in it is then ended only past 384 MiB (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/sockdiag.go
+        old: "return s.state == tcpCloseWait || s.state == tcpLastAck || s.state == tcpClosing"
+        new: "return s.state == tcpCloseWait"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestASocketThatXrayClosedToAnEndedPeerIsEndedAtTheSecondCount]
+
+  - id: xray-policy-leg-kept-10s-after-the-site-ended
+    rule: xray
+    why: "A page without a length reaches its end at the client 10 s late, and a half closed client has its download reset (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/render.go
+        old: "\"uplinkOnly\": 1,"
+        new: "\"uplinkOnly\": 10,"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestThePolicyEndsALegSoonAfterTheExitHasEnded]
+
+  - id: xray-policy-not-in-the-base
+    rule: xray
+    why: "A slot that an older agent started keeps its old policy until some other change rebuilds it (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/manager.go
+        old: "b.Write(p)"
+        new: "_ = p"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestThePolicyEndsALegSoonAfterTheExitHasEnded]
+
+  - id: xray-stalled-ended-peer-not-dumped
+    rule: xray
+    why: "A FIN takes a stalled socket out of the dump and so out of every bound (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/sockdiag.go
+        old: "1<<tcpEstablished | 1<<tcpCloseWait | closedStates"
+        new: "1<<tcpEstablished | closedStates"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestDiagRequestShape]
+
+  # --- lane PROXYANSWER: a target that ends first, and the place of a block connection ---
+
+  - id: proxy-answer-lost-to-a-failed-upload
+    rule: proxy
+    why: "A write toward a target that answered and closed ends the connection before the answer is passed on: a browser whose upload is refused sees no 431 or 413 (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "cn.lastAnswer(t, fromTarget, drain)"
+        new: "cn.kill()"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAnAnswerSentBeforeTheUploadFailedReachesTheClient]
+
+  - id: proxy-answer-not-waited-for
+    rule: proxy
+    why: "The client is drained and closed while the answer is still on its way from the target (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "<-ended\n\tif cn.isDead() {"
+        new: "_ = ended\n\tif cn.isDead() {"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAnAnswerSentBeforeTheUploadFailedReachesTheClient]
+
+  - id: proxy-reset-after-the-answer-kills
+    rule: proxy
+    why: "The reset that follows an answer on serve.sock closes the client with its bytes unread, which takes the answer with it (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "case !answered:"
+        new: "case true:"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAResetAfterTheAnswerDoesNotTakeItAway]
+
+  - id: proxy-answer-closed-without-a-drain
+    rule: proxy
+    why: "The socket is closed with the client's bytes unread, and the reset takes the answer with it (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "_, _ = io.Copy(io.Discard, cn.c)\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAResetAfterTheAnswerDoesNotTakeItAway]
+
+  - id: proxy-drain-without-an-end
+    rule: proxy
+    why: "A client that never stops sending keeps its connection after its target is over (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "_ = cn.c.SetReadDeadline(time.Now().Add(cn.p.o.DrainWait))"
+        new: ""
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAClientThatNeverStopsSendingIsEnded]
+
+  - id: proxy-answer-wait-without-an-end
+    rule: proxy
+    why: "A client that does not read its answer holds the place of a target that is over (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "_ = cn.c.SetWriteDeadline(end)\n\t<-ended"
+        new: "<-ended"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAnAnswerThatCannotLeaveIsCutAtItsTime]
+
+  - id: proxy-cut-answer-closed-with-a-fin
+    rule: proxy
+    why: "A page or answer that could not leave in its time reads at the client as a whole one (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "resetOnClose(cn.c)\n\t\tcn.kill()"
+        new: "cn.kill()"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestABlockPlaceHasTheLifeOfCtrlzBlock]
+
+  - id: proxy-block-place-waits-for-the-client
+    rule: proxy
+    why: "A block connection that ctrlz-block ended keeps its place until the client closes or for 10 min (p4b-proxy 10.2)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "if !block {"
+        new: "if !block || block {"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestABlockPlaceEndsWhenCtrlzBlockHasEndedIt]
+
+  - id: proxy-half-closed-site-ended
+    rule: proxy
+    why: "An upload to a site that half closed after its first answer is cut (p4b-proxy 5.2 step 6)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "if !block {"
+        new: "if !block && block {"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAHalfClosedSiteStillTakesTheUpload]
+
+  - id: proxy-block-life-not-toward-the-client
+    rule: proxy
+    why: "A reader that takes a block page slowly holds its place long past the 30 s of ctrlz-block (p4b-proxy 10.2)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "_ = cn.c.SetWriteDeadline(end)\n\tcn.pipe(sc, nil)"
+        new: "cn.pipe(sc, nil)"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestABlockPlaceHasTheLifeOfCtrlzBlock]
+
+  - id: proxy-block-life-not-toward-the-block-process
+    rule: proxy
+    why: "A block process that says nothing holds the place for as long as the client stays (p4b-proxy 10.2)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "_ = sc.SetReadDeadline(end)\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestABlockPlaceHasTheLifeOfCtrlzBlock]
+
+  - id: proxy-block-life-shorter-than-ctrlz-blocks
+    rule: proxy
+    why: "A page that ctrlz-block is still within its 30 s to send is cut by proxy (p4b-proxy 10.2)."
+    edits:
+      - file: internal/proxy/proxy.go
+        old: "o.BlockLife = sock.BlockConnTimeout + o.AnswerWait"
+        new: "o.BlockLife = o.AnswerWait"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTheDefaultLifeOfABlockPlace]
+
+  - id: proxy-client-reset-read-as-a-target-failure
+    rule: proxy
+    why: "A client that reset is held for the time of an answer that nobody will read (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "case cn.clientGone():\n\t\t\tclientDone.Store(true)"
+        new: "case false:\n\t\t\tclientDone.Store(true)"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAClientThatResetsIsEndedAtOnce]
+
+  - id: proxy-half-close-read-as-gone
+    rule: proxy
+    why: "A client that half closed reads as gone, and its answer is dropped with it (p4b-proxy 5.5)."
+    linux: true
+    edits:
+      - file: internal/proxy/sys_linux.go
+        old: "ti.State == unix.BPF_TCP_CLOSE"
+        new: "ti.State != unix.BPF_TCP_ESTABLISHED"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestGoneIsASocketTheKernelClosed]
+
+  - id: proxy-first-sample-read-as-a-window
+    rule: proxy
+    why: "A download that began just before a sample pass ranks by almost no bytes and is shed with the stalled readers (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "cn.windowed, cn.sampled = cn.sampled, true"
+        new: "cn.windowed, cn.sampled = true, true"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimDoesNotTakeAFirstSampleForAWindow]
+
+  - id: proxy-new-connection-shed-with-the-judged
+    rule: proxy
+    why: "A connection with no figure is closed in the same pass as the stalled readers (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "return !k.judged\n\t\t})"
+        new: "return false\n\t\t})"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimSparesAConnectionWithNoFigureBesideMovingOnes]
+
+  - id: proxy-look-not-brought-to-ten-seconds
+    rule: proxy
+    why: "The bytes of one second are compared with those of ten (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "float64(total-cn.look)*float64(sampleEvery)/float64(since)"
+        new: "float64(total-cn.look)+0*float64(since)"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimBringsALookToTenSeconds]
+
+  - id: proxy-new-connection-never-judged
+    rule: proxy
+    why: "An attacker who keeps opening connections keeps them out of reach behind healthy ones (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "case cn.hasRecent:"
+        new: "case cn.hasRecent && false:"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimJudgesANewConnectionByWhatItMovedSinceTheLastLook]
+
+  - id: proxy-new-connections-never-shed
+    rule: proxy
+    why: "When every connection that holds memory is new, none of them is closed and memory is not freed (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "if judged > 0 {"
+        new: "if true {"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimClosesNewConnectionsAtOnceWhenTheyAreAllThereIs]
+
+  - id: proxy-trim-one-count-for-both-excesses
+    rule: proxy
+    why: "Over the unit value, new connections with no SOCKS leg take up the whole pass while slow readers fill a slot up to its MemoryMax (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "if held >= unitExcess || n >= unitMax && all < unitExcess {"
+        new: "if n < unitMax && held >= max(unitExcess, slotsExcess) || n >= unitMax && (held >= unitExcess || all < unitExcess) {"
+      - file: internal/proxy/mem.go
+        old: "if legs >= legMax || legHeld >= slotsExcess {"
+        new: "if true {"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimCountsTheSlotsExcessApartFromTheUnits]
+
+  - id: proxy-trim-legs-of-the-unit-part-not-counted
+    rule: proxy
+    why: "What the unit part closed already frees memory of the slots, and as much again is reset for them (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "for _, k := range cs[n:] {"
+        new: "legs, legHeld = 0, 0\n\tfor _, k := range cs[n:] {"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimCountsEachExcessByWhatFreesIt]
+
+  - id: proxy-trim-slots-part-past-what-is-over
+    rule: proxy
+    why: "Healthy downloads are reset after the slow readers that held all that the slots were over by (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "|| legHeld >= slotsExcess {"
+        new: "{"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimCountsEachExcessByWhatFreesIt]
+
+  - id: proxy-trim-no-back-off-while-the-unit-is-over
+    rule: proxy
+    why: "Whoever keeps the unit over with his own connections has healthy downloads reset every second for slot memory they do not hold (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "legs = p.shed.movers(slots, sw.memSlots)\n"
+        new: "legs = p.shed.movers(slots, sw.memSlots)\n\t\tif overUnit {\n\t\t\tlegs = trimMax\n\t\t}\n"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimHoldsBackForTheSlotsWhileTheUnitIsOverToo]
+
+  - id: proxy-trim-units-closings-judged-in-the-pause
+    rule: proxy
+    why: "Every leg that the unit part takes begins the pause of the slots again (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "took && legs > 0, slots"
+        new: "took, slots"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimKeepsThePauseOfTheSlotsItsOwn]
+
+  - id: proxy-trim-nothing-forgotten-while-the-unit-is-over
+    rule: proxy
+    why: "What was remembered of the slots stays for as long as the unit is over, however far under their value they are (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "if !overSlots {\n\t\tp.shed.calm"
+        new: "if !overSlots && !overUnit {\n\t\tp.shed.calm"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimKeepsThePauseOfTheSlotsItsOwn]
+
+  - id: proxy-trim-slots-wait-for-what-has-no-leg
+    rule: proxy
+    why: "A connection with no SOCKS leg that can be judged makes those with one, which cannot yet, wait while a slot is over (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "if unitExcess == 0 && !leg {"
+        new: "if false && !leg {"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimDoesNotMakeTheSlotsWaitForWhatHasNoLeg]
+
+  - id: proxy-trim-reset-leg-still-counted
+    rule: proxy
+    why: "A connection that only hands over its tail is closed for memory of the slots, in which it holds nothing any more (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "cn.legGone = true"
+        new: "cn.legGone = false"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestARedirectedDownloadKeepsItsPlaceWhileItIsTaken]
+
+  - id: proxy-trim-client-memory-not-counted
+    rule: proxy
+    why: "What a client holds behind a segment it never sends is counted as nothing: it stays until the unit is killed for memory (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "holds = uint64(max(m, 0))"
+        new: "holds = 0 * uint64(max(m, 0))"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimTakesWhatTheKernelSaysIsHeld]
+
+  - id: proxy-trim-leg-memory-not-counted
+    rule: proxy
+    why: "What an upload holds toward a target that stopped reading is counted as nothing (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "holds += uint64(max(m, 0))"
+        new: "holds += 0 * uint64(max(m, 0))"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimTakesWhatTheKernelSaysIsHeld]
+
+  - id: proxy-trim-takes-what-holds-little
+    rule: proxy
+    why: "Connections with a little on its way are reset for memory that they do not hold (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "if holds < trimHolds {"
+        new: "if holds == 0 {"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimTakesWhatTheKernelSaysIsHeld]
+
+  - id: proxy-trim-slots-takes-what-has-no-leg
+    rule: proxy
+    why: "Connections that hold memory here and nothing in a slot are closed for memory of the slots (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "if k.leg {\n\t\t\tshut(k)"
+        new: "if true {\n\t\t\tshut(k)"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimCountsEachExcessByWhatFreesIt]
+
+  - id: proxy-trim-what-has-no-leg-passed-over-for-the-unit
+    rule: proxy
+    why: "What a connection with no SOCKS leg holds of the units own memory is out of the reach of the trim (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "if unitExcess == 0 && !leg {"
+        new: "if !leg {"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimTakesWhatTheKernelSaysIsHeld]
+
+  - id: proxy-trim-block-socket-taken-for-a-leg
+    rule: proxy
+    why: "A connection of the block process is closed for memory of the slots, in which it holds nothing (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "return cn.target != nil && !cn.legGone\n"
+        new: "return (cn.target != nil || cn.serve != nil) && !cn.legGone\n"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimPassesOverWhatHasNoLegForTheSlots]
+
+  - id: proxy-trim-spares-a-connection-with-no-verdict
+    rule: proxy
+    why: "What a connection holds before its verdict is out of the reach of the trim, which resets others in its place (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "return slices.DeleteFunc(all, (*conn).isDead)"
+        new: "return slices.DeleteFunc(all, func(c *conn) bool { return !c.held() })"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimTakesWhatTheKernelSaysIsHeld]
+
+  - id: proxy-trim-by-what-they-move-alone
+    rule: proxy
+    why: "Light connections that move little, opened faster than a pass closes them, go before those that hold the memory: it stays and the downloads of every tenant are reset (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "k.rank = float64(holds) / (moved + trimFloor)"
+        new: "k.rank = 1/(moved+trimFloor) + 0*float64(holds)"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimTakesFirstWhatHoldsTheMostForItsSpeed, TestTrimIsNotShieldedByLightOnesThatKeepComing]
+
+  - id: proxy-trim-by-what-they-hold-alone
+    rule: proxy
+    why: "A fast download with much on its way is reset before a reader that stands still (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "k.rank = float64(holds) / (moved + trimFloor)"
+        new: "k.rank = float64(holds) + 0*moved"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimTakesFirstWhatHoldsTheMostForItsSpeed]
+
+  - id: proxy-trim-no-floor-in-the-order
+    rule: proxy
+    why: "A connection that moved nothing and holds next to nothing is before one that holds much and moves a little (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "k.rank = float64(holds) / (moved + trimFloor)"
+        new: "k.rank = float64(holds) / (moved + 1)"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimTakesFirstWhatHoldsTheMostForItsSpeed]
+
+  - id: proxy-trim-stops-at-a-pass-over-the-unit
+    rule: proxy
+    why: "Connections that fill the unit faster than a pass closes them take it to its MemoryMax (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "n >= unitMax && all < unitExcess"
+        new: "n >= unitMax"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimClosesAsManyAsHoldWhatTheUnitIsOverBy]
+
+  - id: proxy-trim-others-cover-what-the-new-ones-hold
+    rule: proxy
+    why: "A burst of new connections that fill at once resets downloads for memory that the next pass finds in the burst (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "unitExcess -= min(unitExcess, later)"
+        new: "unitExcess -= min(unitExcess, 0*later)"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimLeavesToTheNextPassWhatTheNewOnesHold]
+
+  - id: proxy-trim-past-a-pass-for-nothing
+    rule: proxy
+    why: "Where the candidates do not hold what is over, one pass resets every download on the node (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "&& all < unitExcess {"
+        new: "&& all < 0*unitExcess {"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimClosesAsManyAsHoldWhatTheUnitIsOverBy]
+
+  - id: proxy-trim-past-a-pass-for-the-slots
+    rule: proxy
+    why: "What the slots are over by is taken from what connections hold here, without the bound of a pass (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "if legs >= legMax || legHeld >= slotsExcess {"
+        new: "if legHeld >= slotsExcess {"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimClosesAsManyAsHoldWhatTheUnitIsOverBy]
+
+  - id: proxy-socket-memory-without-the-receive-queue
+    rule: proxy
+    why: "What is received and not read is left out of a socket's memory: what a client holds behind a hole counts as nothing (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/sys_linux.go
+        old: "int(v[skMemInfoRmemAlloc]) + int(v[skMemInfoWmemQueued])"
+        new: "int(v[skMemInfoWmemQueued])"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTheTrimEndsWhatIsHeldBehindAHole]
+    linux: true
+
+  - id: proxy-trim-moving-by-their-count-alone
+    rule: proxy
+    why: "A few slow readers of one tenant that hold the memory take a whole pass of healthy downloads of every tenant with them (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "if held >= unitExcess ||"
+        new: "if held >= unitExcess && n >= unitMax ||"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimClosesNoMoreThanHoldWhatIsOver]
+
+  - id: proxy-trim-no-back-off
+    rule: proxy
+    why: "Memory that no connection holds makes every pass reset the downloads of every tenant (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "s.skip, s.mark = s.backoff, slots"
+        new: "s.skip, s.mark = 0, slots"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimLeavesThemWhenClosingFreesNothingOfTheSlots]
+
+  - id: proxy-trim-a-whole-pass-of-moving-at-once
+    rule: proxy
+    why: "500 moving downloads are reset before anyone has seen that it frees memory (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "return trimMax / 10"
+        new: "return trimMax"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimLeavesThemWhenClosingFreesNothingOfTheSlots]
+
+  - id: proxy-trim-never-a-whole-pass-of-moving
+    rule: proxy
+    why: "An overload of slow readers is shed at a tenth of the rate for good (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "if s.full {"
+        new: "if false && s.full {"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimTakesAWholePassWhileClosingMatters]
+
+  - id: proxy-trim-holds-back-for-the-units-own-memory
+    rule: proxy
+    why: "Slow readers that arrive as fast as a tenth of a pass closes keep the unit over its value until the kernel kills it (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "p.trim(trimMax, "
+        new: "p.trim(trimMax/10, "
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimDoesNotHoldBackForTheUnitsOwnMemory]
+
+  - id: proxy-trim-holds-back-while-the-slots-fill
+    rule: proxy
+    why: "A shed of the slots' memory that waits while it is still being filled lets the unit grow to its limit (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "s.full = !dipped && fell || rose; s.full"
+        new: "s.full = !dipped && fell && !rose; s.full"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimTakesAWholePassWhileClosingMatters]
+
+  - id: proxy-trim-closes-with-a-fin
+    rule: proxy
+    why: "What the trim closes stays queued in the kernel, so the memory is not freed (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "resetOnClose(k.c.c)\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimResetsWhatItCloses]
+
+  - id: proxy-trim-blind-to-a-burst-after-a-quiet-window
+    rule: proxy
+    why: "A connection that was quiet for 10 s and has begun to take a page is reset as a stalled reader (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "moved = max(moved, float64(now-cn.prevClient))"
+        new: "moved = max(moved, 0*float64(now-cn.prevClient))"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimDoesNotTakeABurstAfterAQuietWindowForAStall]
+
+  - id: proxy-block-place-freed-with-its-page-queued
+    rule: proxy
+    why: "A client with a small window that never reads leaves a socket with the page in the kernel for every request, under no cap (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "cn.flush(end, 0)\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestABlockPlaceIsKeptWhileItsPageIsQueued]
+
+  - id: proxy-close-with-data-queued-kept
+    rule: proxy
+    why: "A closed socket keeps what its client has not taken for as long as the client takes a segment now and then, under no cap (p4b-proxy 5.5)."
+    linux: true
+    edits:
+      - file: internal/proxy/conn.go
+        old: "if n, ok := sys.Queued(cn.c); ok && n > 0 {"
+        new: "if n, ok := sys.Queued(cn.c); ok && n < 0 {"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestACloseWithDataQueuedResetsTheSocket]
+
+  - id: proxy-tail-not-waited-for
+    rule: proxy
+    why: "A redirected download whose site is done is given up with part of it still to take (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "cn.flush(time.Time{}, p.o.TailWindow)\n"
+        new: ""
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestARedirectedDownloadKeepsItsPlaceWhileItIsTaken]
+
+  - id: proxy-tail-taken-by-drops
+    rule: proxy
+    why: "A client that takes a segment now and then keeps its place and what is queued for hours (p4b-proxy 5.5)."
+    edits:
+      - file: internal/proxy/conn.go
+        old: "had-n < floor"
+        new: "had-n < -floor"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestARedirectedDownloadKeepsItsPlaceWhileItIsTaken]
+
+  - id: proxy-trim-blind-in-the-pause
+    rule: proxy
+    why: "An overload that grows while the moving ones are left alone is not shed for up to a minute (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "if s.backoff > 0 && slots > s.mark+s.mark/trimClear {"
+        new: "if false && s.backoff > 0 && slots > s.mark+s.mark/trimClear {"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimEndsThePauseWhenTheSlotsRise]
+
+  - id: proxy-trim-holds-back-near-the-memory-max
+    rule: proxy
+    why: "Moving ones are left alone while a slot is near its MemoryMax (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "if slots > 2*slotsMax {"
+        new: "if false && slots > 2*slotsMax {"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimNeverHoldsBackFarOverTheSlotsValue]
+
+  - id: proxy-trim-forgets-at-one-dip
+    rule: proxy
+    why: "A figure that hangs about its value resets downloads at every crossing, and the wait never builds up (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "if clearly || s.under >= calmPasses {"
+        new: "if true || clearly {"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTrimRemembersItsBackOffAcrossShortDips]
+
+  - id: xray-stalled-ended-peer-not-in-the-memory
+    rule: xray
+    why: "A site that ends its side and drips keeps what waits in it out of every bound (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "if now.Sub(m.held) >= stalledAge {"
+        new: "if s.state != tcpCloseWait && now.Sub(m.held) >= stalledAge {"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestADrippingSiteIsBoundedByItsMemory]
+
+  - id: xray-stalled-healthy-upload-to-an-ended-peer-ended
+    rule: xray
+    why: "A healthy slow upload to a site that closed its side early is ended because its whole buffer was not taken in 4 s (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "s.peerEnded() && now.Sub(m.since) >= peerEndedAge"
+        new: "s.peerEnded() && now.Sub(m.held) >= peerEndedAge"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestAnUploadThatCarriesToAnEndedPeerIsKept]
+
+  - id: xray-stalled-memory-freed-by-progress
+    rule: xray
+    why: "A site that takes 64 KiB in each age keeps sockets of 2 MiB out of every bound, until a slot is killed for memory (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "if !ok || s.acked > m.heldPoint {"
+        new: "if !ok || s.acked > m.heldPoint || carried-m.carried >= stalledProgress {"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestADrippingSiteIsBoundedByItsMemory]
+
+  - id: xray-stalled-closed-socket-not-counted
+    rule: xray
+    why: "What Xray closes with data unsent is in no bound, and a tenant's site makes it close such sockets at will (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/stalled.go
+        old: "return slot || s.uid == uid"
+        new: "return false && slot"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestASocketThatXrayClosedCountsInTheMemory]
+
+  - id: xray-stalled-closed-states-not-dumped
+    rule: xray
+    why: "The kernel is never asked for the sockets that Xray has closed (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/sockdiag.go
+        old: "closedStates = 1<<tcpFinWait1 | 1<<tcpLastAck | 1<<tcpClosing"
+        new: "closedStates = 0"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestDiagRequestShape]
+
+  - id: xray-stalled-cgroup-not-read
+    rule: xray
+    why: "A closed socket that no count saw while Xray held it is in no bound (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/sockdiag.go
+        old: "s.cgroup = nativeEndian.Uint64(attrs[4:])"
+        new: "_ = attrs"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestTheCgroupOfASocketIsRead]
+
+  - id: nft-guard-line-hides-the-cause
+    rule: proxy
+    why: "The journal says that the table is not as wanted and drops why nft refused it (p4-nodes 7.3)."
+    edits:
+      - file: internal/agent/nftpart.go
+        old: "Subject: \"guard\", "
+        new: ""
+    must_fail:
+      - pkg: ./internal/agent
+        tests: [TestTheGuardsLineDoesNotHideTheCause]
+
+  - id: proxy-look-only-while-over
+    rule: proxy
+    why: "The first pass over the limit has no figure for any new connection and sheds healthy ones first (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/mem.go
+        old: "p.look(time.Now())"
+        new: ""
+      - file: internal/proxy/mem.go
+        old: "var unitExcess, slotsExcess uint64\n"
+        new: "p.look(time.Now())\n\tvar unitExcess, slotsExcess uint64\n"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTheFirstPassOverTheLimitAlreadyKnowsWhoStandsStill]
+
+  - id: proxy-link-said-at-the-first-failed-dial
+    rule: proxy
+    why: "Nearly every boot writes that the link to dns could not be opened, a fault that is none (p4b-proxy 5.1)."
+    edits:
+      - file: internal/proxy/proxy.go
+        old: "time.Since(failing) >= p.o.LinkLogAfter && "
+        new: ""
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAShortWaitForDNSIsNotLogged]
+
+  - id: proxy-link-wait-adds-up-over-open-links
+    rule: proxy
+    why: "A link that is open between short waits is logged as one long outage (p4b-proxy 5.1)."
+    edits:
+      - file: internal/proxy/proxy.go
+        old: "failing = time.Time{}\n"
+        new: "\n"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAShortWaitForDNSIsNotLogged]
+
+  - id: xray-one-unread-look-is-told
+    rule: xray
+    why: "An ordinary stop of the agent kills systemctl show and the journal says the active slot could not be read (p4b-proxy 7.5)."
+    edits:
+      - file: internal/xray/apply.go
+        old: "if m.unreadLooks == 2 {"
+        new: "if m.unreadLooks == 1 {"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestAStopOfTheAgentIsNotAnUnreadSlot]
+
+  - id: xray-unread-after-the-stop-counted
+    rule: xray
+    why: "Looks that the stop of the agent ended are told as a service manager that does not answer (p4b-proxy 7.5)."
+    edits:
+      - file: internal/xray/apply.go
+        old: "case ctx.Err() == nil:\n\t\tm.unreadLooks++"
+        new: "default:\n\t\tm.unreadLooks++"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestAStopOfTheAgentIsNotAnUnreadSlot]
+
+  - id: proxy-nft-heal-unsaid
+    rule: proxy
+    why: "nft_failed is the last word of the journal about a table that has healed (p4b-proxy 5.5)."
+    edits:
+      - file: internal/agent/nftpart.go
+        old: "p.owed.Store(!failed)"
+        new: "p.owed.Store(false)"
+    must_fail:
+      - pkg: ./internal/agent
+        tests: [TestNftHealIsSaidInTheJournal]
+
+  - id: proxy-nft-held-clear-forgotten
+    rule: proxy
+    why: "A clear that the one-a-minute bound holds back is never written (p4b-proxy 5.5)."
+    edits:
+      - file: internal/agent/nftpart.go
+        old: "if p.owed.Load() && "
+        new: "if p.owed.Swap(false) && "
+    must_fail:
+      - pkg: ./internal/agent
+        tests: [TestNftHealIsSaidInTheJournal]
+
+  - id: proxy-nft-heal-failure-not-said
+    rule: proxy
+    why: "A table that the timer cannot put back stops the slots with no line in the journal, and its heal then writes a clear for nothing (p4b-proxy 5.5)."
+    edits:
+      - file: internal/agent/nftpart.go
+        old: "if failed && p.al != nil {"
+        new: "if false && failed && p.al != nil {"
+    must_fail:
+      - pkg: ./internal/agent
+        tests: [TestNftHealIsSaidInTheJournal]
+
+  - id: second-dead-unbound-unnamed
+    rule: N11
+    why: "The bound of one line a minute counts the code alone, and the second of two dead Unbounds is never named (p4-nodes 7.3)."
+    edits:
+      - file: internal/agent/alert/alert.go
+        old: 'return a.Code + "/" + a.Subject'
+        new: 'return a.Code'
+    must_fail:
+      - pkg: ./internal/agent/alert
+        tests: [TestLogCountsASubjectWithItsCode]
+
+  - id: xray-wireguard-tunnel-takes-ipv6
+    rule: xray
+    why: "The exit asks AAAA inside its tunnel and dials IPv6 first, which costs 2 s or the whole connection where the peer carries none (p4b-proxy 7.4)."
+    edits:
+      - file: internal/xray/render.go
+        old: "ipv4Tunnel(o)\n"
+        new: "_ = ipv4Tunnel\n"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestAWireGuardTunnelIsKeptToIPv4]
+
+  # --- the last points of the proxy path (lane PROXYEND) ---
+  - id: link-a-late-linkdown-undoes-a-newer-linkup
+    rule: grants
+    why: "The end of an old link lands after the new proxy's LinkUp, and dns takes a working proxy for away (p4b-proxy 5.1)."
+    edits:
+      - file: internal/link/link.go
+        old: "s.gate.Lock()\n\t\tdefer s.gate.Unlock()\n\t\ts.mu.Lock()\n\t\tlast := s.cur == ss"
+        new: "s.mu.Lock()\n\t\tlast := s.cur == ss"
+    must_fail:
+      - pkg: ./internal/link
+        tests: [TestALateLinkDownCannotUndoANewerLinkUp]
+
+  - id: proxy-first-failed-bind-says-nothing
+    rule: proxy
+    why: "dns holds Redirects on the address of a proxy that cannot listen until the grace runs out (p4b-proxy 4.4)."
+    edits:
+      - file: internal/proxy/proxy.go
+        old: "first := !p.bindDown.Swap(true); first || was {"
+        new: "first := !p.bindDown.Swap(true); (first && false) || was {"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestABindRetrySendsStateOnlyWhenListeningChanges]
+
+  - id: proxyaway-a-failed-first-bind-keeps-the-grace
+    rule: grants
+    why: "The mark of a failed bind is not read, so the grace ends by time only (p4b-proxy 4.4)."
+    edits:
+      - file: internal/dns/proxyaway.go
+        old: "case !listening && (was || cannot):"
+        new: "case !listening && was && (cannot || was):"
+    must_fail:
+      - pkg: ./internal/dns
+        tests: [TestAFirstBindThatFailsEndsTheGrace]
+
+  - id: alert-clear-for-an-alert-never-raised
+    rule: N11
+    why: "The journal says a condition is over that was never said to hold."
+    edits:
+      - file: internal/agent/alert/alert.go
+        old: "if !l.open[code] {\n\t\treturn true"
+        new: "if false {\n\t\treturn true"
+    must_fail:
+      - pkg: ./internal/agent/alert
+        tests: [TestLogWritesNoClearForAnAlertNeverRaised]
+
+  - id: proxy-client-probed-every-15s
+    rule: proxy
+    why: "A healthy idle connection is reset when three of Go's probes in a row are lost in a burst (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/run.go
+        old: "lc.KeepAliveConfig = net.KeepAliveConfig{Enable: true, Idle: 15 * time.Second, Interval: 5 * time.Second}\n"
+        new: "\n"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestAnAcceptedConnectionIsProbedEveryFiveSeconds]
+    linux: true
+
+  - id: proxy-socket-memory-without-the-send-queue
+    rule: proxy
+    why: "The send queue is left out of a socket's memory: what an upload or a slow reader holds counts as nothing (p4b-proxy 5.4)."
+    edits:
+      - file: internal/proxy/sys_linux.go
+        old: "int(v[skMemInfoRmemAlloc]) + int(v[skMemInfoWmemQueued])"
+        new: "int(v[skMemInfoRmemAlloc])"
+    must_fail:
+      - pkg: ./internal/proxy
+        tests: [TestTheLegsSendQueueAndMemoryAreRead]
+    linux: true

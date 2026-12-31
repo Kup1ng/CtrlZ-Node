@@ -67,7 +67,7 @@ func (s *Supervisor) restartIfStale(ctx context.Context, k Kind) {
 		err = s.guard(k)
 	}
 	if err != nil {
-		s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundRefused, Detail: k.String() + ": not restarted onto replaced files, a start check fails"})
+		s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundRefused, Subject: k.String(), Detail: k.String() + ": not restarted onto replaced files, a start check fails"})
 		// No lastStale here: a check that failed (unbound -V that cannot load while a
 		// library is half replaced) must be made again on the next pass, not wait ten
 		// minutes with the old process answering (p4n-MC-r3-3).
@@ -76,7 +76,7 @@ func (s *Supervisor) restartIfStale(ctx context.Context, k Kind) {
 	s.mu.Lock()
 	s.lastStale[k] = now
 	s.mu.Unlock()
-	s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundStale, Detail: k.String()})
+	s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundStale, Subject: k.String(), Detail: k.String()})
 	if _, err := s.cfg.Runner.Run(ctx, nil, "systemctl", "restart", s.unit(k)); err == nil {
 		s.setRan(k, v)
 	}

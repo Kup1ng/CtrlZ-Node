@@ -24,14 +24,22 @@ import (
 )
 
 // Sys is what the proxy asks of the kernel. The real one is Linux's (TCP_INFO,
-// SIOCINQ, memory.stat); tests give their own, so the choice of whom to close
+// SIOCOUTQ, SO_MEMINFO, memory.stat); tests give their own, so the choice of whom to close
 // runs on every platform.
 type Sys interface {
 	// Moved is the bytes a TCP socket has carried in both directions (tcpi_bytes_acked
 	// and tcpi_bytes_received), and false when the connection is not a TCP one.
 	Moved(c net.Conn) (uint64, bool)
-	// Waiting is the bytes that wait in the socket's receive queue (SIOCINQ).
-	Waiting(c net.Conn) (int, bool)
+	// Queued is the bytes of a TCP socket's send queue that its peer has not acknowledged
+	// (SIOCOUTQ), and false when that cannot be read.
+	Queued(c net.Conn) (int, bool)
+	// Held is the kernel's memory of a TCP socket's receive and send queues (SO_MEMINFO),
+	// as the unit's socket figure counts it, and false when that cannot be read.
+	Held(c net.Conn) (int, bool)
+	// Gone says that the kernel has closed a TCP socket: a reset came, or it gave the peer
+	// up (TCP_USER_TIMEOUT). A half close by either side alone is not this. False where
+	// that cannot be read.
+	Gone(c net.Conn) bool
 	// SockMem is the `sock` line of a memory.stat file.
 	SockMem(path string) (uint64, error)
 }
@@ -59,10 +67,31 @@ type Options struct {
 	// LinkLogEvery is the least time between two lines about a link that cannot be
 	// opened, 1 min by default: dns may be away for long, and the retry is every second.
 	LinkLogEvery time.Duration
+	// LinkLogAfter is how long the dials must have failed before the first line, 5 s by
+	// default: at nearly every boot the proxy dials before dns listens, which is no fault.
+	LinkLogAfter time.Duration
 	// Sweep is the pass of the memory check, 1 s by default.
 	Sweep time.Duration
 	// BindRetry is the wait before a failed bind is tried again, 5 s by default.
 	BindRetry time.Duration
+	// ClientGone is the silence after a client's end that ends its kind 1 connection
+	// (p4b-proxy 5.5, "The client ends first"; D31), 2.5 s by default. It has to outlast the
+	// waits that a finished download passes through before its end reaches here, or a half closed
+	// client has that download reset: our Xray's uplinkOnly of 1 s, and before it the same 1 s of
+	// an exit whose server is an Xray that does not close at once (plain, REALITY, Vision).
+	ClientGone time.Duration
+	// AnswerWait is how long what a target had sent has to reach the client once a write to
+	// that target has failed, 2 s by default, and DrainWait how long what the client still
+	// sends is then read and thrown away, so that the close does not reset the answer away,
+	// 1 s by default (p4b-proxy 5.5, "The target ends first").
+	AnswerWait, DrainWait time.Duration
+	// BlockLife is the longest a kind 2 connection keeps its place: the 30 s ctrlz-block
+	// gives it (10.2) and AnswerWait for the last of its answer to leave, by default.
+	BlockLife time.Duration
+	// TailWindow is the time over which a kind 1 client has to take trimFloor for each
+	// 10 s of what is still queued for it once its target is done, 10 s by default
+	// (p4b-proxy 5.5, "What a client has not taken").
+	TailWindow time.Duration
 }
 
 // The reasons of a refusal, as counted and reported in `state` (5.2 step 7).
@@ -102,6 +131,8 @@ type Proxy struct {
 	rate        *rate
 	looks       *counter
 	loops       *loops
+	// shed is the sweeper's alone (mem.go).
+	shed trimState
 
 	mu    sync.Mutex
 	conns map[uint64]*conn
@@ -124,6 +155,8 @@ type Proxy struct {
 	lns       []net.Listener
 	lnIP      string
 	listening atomic.Bool
+	// bindDown is that the last try to bind failed; state says it (sock.ReasonBindDown).
+	bindDown  atomic.Bool
 	stateWake chan struct{}
 }
 
@@ -136,11 +169,29 @@ func New(o Options) *Proxy {
 	if o.LinkLogEvery == 0 {
 		o.LinkLogEvery = time.Minute
 	}
+	if o.LinkLogAfter == 0 {
+		o.LinkLogAfter = 5 * time.Second
+	}
 	if o.Sweep == 0 {
 		o.Sweep = time.Second
 	}
 	if o.BindRetry == 0 {
 		o.BindRetry = 5 * time.Second
+	}
+	if o.ClientGone == 0 {
+		o.ClientGone = 2500 * time.Millisecond
+	}
+	if o.AnswerWait == 0 {
+		o.AnswerWait = 2 * time.Second
+	}
+	if o.DrainWait == 0 {
+		o.DrainWait = time.Second
+	}
+	if o.BlockLife == 0 {
+		o.BlockLife = sock.BlockConnTimeout + o.AnswerWait
+	}
+	if o.TailWindow == 0 {
+		o.TailWindow = sampleEvery
 	}
 	if o.Logf == nil {
 		o.Logf = func(string, ...any) {}
@@ -170,15 +221,21 @@ func (p *Proxy) Run(ctx context.Context) error {
 	// said is when a failure was last logged; it outlives a short success, so a link
 	// that comes and goes does not log more often either.
 	var said time.Time
+	// failing is when the present run of failed dials began, zero when the last one worked.
+	var failing time.Time
 	told := false // a failure was logged and the link has not opened since
 	for ctx.Err() == nil {
 		c, err := p.o.DialLink(ctx)
 		if err != nil {
-			if said.IsZero() || time.Since(said) >= p.o.LinkLogEvery {
+			if failing.IsZero() {
+				failing = time.Now()
+			}
+			if time.Since(failing) >= p.o.LinkLogAfter && (said.IsZero() || time.Since(said) >= p.o.LinkLogEvery) {
 				p.o.Logf("proxy: the link to dns could not be opened")
 				said, told = time.Now(), true
 			}
 		} else {
+			failing = time.Time{}
 			if told {
 				p.o.Logf("proxy: the link to dns is open again")
 				told = false
@@ -380,6 +437,7 @@ func (p *Proxy) ensureListening() {
 	// When the config goes back to that address its listeners are still ours, and binding
 	// it again would fail with EADDRINUSE for good, so take them back instead.
 	if len(p.lns) > 0 && p.lnIP == cfg.BindIP {
+		p.bindDown.Store(false)
 		if !p.listening.Swap(true) {
 			p.wakeState()
 		}
@@ -402,7 +460,11 @@ func (p *Proxy) ensureListening() {
 				_ = o.Close()
 			}
 			p.count(rListen)
-			if len(p.lns) > 0 && p.listening.Swap(false) {
+			was := len(p.lns) > 0 && p.listening.Swap(false)
+			// The first failure is told at once, also where nothing listened before:
+			// without it dns would hold Redirects for a proxy that cannot listen until
+			// its grace ran out (p4b-proxy 4.4). Later retries say nothing.
+			if first := !p.bindDown.Swap(true); first || was {
 				p.wakeState()
 			}
 			return
@@ -415,6 +477,7 @@ func (p *Proxy) ensureListening() {
 	for _, o := range old {
 		_ = o.Close()
 	}
+	p.bindDown.Store(false)
 	p.listening.Store(true)
 	p.wakeState()
 }
@@ -430,6 +493,8 @@ func (p *Proxy) closeListenersLocked() {
 		_ = ln.Close()
 	}
 	p.lns, p.lnIP = nil, ""
+	// The next link starts with no try made.
+	p.bindDown.Store(false)
 	if p.listening.Swap(false) {
 		p.wakeState()
 	}
@@ -497,6 +562,9 @@ func (p *Proxy) stateMsg() *sock.LinkState {
 		if n := p.refused[i].Load(); n > 0 {
 			st.Refused = append(st.Refused, sock.Refusal{Reason: reasonNames[i], Count: n})
 		}
+	}
+	if p.bindDown.Load() {
+		st.Refused = append(st.Refused, sock.Refusal{Reason: sock.ReasonBindDown, Count: 1})
 	}
 	return st
 }

@@ -2,6 +2,7 @@ package xray
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -80,6 +81,52 @@ func TestAWireGuardExitAsksTheBuiltInResolver(t *testing.T) {
 	} {
 		for where, o := range renderedOutbounds(t, []byte(frag)) {
 			forcesIPv4(t, name+", "+where, o["streamSettings"])
+		}
+	}
+}
+
+// A wireguard outbound with an IPv6 address inside its tunnel asks AAAA and dials IPv6 first, past
+// domainStrategy and the dns section, so the node takes those addresses out (7.4). The release's
+// default for a missing list holds one too.
+//
+// Mutations: the list left as pasted; a list of IPv6 alone emptied; a missing list left to the
+// release's default; an IPv4-mapped entry counted as IPv4.
+func TestAWireGuardTunnelIsKeptToIPv4(t *testing.T) {
+	peers := `"noKernelTun":true,"peers":[{"publicKey":"` + key32() + `","endpoint":"203.0.113.9:51820",` +
+		`"allowedIPs":["0.0.0.0/0","::/0"]}]`
+	for name, c := range map[string]struct {
+		address string // the member as the fragment holds it, with its comma
+		want    []string
+	}{
+		"both families":  {`"address":["10.0.0.2/32","fd00::2/128"],`, []string{"10.0.0.2/32"}},
+		"IPv6 first":     {`"address":["fd00::2","fd00::3/128","10.0.0.2"],`, []string{"10.0.0.2"}},
+		"a mapped entry": {`"address":["::ffff:10.0.0.3","10.0.0.2/32"],`, []string{"10.0.0.2/32"}},
+		"IPv4 alone":     {`"address":["10.0.0.2/32","10.0.0.3"],`, []string{"10.0.0.2/32", "10.0.0.3"}},
+		"IPv6 alone":     {`"address":["fd00::2/128"],`, []string{"fd00::2/128"}},
+		"not an address": {`"address":["10.0.0.2/32","nonsense","fd00::2"],`, []string{"10.0.0.2/32", "nonsense"}},
+		"no address":     {``, []string{"10.0.0.1"}},
+		"a null address": {`"address":null,`, []string{"10.0.0.1"}},
+		"another casing": {`"Address":["10.0.0.2/32","fd00::2/128"],`, []string{"10.0.0.2/32"}},
+		// Xray takes it as a tunnel with no address, not as a missing list: left as pasted.
+		"an empty list": {`"address":[],`, []string{}},
+	} {
+		frag := `{"outbounds":[{"protocol":"wireguard","settings":{"secretKey":"` + key32() + `",` + c.address + peers + `}}]}`
+		for where, o := range renderedOutbounds(t, []byte(frag)) {
+			st, _ := o["settings"].(map[string]any)
+			got := []string{}
+			for k, v := range st {
+				if !strings.EqualFold(k, "address") {
+					continue
+				}
+				list, _ := v.([]any)
+				for _, e := range list {
+					s, _ := e.(string)
+					got = append(got, s)
+				}
+			}
+			if !slices.Equal(got, c.want) {
+				t.Errorf("%s, %s: address %q, want %q", name, where, got, c.want)
+			}
 		}
 	}
 }

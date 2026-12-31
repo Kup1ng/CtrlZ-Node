@@ -204,10 +204,13 @@ func Syncookies(files sysx.Files) []Finding {
 }
 
 // ProxySysctl is the table of p4b-proxy 5.5 (D31): the keys the install sets for the
-// proxy role, with the value each must have. nf_conntrack_max and the port range have
-// checks of their own (EnsureConntrack, unbound.CheckRanges). The agent cannot write
-// /proc/sys, so a key that differs is an alert and an operator's fix.
+// proxy role, with the value each must have. The input queue of a processor is the one
+// every loopback packet of the node waits in, Unbound's as well as the proxy's.
+// nf_conntrack_max and the port range have checks of their own (EnsureConntrack,
+// unbound.CheckRanges). The agent cannot write /proc/sys, so a key that differs is an
+// alert and an operator's fix.
 var ProxySysctl = [][2]string{
+	{"net.core.netdev_max_backlog", "16384"},
 	{"net.ipv4.tcp_tw_reuse", "1"},
 	{"net.ipv4.tcp_rmem", "4096 131072 2097152"},
 	{"net.ipv4.tcp_wmem", "4096 16384 2097152"},

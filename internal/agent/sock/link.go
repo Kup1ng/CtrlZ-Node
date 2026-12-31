@@ -54,6 +54,12 @@ const (
 	maxStartMS = 24 * 60 * 60 * 1000
 )
 
+// ReasonBindDown is the entry of LinkState.Refused that is there, with a count of 1,
+// while the last try of the proxy to bind its listeners failed. It is a condition and
+// not a count of refusals: it lets dns tell a proxy that cannot listen from one that
+// has not been told where to yet, which both report Listening false.
+const ReasonBindDown = "bind_down"
+
 // LinkMsg is one frame of proxy.sock. Exactly the field of its Type is set.
 type LinkMsg struct {
 	Type string `json:"t"`

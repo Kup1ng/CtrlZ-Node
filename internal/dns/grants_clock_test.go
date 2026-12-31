@@ -138,8 +138,7 @@ func TestGrantsWithSteadyLeftNilIgnoreTheHubClock(t *testing.T) {
 	h.SetZoneState(&ZoneState{Table: w.img.Zone()})
 	w.h = h
 	g := h.Grants()
-	g.linkUp.Store(true)
-	g.listening.Store(true)
+	proxyUp(g)
 	g.OnLocations(locs(true, "127.0.0.20:20001"))
 
 	// Two tenants, each with a Grant of its own, and the 30 s window full.

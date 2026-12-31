@@ -26,6 +26,9 @@
 # installs a throwaway ctrlz-unbound.service under /run, restarts it from outside the supervisor
 # and expects the supervisor to see the new main process. It refuses a host that has that unit.
 #
+# TestResendLab asks a real Unbound the query the node's udp client sends a second time: once
+# with the first datagram lost, once with both reaching it together.
+#
 # A skip is a failure: the verdict is read from the test's own output, so a test that skipped,
 # or never ran, cannot read as green.
 set -eu
@@ -86,7 +89,7 @@ as_root systemctl daemon-reload
 as_root systemctl start "$unit"
 
 status=0
-go test -tags=unboundlab -run '^(TestInjectionLab|TestRestartSeenLab|TestHealthProbeLab|TestUnitsOnRealSystemdLab|TestHostFilterRealNftLab)$' -count=1 -v -timeout 10m ./internal/agent/unbound ./internal/pkgcheck ./internal/agent/hostcheck >"$out" 2>&1 || status=$?
+go test -tags=unboundlab -run '^(TestInjectionLab|TestRestartSeenLab|TestHealthProbeLab|TestUnitsOnRealSystemdLab|TestHostFilterRealNftLab|TestResendLab)$' -count=1 -v -timeout 10m ./internal/agent/unbound ./internal/pkgcheck ./internal/agent/hostcheck >"$out" 2>&1 || status=$?
 cat "$out"
 [ "$status" = 0 ] || { echo "unbound-lab: a test failed" >&2; exit 1; }
 if grep -q -e '--- SKIP' -e 'no tests to run' "$out"; then
@@ -95,6 +98,7 @@ if grep -q -e '--- SKIP' -e 'no tests to run' "$out"; then
 fi
 for t in TestInjectionLab TestInjectionLab/identified TestInjectionLab/free TestInjectionLab/control_without_private-address \
   TestRestartSeenLab TestUnitsOnRealSystemdLab TestHostFilterRealNftLab \
+  TestResendLab TestResendLab/lost TestResendLab/twice \
   TestHealthProbeLab TestHealthProbeLab/no_root_zone TestHealthProbeLab/isolated_root_zone TestHealthProbeLab/wrong_trust_anchor \
   TestHealthProbeLab/fresh_root_zone TestHealthProbeLab/fresh_root_zone_with_a_wrong_digest \
   TestHealthProbeLab/control_without_the_built-in_zone; do

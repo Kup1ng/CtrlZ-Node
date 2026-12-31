@@ -153,7 +153,7 @@ func TestSweepIdleAndMemory(t *testing.T) {
 	cfg.IdleS = 1
 	cfg.MemUnit = 100
 	r := newRig(t, func(o *Options) { o.MemUnit = "unit"; o.Sweep = time.Hour })
-	r.Sys.moved, r.Sys.waiting, r.Sys.mem = map[net.Conn]uint64{}, map[net.Conn]int{}, map[string]uint64{}
+	r.Sys.moved, r.Sys.held, r.Sys.mem = map[net.Conn]uint64{}, map[net.Conn]int{}, map[string]uint64{}
 	r.handshake(cfg)
 	s := newSocks(t, answerThenEcho)
 	var cs []net.Conn
@@ -197,23 +197,24 @@ func TestSweepIdleAndMemory(t *testing.T) {
 	conns = r.p.snapshot()
 	for i, cn := range conns {
 		cn.sampMu.Lock()
-		cn.delta = uint64(10 * (i + 1))
+		// A figure of a whole window, as after two sample passes.
+		cn.delta, cn.windowed = uint64(10*(i+1)), true
 		cn.sampMu.Unlock()
-		r.Sys.waiting[cn.c] = 1
+		r.Sys.held[cn.c] = trimHolds
 	}
-	// One of them has nothing waiting, so it is not a candidate.
-	r.Sys.waiting[conns[0].c] = 0
+	// One of them holds nothing, so it is not a candidate.
+	delete(r.Sys.held, conns[0].c)
 	r.Sys.mem["unit"] = 50 // under the value: nothing happens
 	r.p.memCheck()
 	if r.p.Open() != 3 {
 		t.Fatal("trimmed while under")
 	}
-	r.Sys.mem["unit"] = 500
+	r.Sys.mem["unit"] = 1 << 30 // more than they hold: all that hold anything go
 	r.p.memCheck()
 	if r.p.Open() != 1 || r.p.refused[rMem].Load() != 2 {
 		t.Fatalf("open %d, trimmed %d", r.p.Open(), r.p.refused[rMem].Load())
 	}
 	if !conns[0].held() {
-		t.Fatal("the connection with nothing waiting was closed")
+		t.Fatal("the connection that holds nothing was closed")
 	}
 }

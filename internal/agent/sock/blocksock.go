@@ -2,6 +2,7 @@ package sock
 
 import (
 	"errors"
+	"time"
 )
 
 // The two sockets of ctrlz-block (p4b-proxy 2.1, 10.2).
@@ -13,6 +14,10 @@ import (
 // able to reach the agent, and the block process must not hold anything that signs
 // for a name (10). serve.sock carries a connection and nothing the agent decides;
 // the agent socket carries keys and pages and nothing a client sends.
+
+// BlockConnTimeout is the whole life ctrlz-block gives a connection of serve.sock (p4b-proxy
+// 10.2). proxy ends the place of a block connection by it too, so the two read one figure.
+const BlockConnTimeout = 30 * time.Second
 
 // ServeFrame is the one frame the proxy writes on serve.sock before it copies the
 // client's bytes both ways. It names the client source, because a unix socket has

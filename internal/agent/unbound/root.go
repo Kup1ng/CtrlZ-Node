@@ -72,8 +72,8 @@ func (s *Supervisor) ApplyRoot(ctx context.Context, mode RootMode, serial uint32
 		old, rerr := s.cfg.Files.ReadFile(s.confPath(k))
 		if rerr == nil {
 			if verr := Verify(string(old), s.params(k)); verr != nil {
-				s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundRefused, Detail: k.String() + ": pinned setting changed"})
-				s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundUnsupervised, Detail: k.String() + ": running, root zone not applied"})
+				s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundRefused, Subject: k.String(), Detail: k.String() + ": pinned setting changed"})
+				s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundUnsupervised, Subject: k.String(), Detail: k.String() + ": running, root zone not applied"})
 				return fail(fmt.Errorf("unbound: %s: %w", k, verr))
 			}
 		}
@@ -86,7 +86,7 @@ func (s *Supervisor) ApplyRoot(ctx context.Context, mode RootMode, serial uint32
 		}
 		done = append(done, saved{k: k, old: old, had: rerr == nil})
 		if _, err := s.cfg.Runner.Run(ctx, nil, s.cfg.Control, "-c", s.confPath(k), "reload_keep_cache"); err != nil {
-			s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundReloadFail, Detail: k.String()})
+			s.cfg.Alert.Alert(alert.Alert{Code: alert.UnboundReloadFail, Subject: k.String(), Detail: k.String()})
 			return fail(fmt.Errorf("unbound: reload %s: %w", k, err))
 		}
 	}

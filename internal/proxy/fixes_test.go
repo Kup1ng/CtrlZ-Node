@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -59,9 +60,12 @@ func TestFramesReadOnThroughASilence(t *testing.T) {
 	}
 }
 
-// The retry of a failed bind sends no `state` of its own: the frame goes out when
-// `listening` changes, and every 10 s (p4b-proxy 2.1).
-// Mutations: `state` after every retry; no `state` after the retry that binds.
+// The first bind that fails is said at once, with sock.ReasonBindDown, so dns does not
+// hold Redirects for a proxy that cannot listen (p4b-proxy 4.4). The retries after it
+// send no `state` of their own: the next frame goes out when `listening` changes, and
+// every 10 s (2.1).
+// Mutations: no `state` after the first failed bind; the mark is missing from it, or
+// stays after the bind; `state` after every retry; no `state` after the retry that binds.
 func TestABindRetrySendsStateOnlyWhenListeningChanges(t *testing.T) {
 	var free atomic.Bool
 	var tries atomic.Int64
@@ -81,6 +85,17 @@ func TestABindRetrySendsStateOnlyWhenListeningChanges(t *testing.T) {
 	if err := r.dns.Send(&sock.LinkMsg{Type: sock.TLinkConfig, Config: testConfig()}); err != nil {
 		t.Fatal(err)
 	}
+	marked := func(st *sock.LinkState) bool {
+		return slices.ContainsFunc(st.Refused, func(r sock.Refusal) bool { return r.Reason == sock.ReasonBindDown })
+	}
+	select {
+	case m := <-got:
+		if m.Type != sock.TLinkState || m.State.Listening || !marked(m.State) {
+			t.Fatalf("after the failed bind: %q frame %+v", m.Type, m.State)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("dns was not told that the bind failed")
+	}
 	waitPoll(t, "the bind is tried again and again", func() bool { return tries.Load() >= 10 })
 	select {
 	case m := <-got:
@@ -90,7 +105,7 @@ func TestABindRetrySendsStateOnlyWhenListeningChanges(t *testing.T) {
 	free.Store(true)
 	select {
 	case m := <-got:
-		if m.Type != sock.TLinkState || !m.State.Listening {
+		if m.Type != sock.TLinkState || !m.State.Listening || marked(m.State) {
 			t.Fatalf("after the bind: %q frame %+v", m.Type, m.State)
 		}
 	case <-time.After(3 * time.Second):
@@ -216,7 +231,7 @@ func TestIdleBlockPageConnectionWithANonTCPFarSocketEnds(t *testing.T) {
 	cfg.IdleS = 1
 	var r *rig
 	r = newRig(t, func(o *Options) { o.Sweep = time.Hour })
-	r.Sys.moved, r.Sys.waiting, r.Sys.mem = map[net.Conn]uint64{}, map[net.Conn]int{}, map[string]uint64{}
+	r.Sys.moved, r.Sys.held, r.Sys.mem = map[net.Conn]uint64{}, map[net.Conn]int{}, map[string]uint64{}
 	blk := listenTCP(t)
 	r.serveAddr = blk.Addr().String()
 	go func() {

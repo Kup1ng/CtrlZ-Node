@@ -424,9 +424,7 @@ func (h *Handler) grantStep(ctx context.Context, req *listen.Request, id *ident,
 	case res.Verdict == grant.Refused:
 		return refusedForm(ctx, in, stack, d), nil
 	case res.Alone:
-		e2 := *d.env
-		e2.Self.PeerProxyUsable = false
-		final = sharedpolicy.Decide(ctx, in, stack, &e2, d.look)
+		final = h.redoAlone(ctx, in, stack, d, res.Out.Kind)
 		if d.down {
 			if !redirectsToLocation(&final) {
 				// No address is left: our own proxy does not listen (4.4).

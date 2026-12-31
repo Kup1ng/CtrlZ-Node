@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -119,13 +120,17 @@ func topoEntry(t *testing.T) ([][]byte, *policyv1.ConfigEntry) {
 	return [][]byte{d1, d2}, ent
 }
 
-// drainObserver records only the closes that the listeners report as a drain's, so a
-// client that closes its own connection is not counted.
-func (l *closeLog) drainObserver() listen.Observer {
-	all := l.observer()
+// drainObserver records in l only the closes that the listeners report as a drain's, so a
+// client that closes its own connection is not counted there, and in peer the closes the
+// clients made.
+func (l *closeLog) drainObserver(peer *closeLog) listen.Observer {
+	drains, peers := l.observer(), peer.observer()
 	return listen.Observer{Closed: func(t listen.Transport, r listen.CloseReason) {
-		if r == listen.CloseDrain {
-			all.Closed(t, r)
+		switch r {
+		case listen.CloseDrain:
+			drains.Closed(t, r)
+		case listen.ClosePeer:
+			peers.Closed(t, r)
 		}
 	}}
 }
@@ -279,12 +284,12 @@ func TestT421TheFourNodeTopology(t *testing.T) {
 		t.Fatalf("a node with two peers, zone.Build: %v", err)
 	}
 
-	var closes [4]closeLog
+	var closes, peerCloses [4]closeLog
 	var nodes []*fnode
 	for i := range closes {
 		nodes = append(nodes, upNode(t, i, upOpts{probes: true, entry: topoEntry, adjust: func(c *dnsrole.Config) {
 			c.Drain = &shortDrain
-			c.Observer = closes[i].drainObserver()
+			c.Observer = closes[i].drainObserver(&peerCloses[i])
 		}}))
 	}
 	all := []int{nodeA, nodeB, nodeC, nodeD}
@@ -320,6 +325,10 @@ func TestT421TheFourNodeTopology(t *testing.T) {
 	// The global pair goes from (A, B) to the pair (C, D) that exists already. No node
 	// changes its peer, so the hub runs no F0 and signs nothing (SC 8a.6, vector mem-019):
 	// each node moves the answer as it applies the entry, and no push follows it here.
+	peersBefore := map[listen.Transport]int{}
+	for _, p := range held[nodeA] {
+		peersBefore[p.tr] = len(peerCloses[nodeA].of(p.tr))
+	}
 	switched := map[byte]int{1: nodeC, 2: nodeA, 3: nodeB, 4: nodeC, 5: nodeD, unknownRID: nodeC}
 	t0 := time.Now()
 	for _, f := range nodes {
@@ -361,8 +370,16 @@ func TestT421TheFourNodeTopology(t *testing.T) {
 				}
 				continue
 			}
+			// On QUIC the node refuses the queries that come in the last moments before its
+			// close, about 30 ms here. A client that asks in them opens another connection and
+			// closes the first one itself, so the drain ended it and no close is a drain's.
+			// Nothing else makes these clients close a connection before this check.
+			if p.tr.QUIC() {
+				got = append(got, peerCloses[i].of(p.tr)[peersBefore[p.tr]:]...)
+				slices.SortFunc(got, time.Time.Compare)
+			}
 			if len(got) == 0 {
-				t.Errorf("node A, %s: the held connection was never closed", p.name)
+				t.Errorf("node A, %s: the held connection was never closed; %d redials in %d queries", p.name, p.redials, p.asked)
 				continue
 			}
 			// DrainSince is in whole seconds, so a close may come up to a second before the

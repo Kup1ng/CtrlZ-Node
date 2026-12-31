@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/Kup1ng/CtrlZ-Node/internal/resolve/account"
 )
 
 // The client of the udp upstream kind is our own (Plan.md D66, extended by lane
@@ -21,14 +24,90 @@ import (
 // each exchange; a read buffer of the query's EDNS size; TCP after a truncated
 // reply or a reply to another question; and one more attempt after a network
 // error. It differs in that a datagram with another ID is passed over without
-// being parsed.
+// being parsed, and in that a query with no reply at half of its time is sent
+// once more (see resendBudget), so one lost datagram is not a SERVFAIL.
 
 // headerSize is the length of a DNS message header.
 const headerSize = 12
 
+// A resend costs resendCost exchanges' worth of credit, and resendBurst resends
+// can be saved up, of which one account can have accountBurst. resendAccounts
+// bounds the accounts whose credit in use is remembered.
+const (
+	resendCost     = 5
+	resendBurst    = 10
+	accountBurst   = 2
+	resendAccounts = 1024
+)
+
+// resendBudget bounds the load the resends add. A lost datagram is rare, so a
+// small share of the queries is enough to repair loss; an upstream that is alive
+// but slow to everything would otherwise get every query twice, which is the
+// load it is least able to take. Over time at most one exchange in resendCost is
+// sent again, plus a burst of resendBurst. The zero value is a full budget, so a
+// quiet node's first lost datagram is repaired.
+//
+// One client serves every account of the node, and an account can pick names that
+// never answer. So an account also has a credit of its own, earned by its own
+// exchanges at the same rate, with a burst of accountBurst: past that burst it
+// spends on resends no more than it brings in, and the other accounts keep
+// theirs. A lookup of no account (a health check) is held to the node's alone.
+type resendBudget struct {
+	mu    sync.Mutex
+	spent int                // credit in use; 0 is full
+	of    map[account.ID]int // the same of each account; one not here has all of its own
+}
+
+// earn counts one exchange of the account ctx carries.
+func (b *resendBudget) earn(ctx context.Context) {
+	id, named := account.From(ctx)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.spent = max(b.spent-1, 0)
+	if v, ok := b.of[id]; named && ok {
+		if v > 1 {
+			b.of[id] = v - 1
+		} else {
+			delete(b.of, id)
+		}
+	}
+}
+
+// take pays for one resend of the account ctx carries, or says there is no credit
+// for it.
+func (b *resendBudget) take(ctx context.Context) bool {
+	id, named := account.From(ctx)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.spent+resendCost > resendCost*resendBurst {
+		return false
+	}
+	if named {
+		v, ok := b.of[id]
+		if v+resendCost > resendCost*accountBurst {
+			return false
+		}
+		if !ok && len(b.of) >= resendAccounts {
+			// One that is forgotten has all of its own again, which the node's
+			// credit still bounds.
+			for other := range b.of {
+				delete(b.of, other)
+				break
+			}
+		}
+		if b.of == nil {
+			b.of = map[account.ID]int{}
+		}
+		b.of[id] = v + resendCost
+	}
+	b.spent += resendCost
+	return true
+}
+
 type plainClient struct {
 	addr    string // numeric ip:port, so nothing is ever looked up
 	timeout time.Duration
+	resends resendBudget
 }
 
 // Exchange sends req as it is, its ID included, and returns the reply to that ID.
@@ -44,7 +123,13 @@ func (c *plainClient) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, err
 		size = max(size, int(o.UDPSize()))
 	}
 
-	b, err := again(ctx, func() ([]byte, error) { return c.datagram(ctx, wire, size) })
+	c.resends.earn(ctx)
+	// Half of the time this exchange really has: the timeout, or less when the
+	// caller's share of its deadline ends sooner. Nothing is extended, so a
+	// second upstream is tried no later than without the resend.
+	dl, _ := ctx.Deadline()
+	resendAt := time.Now().Add(time.Until(dl) / 2)
+	b, err := again(ctx, func() ([]byte, error) { return c.datagram(ctx, wire, size, resendAt) })
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +187,14 @@ func (c *plainClient) dial(ctx context.Context, network string) (net.Conn, func(
 // datagram sends the query over UDP and returns the first datagram that carries
 // its ID. Another ID is a late reply to an earlier query, or a forgery: it is not
 // parsed and the read goes on.
-func (c *plainClient) datagram(ctx context.Context, wire []byte, size int) ([]byte, error) {
+//
+// With no such reply at resendAt the same bytes are sent again on the same
+// socket, once for the whole exchange: the second attempt of again starts after
+// resendAt when the first one has resent, and then arms nothing. Same socket, same ID and same source port:
+// a reply to either send is accepted by the checks above and by no looser ones, a
+// forger has no more to guess than before and no more time, and the first
+// acceptable reply ends the read, so a later one finds the socket closed.
+func (c *plainClient) datagram(ctx context.Context, wire []byte, size int, resendAt time.Time) ([]byte, error) {
 	conn, done, err := c.dial(ctx, "udp")
 	if err != nil {
 		return nil, err
@@ -110,6 +202,21 @@ func (c *plainClient) datagram(ctx context.Context, wire []byte, size int) ([]by
 	defer done()
 	if _, err := conn.Write(wire); err != nil {
 		return nil, err
+	}
+	// After the one retry of a network error the time may be past: that attempt
+	// has just been sent, and a send at once would be a duplicate, not a repair.
+	if d := time.Until(resendAt); d > 0 {
+		// A timer and no read deadline: the end of ctx is what sets the socket's
+		// deadline (dial), and a second deadline here could undo it.
+		t := time.AfterFunc(d, func() {
+			if ctx.Err() != nil || !c.resends.take(ctx) {
+				return
+			}
+			// A failed resend must not lose the reply to the first send, so its
+			// error is not acted on: the read goes on to the same deadline.
+			_, _ = conn.Write(wire)
+		})
+		defer t.Stop()
 	}
 	buf := make([]byte, size)
 	for {

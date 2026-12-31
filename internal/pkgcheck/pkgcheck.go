@@ -1032,6 +1032,7 @@ var apparmorChronyPaths = []string{"/etc/ctrlz/chrony/", "/etc/ctrlz/chrony/**"}
 // and nf_conntrack_max, which have their own checks. The agent's host check reads the
 // same list (hostcheck.ProxySysctl); a test ties the two.
 var p4bSysctl = [][2]string{
+	{"net.core.netdev_max_backlog", "16384"},
 	{"net.ipv4.tcp_tw_reuse", "1"},
 	{"net.ipv4.tcp_rmem", "4096 131072 2097152"},
 	{"net.ipv4.tcp_wmem", "4096 16384 2097152"},

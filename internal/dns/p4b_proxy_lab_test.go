@@ -155,8 +155,9 @@ func ended(t *testing.T, c net.Conn, exit *fakeExit, why string) {
 }
 
 // What a Grant that already exists can do when the link is cut or dns restarts: it is
-// never a way past the list. While the link is down the proxy listens on nothing and
-// dns does not answer with its address; a connection that is open stays open through a
+// never a way past the list. While the link is down the proxy listens on nothing; this
+// world has a usable peer, so dns names that one and not its own address (4.4; with no
+// peer it holds its own for a grace, the next test). A connection that is open stays open through a
 // cut and a restart that change nothing, and is ended at the link-up that finds its
 // name on the list; a Grant that was made before the cut or the restart reaches the
 // exit only through the list's verdict, and a restarted dns, whose table is empty,
@@ -186,7 +187,7 @@ func TestAGrantDoesNotOutliveACutLinkOrARestartedDNSPastTheList(t *testing.T) {
 			t.Fatal("dns still believed the proxy listened with the link cut")
 		}
 	}
-	// With no proxy to carry it dns must not hand out its address (4.4).
+	// With a usable peer to name, dns must not hand out the address of a proxy that is not there.
 	for _, a := range aAddrs(w.dot(epP1, name, dns.TypeA).Msg) {
 		if a == selfDNSIP {
 			t.Fatalf("dns answered with the proxy address %s with the link cut", a)
@@ -256,6 +257,38 @@ func TestAGrantDoesNotOutliveACutLinkOrARestartedDNSPastTheList(t *testing.T) {
 	// refusals were the list's.
 	cur.Store(open)
 	ask(t, w, r.g, name)
+	opensTheExit(t, r.addr("443"), exit, name)
+}
+
+// 4.4 through the real proxy, with no usable peer: the link dns loses is one a proxy really
+// held, and the listening that ends the grace is that proxy's own report. The clock of dns is
+// the test's, so that the grace ends when the test says. Mutations it catches: no grace for a
+// lost link (the site's own address while the proxy is away); a grace that does not end; a
+// report of the real proxy that does not bring our address back.
+func TestARedirectStaysOnOurAddressWhileTheRealProxyIsAway(t *testing.T) {
+	const name, address = "pub.example.com", "93.184.216.34"
+	w, g, _ := openWorld(t, map[string][]string{name: {address}})
+	noPeer(w)
+	exit := &fakeExit{}
+	r := newProxyRig(t, w, g, exit)
+	w.setNow(time.Now())
+	ask(t, w, g, name)
+	opensTheExit(t, r.addr("443"), exit, name)
+
+	r.cutLink() // fails when a port still answers
+	for deadline := time.Now().Add(5 * time.Second); g.Listening(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("dns still believed the proxy listened with the link cut")
+		}
+	}
+	held(t, "the proxy is away", w, epP1, name)
+	w.advance(proxyGrace)
+	direct(t, "it stays away", w, epP1, name, address)
+
+	r.restoreLink()
+	r.waitServing()
+	held(t, "it is back", w, epP1, name)
+	ask(t, w, g, name)
 	opensTheExit(t, r.addr("443"), exit, name)
 }
 

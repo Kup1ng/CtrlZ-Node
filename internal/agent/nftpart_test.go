@@ -15,6 +15,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/conf"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/nft"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sysx/fake"
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/unbound"
 )
 
 func nftAgent(t *testing.T, lookup func(...string) ([]uint32, error)) (*Agent, *fake.Runner, *alert.Memory) {
@@ -573,5 +574,150 @@ func TestNftNoPartUnreadableKernelFreshAgentAppliesP4(t *testing.T) {
 	a.nftTable.applyWith(context.Background(), a.cfg, a.al, a.dnsIP(), a.proxyNft())
 	if len(nftScripts(r)) != 1 {
 		t.Error("an unknown read after our own apply reloaded the table")
+	}
+}
+
+// heldJournal is a journal whose one-a-minute bound holds a clear back while held is set.
+type heldJournal struct {
+	alert.Memory
+	held bool
+}
+
+func (j *heldJournal) TryAlert(a alert.Alert) bool { j.Alert(a); return true }
+
+func (j *heldJournal) TryClear(code string) bool {
+	if j.held {
+		return false
+	}
+	j.Clear(code)
+	return true
+}
+
+// The journal says that nft_failed is over when the Heartbeat stops carrying it, once, and a
+// line that the bound holds back is written at a later pass.
+//
+// Mutations: the fault is cleared with no line; the line is written while the fault stands, or
+// at every pass; a held line is forgotten; a new failure leaves the old clear owed; a failure
+// that only the timer sees raises no line.
+func TestNftHealIsSaidInTheJournal(t *testing.T) {
+	refused := true
+	listing := "table"
+	r := &fake.Runner{Reply: func(c fake.Call) ([]byte, error) {
+		if c.Name == "nft" && len(c.Args) == 2 && c.Args[0] == "-f" {
+			if refused {
+				return nil, errors.New("refused")
+			}
+			return nil, nil
+		}
+		return []byte(listing), nil
+	}}
+	j := &heldJournal{}
+	cfg := Config{Runner: r, Alert: j}
+	wireNftGuard(&cfg)
+	part := cfg.Parts[0].(*nftPart)
+	ctx := context.Background()
+	pass := func() {
+		cfg.NftGuard.Heal(ctx)
+		part.sayHealed()
+	}
+	want := func(step string, n int) {
+		t.Helper()
+		if got := j.Cleared(alert.NftFailed); got != n {
+			t.Fatalf("%s: %d clear lines, want %d", step, got, n)
+		}
+	}
+	cfg.NftGuard.Want(nft.Params{DNSIP: netip.MustParseAddr("203.0.114.9"), PanelAddrs: []netip.Addr{netip.MustParseAddr("198.51.100.20")}, FreePortLo: unbound.FreePortLo, FreePortHi: unbound.FreePortHi})
+
+	pass()
+	if !cfg.Faults.Has(hubv1.NodeFault_NODE_FAULT_NFT_FAILED) {
+		t.Fatal("the fault nft_failed is not set")
+	}
+	want("while it fails", 0)
+
+	refused, j.held = false, true
+	pass()
+	if cfg.Faults.Has(hubv1.NodeFault_NODE_FAULT_NFT_FAILED) {
+		t.Fatal("the fault stays after the table is back")
+	}
+	want("held back", 0)
+	j.held = false
+	pass()
+	want("the next pass", 1)
+	pass()
+	want("a healthy node", 1)
+
+	// The table is changed and cannot be put back, which only the timer's look sees.
+	raised := j.Count(alert.NftFailed)
+	refused, listing = true, "another table"
+	pass()
+	if !cfg.Faults.Has(hubv1.NodeFault_NODE_FAULT_NFT_FAILED) {
+		t.Fatal("the fault nft_failed is not set")
+	}
+	if got := j.Count(alert.NftFailed); got != raised+1 {
+		t.Fatalf("%d alert lines for a failure that only the timer saw, want 1", got-raised)
+	}
+	refused, listing = false, "table"
+	pass()
+	want("healed again", 2)
+
+	// Healed with the line held, then failed again: nothing is over any more.
+	j.held = true
+	cfg.NftGuard.Reject()
+	if err := cfg.NftGuard.Apply(ctx, nft.Params{DNSIP: netip.MustParseAddr("203.0.114.9"), PanelAddrs: []netip.Addr{netip.MustParseAddr("198.51.100.20")}, FreePortLo: unbound.FreePortLo, FreePortHi: unbound.FreePortHi}); err != nil {
+		t.Fatal(err)
+	}
+	cfg.NftGuard.Reject()
+	j.held = false
+	pass()
+	want("failed again", 2)
+}
+
+// lineBuffer is a journal that a test reads while the writer of alert.Log fills it.
+type lineBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (w *lineBuffer) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.Write(p)
+}
+
+func (w *lineBuffer) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.String()
+}
+
+// The guard says its failure from inside the apply, before the system loop says why nft would
+// not take the table. The journal keeps one line a minute for a code, so the guard's line must
+// not use up that of the cause.
+//
+// Mutation it catches: the guard's line with no subject of its own.
+func TestTheGuardsLineDoesNotHideTheCause(t *testing.T) {
+	r := &fake.Runner{Reply: func(c fake.Call) ([]byte, error) {
+		if c.Name == "nft" && len(c.Args) == 2 && c.Args[0] == "-f" {
+			return nil, errors.New("refused")
+		}
+		return []byte("table"), nil
+	}}
+	w := &lineBuffer{}
+	j := &alert.Log{W: w}
+	cfg := Config{Runner: r, Alert: j}
+	wireNftGuard(&cfg)
+	p := nft.Params{DNSIP: netip.MustParseAddr("203.0.114.9"), PanelAddrs: []netip.Addr{netip.MustParseAddr("198.51.100.20")}, FreePortLo: unbound.FreePortLo, FreePortHi: unbound.FreePortHi}
+	if err := cfg.NftGuard.Apply(context.Background(), p); err == nil {
+		t.Fatal("the apply was not refused")
+	}
+	// What the system loop says next (system.go).
+	j.Alert(alert.Alert{Code: alert.NftFailed, Detail: "nft refused the table"})
+	for end := time.Now().Add(5 * time.Second); !strings.Contains(w.String(), "nft refused the table"); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("the cause is not in the journal:\n%s", w.String())
+		}
+	}
+	if !strings.Contains(w.String(), "not in the kernel as wanted") {
+		t.Fatalf("the guard's own line is missing:\n%s", w.String())
 	}
 }

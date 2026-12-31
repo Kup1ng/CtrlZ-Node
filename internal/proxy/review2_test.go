@@ -169,7 +169,7 @@ func TestNoBindAfterTheLinkWentDown(t *testing.T) {
 // is down, on the limits of the last config (5.1 keeps open connections, 5.4 bounds
 // them). Before the fix the sweeper read the config that the link end clears.
 func TestSweepGoesOnWhileTheLinkIsDown(t *testing.T) {
-	sys := &fakeSys{moved: map[net.Conn]uint64{}, waiting: map[net.Conn]int{}, mem: map[string]uint64{}}
+	sys := &fakeSys{moved: map[net.Conn]uint64{}, held: map[net.Conn]int{}, mem: map[string]uint64{}}
 	p, lk := unitProxy(t, Options{
 		Sys: sys, MemUnit: "unit",
 		Listen: func(string) (net.Listener, error) { return net.Listen("tcp", "127.0.0.1:0") },
@@ -212,10 +212,10 @@ func TestSweepGoesOnWhileTheLinkIsDown(t *testing.T) {
 		t.Error("the idle end did not run with the link down")
 	}
 
-	// Memory: a fresh pair, one with bytes waiting.
+	// Memory: a fresh pair, one that holds memory.
 	cn := mk(3)
 	stalledDelta(cn, 1)
-	sys.waiting[cn.c] = 1
+	sys.held[cn.c] = trimHolds
 	sys.mem["unit"] = 50
 	p.memCheck()
 	if cn.isDead() {
