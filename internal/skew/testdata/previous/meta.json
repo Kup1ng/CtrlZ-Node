@@ -1,0 +1,114 @@
+{
+  "commit": "a7a5d8d24751db72e5555da67f112fba8cf6b9d0",
+  "shared": "1.14.0",
+  "recorded_at": "2026-12-24",
+  "shims": [
+    "internal/agent/boot_test.go: the boot rig's skip on Windows is left out",
+    "internal/agent/sock/server.go: import for the next change",
+    "internal/agent/sock/server.go: a unix socket takes no mode on Windows",
+    "internal/agent/sock/p6_catalog.go: a Windows path is not slash separated",
+    "internal/agent/sock/p6_catalog.go: import for the change above",
+    "internal/store/fsx/fsx.go: Windows cannot rename over a directory link"
+  ],
+  "answers": {
+    "b/allowed.example.com/dot": "NOERROR allowed.example.com. 0 IN A 93.184.216.34",
+    "b/blocked.example.com/doh": "NOERROR blocked.example.com. 0 IN A 0.0.0.0",
+    "b/blocked.example.com/dot": "NOERROR blocked.example.com. 0 IN A 0.0.0.0",
+    "b/blocked.example.com/plain": "NOERROR blocked.example.com. 0 IN A 0.0.0.0",
+    "b/later.example.com/dot": "NOERROR later.example.com. 0 IN A 93.184.216.34",
+    "b/theirs.example.com/doh": "NOERROR theirs.example.com. 0 IN A 93.184.216.34",
+    "b/theirs.example.com/dot": "NOERROR theirs.example.com. 0 IN A 93.184.216.34",
+    "b/theirs.example.com/plain": "NOERROR theirs.example.com. 0 IN A 93.184.216.34",
+    "c/allowed.example.com/dot": "NOERROR allowed.example.com. 0 IN A 93.184.216.34",
+    "c/blocked.example.com/doh": "NOERROR blocked.example.com. 0 IN A 93.184.216.34",
+    "c/blocked.example.com/dot": "NOERROR blocked.example.com. 0 IN A 93.184.216.34",
+    "c/blocked.example.com/plain": "NOERROR blocked.example.com. 0 IN A 93.184.216.34",
+    "c/later.example.com/dot": "NOERROR later.example.com. 0 IN A 93.184.216.34",
+    "c/theirs.example.com/doh": "NOERROR theirs.example.com. 0 IN A 0.0.0.0",
+    "c/theirs.example.com/dot": "NOERROR theirs.example.com. 0 IN A 0.0.0.0",
+    "c/theirs.example.com/plain": "NOERROR theirs.example.com. 0 IN A 0.0.0.0",
+    "d/allowed.example.com/dot": "REFUSED",
+    "d/blocked.example.com/dot": "REFUSED",
+    "d/later.example.com/dot": "REFUSED",
+    "d/theirs.example.com/dot": "REFUSED",
+    "e/allowed.example.com/dot": "REFUSED",
+    "e/blocked.example.com/dot": "REFUSED",
+    "e/later.example.com/dot": "REFUSED",
+    "e/theirs.example.com/dot": "REFUSED"
+  },
+  "node": {
+    "applied_seq": 2,
+    "entry_hash": "350ab1a124f80145369847a2158f1adfc6121521d6101c551ccb8cdd3a505b85",
+    "node_config_version": 2,
+    "catalog_version": 7,
+    "table_version": 100
+  },
+  "structs": {
+    "cmd/ctrlz-node.hubEntry": [
+      "Addr netip.Addr `json:\"addr\"`",
+      "Seen int64 `json:\"seen\"`"
+    ],
+    "internal/xray.drainRec": [
+      "Slot string `json:\"slot\"`",
+      "Version string `json:\"version\"`",
+      "Running []runRec `json:\"running\"`",
+      "Until int64 `json:\"until\"`"
+    ],
+    "internal/xray.goodRec": [
+      "Hash string `json:\"hash\"`",
+      "Frag []byte `json:\"frag\"`",
+      "Location uint32 `json:\"loc\"`",
+      "Priority uint32 `json:\"prio\"`",
+      "Stateful bool `json:\"stateful,omitempty\"`",
+      "Accepted []string `json:\"accepted,omitempty\"`"
+    ],
+    "internal/xray.persisted": [
+      "Slot string `json:\"slot\"`",
+      "Version string `json:\"version\"`",
+      "Running []runRec `json:\"running\"`",
+      "Retired []retiredRec `json:\"retired,omitempty\"`",
+      "Drain *drainRec `json:\"drain,omitempty\"`",
+      "Trial *trialRec `json:\"trial,omitempty\"`",
+      "Crashed map[string]string `json:\"crashed,omitempty\"`",
+      "Gens map[string]int `json:\"gens,omitempty\"`",
+      "Restore map[string]string `json:\"restore,omitempty\"`",
+      "RestoreFailed map[string]string `json:\"restore_failed,omitempty\"`",
+      "RestoreFailedAcc map[string]string `json:\"restore_failed_acc,omitempty\"`",
+      "RestoreStart map[string]bool `json:\"restore_start,omitempty\"`",
+      "BaseSig string `json:\"base_sig,omitempty\"`",
+      "CandidateRun string `json:\"candidate_run,omitempty\"`"
+    ],
+    "internal/xray.retiredRec": [
+      "Rec runRec `json:\"rec\"`",
+      "Until int64 `json:\"until\"`"
+    ],
+    "internal/xray.runRec": [
+      "ID string `json:\"id\"`",
+      "Gen int `json:\"gen\"`",
+      "Port int `json:\"port\"`",
+      "Outs int `json:\"outs\"`",
+      "Hash string `json:\"hash\"`",
+      "Frag []byte `json:\"frag\"`",
+      "Location uint32 `json:\"loc\"`",
+      "Priority uint32 `json:\"prio\"`",
+      "Stateful bool `json:\"stateful,omitempty\"`",
+      "Accepted []string `json:\"acc,omitempty\"`"
+    ],
+    "internal/xray.trialRec": [
+      "Rec runRec `json:\"rec\"`",
+      "Boot string `json:\"boot\"`",
+      "PID int `json:\"pid\"`"
+    ],
+    "internal/xray.wantedFile": [
+      "Configs []wantedRec `json:\"configs\"`"
+    ],
+    "internal/xray.wantedRec": [
+      "ID string `json:\"id\"`",
+      "Location uint32 `json:\"loc\"`",
+      "Tag string `json:\"tag\"`",
+      "Priority uint32 `json:\"prio\"`",
+      "Fragment []byte `json:\"frag\"`",
+      "Accepted []string `json:\"accepted,omitempty\"`"
+    ]
+  }
+}
