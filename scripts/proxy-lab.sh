@@ -46,8 +46,8 @@ attacks)
 # of the list, and stateful, the longest, comes last.
 faults)
   cases="TestFaultFlush:flush TestFaultFlushFail:flushfail TestFaultDNSRestart:dnsrestart TestFaultLiveEdit:liveedit
-    TestFaultSilent:silent TestFaultStall:stall TestFaultWireguard:wireguard TestFaultStateful:stateful
-    TestFaultStateful:router"
+    TestFaultSilent:silent TestFaultStall:stall TestFaultWireguard:wireguard TestFaultBind:bind
+    TestFaultStateful:stateful TestFaultStateful:router"
   ;;
 uids)
   cases="TestUidsDials:dials TestUidsDialsECN:ecn TestUidsDirect:finalrules TestUidsInbounds:inbounds
@@ -68,7 +68,8 @@ limit_of() {
   case $1 in
   TestFaultStateful) echo 20 ;;
   TestLoadConfigs) echo 11 ;;
-  TestFaultStall | TestFaultWireguard) echo 10 ;;
+  # TestFaultBind waits out the judge time and the grace of two moves of an address, about 3 min of it.
+  TestFaultStall | TestFaultWireguard | TestFaultBind) echo 10 ;;
   TestFaultSilent) echo 9 ;;
   TestLoadOne | TestAttackReader1 | TestAttackReaders | TestAttackLogo) echo 8 ;;
   # The fill of TestLoadGrants goes at a stated rate, about two minutes of it (15.7).

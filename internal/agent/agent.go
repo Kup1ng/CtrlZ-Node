@@ -101,6 +101,10 @@ type Config struct {
 	// the file. OSVersion is the string of the host's release, nil reads /etc/os-release.
 	RebootRequired func() bool
 	OSVersion      func() string
+	// PanelDeny are the panel's addresses as the Xray finalRules get them, so that the
+	// chains of nftables refuse the same ones (p4b-proxy 5.5). The nftables lookup of its own
+	// asks another resolver and keeps only the latest answer. Nil where no Xray runs.
+	PanelDeny func() []netip.Addr
 
 	Runner sysx.Runner
 	Files  sysx.Files
@@ -170,8 +174,9 @@ type Config struct {
 	FirstSetWait      time.Duration // how long the first image of a new node waits for its first catalogue set, default 10 minutes
 	HubWatchEvery     time.Duration // how often the agent looks for a lost Control stream, default 5 s
 	// LocalAddrs lists the addresses of the host, to check that a new bind address is on a
-	// local interface (p4b-proxy 9.1). Nil takes every address for local, which is what a
-	// test wants; the boot gives the host's.
+	// local interface (p4b-proxy 9.1) and to hold the host's packet filter against them
+	// (p6-ops 7.5). Nil takes every address for local, which is what a test wants and what
+	// lets the filter check excuse no rule by its destination; the boot gives the host's.
 	LocalAddrs   func() ([]netip.Addr, error)
 	BindEvery    time.Duration // the loop over the bind moves under way, default 5 s
 	BindRetry    time.Duration // the retry of an address that was not local, default 30 s

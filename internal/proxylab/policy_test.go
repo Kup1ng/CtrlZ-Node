@@ -143,11 +143,17 @@ func endpointRecord(ep int, profile []byte) *policyv1.EndpointRecord {
 // the others it only fills the table.
 var labPeer = struct{ dns, proxy, free string }{dns: "11.95.0.1", proxy: "11.95.0.2"}
 
+// labSelf are the addresses agent.conf and the Endpoint Table give the node itself: DNS_IP and
+// PROXY_IP, as an install writes them. The case bind sets spares here before the lab is made, so
+// that a NodeConfig is the only thing that names the addresses it serves on; an empty confProxy
+// leaves agent.conf without its proxy lines.
+var labSelf = struct{ confDNS, confProxy, tableDNS, tableProxy string }{dnsIP, proxyIP, dnsIP, proxyIP}
+
 // pairTable is the node alone in its pair: with no fallback there is no peer, so nothing is
 // forwarded and no answer waits for another node. The second entry only fills the table.
 func pairTable(version uint64) *policyv1.PairTable {
 	pt := storetest.Table(2, version)
-	pt.Nodes[0].DnsIp, pt.Nodes[0].ProxyIp = ip4(dnsIP), ip4(proxyIP)
+	pt.Nodes[0].DnsIp, pt.Nodes[0].ProxyIp = ip4(labSelf.tableDNS), ip4(labSelf.tableProxy)
 	pt.Nodes[1].DnsIp, pt.Nodes[1].ProxyIp = ip4(labPeer.dns), ip4(labPeer.proxy)
 	if labPeer.free != "" {
 		pt.Nodes[1].FreeIp = ip4(labPeer.free)

@@ -19,8 +19,10 @@
 # of ctrlz-dns is the cgroup limit the kernel holds. It installs throwaway units under /run.
 #
 # TestHostFilterRealNftLab (internal/agent/hostcheck) holds the host filter check against a real
-# nft on a ruleset over 1 MiB, inside a network namespace it makes and removes, so no rule of
-# this host is read or changed. It needs the nftables and iproute2 packages.
+# nft on a ruleset over 1 MiB, and on rulesets written by nft and iptables-nft-restore as a
+# host, Docker, ufw and fail2ban write theirs, inside a network namespace it makes and removes,
+# so no rule of this host is read or changed. It needs the nftables, iptables and iproute2
+# packages.
 #
 # The restart test (TestRestartSeenLab) needs a running systemd and the same root or sudo: it
 # installs a throwaway ctrlz-unbound.service under /run, restarts it from outside the supervisor

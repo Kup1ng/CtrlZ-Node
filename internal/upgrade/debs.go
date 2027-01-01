@@ -114,6 +114,8 @@ type DebsEnv struct {
 	Sleep  func(time.Duration)
 	// Now is the clock of the health budget; nil is time.Now.
 	Now func() time.Time
+	// Flush puts one file or one directory on disk; nil is flushPath. A test replaces it.
+	Flush func(path string) error
 	// DpkgBusy says whether an apt or dpkg run holds the package lock; nil is never. DpkgWait is
 	// how long such a run is waited for, 0 the default.
 	DpkgBusy func() (bool, error)
@@ -280,6 +282,11 @@ func (e DebsEnv) DoDebs(ctx context.Context, k DebsKind, v uint64, serving bool)
 	if err := checkDebsLayout(m); err != nil {
 		return err
 	}
+	// A rollback installs a kept set because its name is there, without checking it again, so the
+	// copy is on disk before it takes that name.
+	if err := e.flushTree(fresh); err != nil {
+		return fmt.Errorf("the new copy could not be flushed to disk; nothing was changed: %w", err)
+	}
 	// A run that was killed (the OOM killer, a SIGKILL of this command) lets go of the lock above
 	// while its apt goes on, reading the files of its copy. No copy is replaced or removed while an
 	// apt or dpkg runs.
@@ -295,6 +302,12 @@ func (e DebsEnv) DoDebs(ctx context.Context, k DebsKind, v uint64, serving bool)
 			_ = os.RemoveAll(stage)
 		}
 	}()
+	// The new name, and on a first run the directories above it, before the host changes.
+	for _, dir := range []string{filepath.Dir(stage), e.KeepDir, filepath.Dir(e.KeepDir)} {
+		if err := e.flush(dir); err != nil {
+			return fmt.Errorf("the name of the new copy could not be flushed to disk; nothing was changed: %w", err)
+		}
+	}
 	if k == KindOS {
 		return e.installOS(ctx, v, serving, stage, &keep)
 	}
@@ -430,6 +443,24 @@ func (e DebsEnv) awaitDpkg(ctx context.Context) error {
 		}
 		e.sleep(e.poll())
 	}
+}
+
+func (e DebsEnv) flush(path string) error {
+	if e.Flush != nil {
+		return e.Flush(path)
+	}
+	return flushPath(path)
+}
+
+// flushTree flushes every file and directory of a copy, its root included. The copy is root's own
+// and was just built, so nothing in it is a link.
+func (e DebsEnv) flushTree(root string) error {
+	return filepath.WalkDir(root, func(p string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		return e.flush(p)
+	})
 }
 
 // The two names a copy has beside the numbered ones: the one being built, and the earlier copy of a

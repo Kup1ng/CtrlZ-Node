@@ -29,10 +29,12 @@ import (
 // addresses), so an address that the hub moved is
 // covered there. The manager reads this list at every reconcile, so it never waits for
 // a lookup and reads one small file; a change of the list is a change of the base and
-// rebuilds the idle slot (7.5 step 5).
+// rebuilds the idle slot (7.5 step 5). It gives the agent the panel's part of the list as well
+// (cfg.PanelDeny), so that nftables refuses what finalRules does while a slot drains.
 func xrayNodeAddrs(cfg *agent.Config) func() []netip.Addr {
 	hub := &hubAddrs{ac: cfg.Conf, lookup: lookupHub(identifiedUnbound), alert: cfg.Alert, file: filepath.Join(cfg.Root, hubAddrsFile)}
 	hub.prime()
+	cfg.PanelDeny = hub.get
 	return func() []netip.Addr {
 		var out []netip.Addr
 		add := func(a netip.Addr) {

@@ -1,6 +1,6 @@
 #!/bin/sh
 # The jobs "proxy uids", "proxy load", "proxy attacks" and "proxy faults" of load.yml: the lab of docs/specs/p4b-proxy.md 15.2,
-# 15.4 (G7), 15.6 and 15.7 (T-404, T-057, T-368). scripts/proxy-lab.sh of the repository makes a node of the runner, with the
+# 15.4 (G7), 15.6 and 15.7 (T-404, T-057, T-368); "proxy uids" is a job of ci.yml too. scripts/proxy-lab.sh of the repository makes a node of the runner, with the
 # packaged units and the pinned Xray, and judges one part of the lab. This file fetches that Xray: the same release and pin as
 # xray-lab.sh, xray-check.sh and the Panel's xray-corpus.sh, so a bump of the release changes the four files in one commit.
 #

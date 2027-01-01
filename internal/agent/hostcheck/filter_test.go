@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -22,6 +23,12 @@ func (n *nftJSON) chain(fam, table, name, hook, policy string) *nftJSON {
 		return n
 	}
 	n.items = append(n.items, fmt.Sprintf(`{"chain":{"family":%q,"table":%q,"name":%q,"handle":1,"type":"filter","hook":%q,"prio":0,"policy":%q}}`, fam, table, name, hook, policy))
+	return n
+}
+
+// natChain is a base chain of type nat, as iptables-nft's nat table has them.
+func (n *nftJSON) natChain(fam, table, name, hook string) *nftJSON {
+	n.items = append(n.items, fmt.Sprintf(`{"chain":{"family":%q,"table":%q,"name":%q,"handle":1,"type":"nat","hook":%q,"prio":-100,"policy":"accept"}}`, fam, table, name, hook))
 	return n
 }
 
@@ -50,11 +57,25 @@ const (
 
 func judge(t *testing.T, n *nftJSON) bool {
 	t.Helper()
-	bad, known := JudgeRuleset([]byte(n.String()), "inet", "ctrlz_agent", ProductPorts)
-	if !known {
-		t.Fatalf("the ruleset did not parse: %s", n)
+	return found(t, n) != ""
+}
+
+// testNode is the node of these tests: its two addresses and the loopback net, as the agent
+// reads them off the host, and the hub on its default port.
+func testNode() Node {
+	return Node{Addrs: []netip.Prefix{
+		netip.MustParsePrefix("198.51.100.5/32"), netip.MustParsePrefix("198.51.100.6/32"),
+		netip.MustParsePrefix("127.0.0.0/8"),
+	}, HubPort: 9443}
+}
+
+func found(t *testing.T, n *nftJSON) string {
+	t.Helper()
+	f, err := JudgeRuleset([]byte(n.String()), "inet", "ctrlz_agent", testNode())
+	if err != nil {
+		t.Fatalf("the ruleset did not parse: %v: %s", err, n)
 	}
-	return bad
+	return f
 }
 
 func TestHostFilter(t *testing.T) {
@@ -179,13 +200,17 @@ func TestHostFilter(t *testing.T) {
 	}
 }
 
-// What the check says is one bool: no rule, name or address of the host is in anything it returns,
-// and it never writes. A host rule that drops a source address must not leak the address.
-func TestHostFilterAnswerHoldsNothingOfTheHost(t *testing.T) {
-	n := (&nftJSON{}).chain("ip", "secretfilter", "INPUT", "input", "accept").rule("ip", "secretfilter", "INPUT", saddr, drop)
-	bad, known := JudgeRuleset([]byte(n.String()), "inet", "ctrlz_agent", ProductPorts)
-	if !bad || !known {
-		t.Fatal("not judged")
+// What the check names goes to the journal: the place and the kind of the statement, and no
+// port or address of the rule. Mutations caught: the rule's text or the source address in the
+// line, the chain that holds the rule replaced by its base chain, and an empty name.
+func TestHostFilterNamesThePlaceAndNothingElse(t *testing.T) {
+	n := (&nftJSON{}).
+		chain("ip", "filter", "INPUT", "input", "accept").
+		chain("ip", "filter", "mine", "", "").
+		rule("ip", "filter", "INPUT", `{"jump":{"target":"mine"}}`).
+		rule("ip", "filter", "mine", saddr, drop)
+	if got, want := found(t, n), "table ip filter chain mine at hook input: drop"; got != want {
+		t.Errorf("found %q, want %q", got, want)
 	}
 }
 
@@ -203,9 +228,9 @@ func (f *fakeRun) Run(_ context.Context, _ []byte, name string, args ...string) 
 func TestHostFilterReadsTheRulesetOnce(t *testing.T) {
 	n := (&nftJSON{}).chain("ip", "filter", "INPUT", "input", "drop")
 	r := &fakeRun{out: n.String()}
-	bad, known := HostFilter(context.Background(), r, "inet", "ctrlz_agent")
-	if !bad || !known {
-		t.Errorf("bad=%v known=%v", bad, known)
+	f, err := HostFilter(context.Background(), r, "inet", "ctrlz_agent", Node{})
+	if f == "" || err != nil {
+		t.Errorf("found=%q err=%v", f, err)
 	}
 	if strings.Join(r.args, " ") != "nft -j -t list ruleset" {
 		t.Errorf("ran %q", r.args)
@@ -227,14 +252,14 @@ func TestHostFilterReadsARulesetOverTheCommandCap(t *testing.T) {
 		t.Fatalf("the ruleset of the test is %d bytes, not over the command cap", len(out))
 	}
 	r := &fake.Runner{Reply: func(fake.Call) ([]byte, error) { return out, nil }}
-	if bad, known := HostFilter(context.Background(), r, "inet", "ctrlz_agent"); !bad || !known {
-		t.Errorf("bad=%v known=%v for a %d byte ruleset", bad, known, len(out))
+	if f, err := HostFilter(context.Background(), r, "inet", "ctrlz_agent", Node{}); f == "" || err != nil {
+		t.Errorf("found=%q err=%v for a %d byte ruleset", f, err, len(out))
 	}
 	// Spaces are no part of the JSON: the same ruleset, padded past the bound of this call.
 	long := append(append([]byte(nil), out...), bytes.Repeat([]byte{' '}, maxRuleset)...)
 	r = &fake.Runner{Reply: func(fake.Call) ([]byte, error) { return long, nil }}
-	if bad, known := HostFilter(context.Background(), r, "inet", "ctrlz_agent"); bad || known {
-		t.Errorf("bad=%v known=%v for a ruleset over the bound", bad, known)
+	if f, err := HostFilter(context.Background(), r, "inet", "ctrlz_agent", Node{}); f != "" || err == nil {
+		t.Errorf("found=%q err=%v for a ruleset over the bound", f, err)
 	}
 }
 
@@ -248,8 +273,8 @@ func TestHostFilterUnknownWhenTheKernelCannotBeAsked(t *testing.T) {
 		"an empty answer":    {out: ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if bad, known := HostFilter(context.Background(), r, "inet", "ctrlz_agent"); bad || known {
-				t.Errorf("bad=%v known=%v", bad, known)
+			if f, err := HostFilter(context.Background(), r, "inet", "ctrlz_agent", Node{}); f != "" || err == nil {
+				t.Errorf("found=%q err=%v", f, err)
 			}
 		})
 	}

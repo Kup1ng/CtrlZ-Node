@@ -253,6 +253,26 @@ jobs:
       - name: Xray fault tests against the pinned binary
         run: sh .github/ci/xray-lab.sh
 
+  # One part of the proxy lab on every branch (docs/specs/p4b-proxy.md 15.2 and 15.4, G7; T-057, T-368): the accounts, the
+  # ruleset and the sockets of the packaged node, with the real Xray under the units a node runs. A changed unit, account or
+  # nftables line can open a way past the proxy that no other job sees. The other parts take up to an hour and stay in load.yml.
+  proxy-uids:
+    name: proxy uids
+    if: startsWith(github.ref, 'refs/heads/ci/p4b-b0-x') == false && startsWith(github.ref, 'refs/heads/ci/xray-vuln') == false && startsWith(github.ref, 'refs/heads/ci/load') == false
+    runs-on: ubuntu-24.04
+    # The script bounds the cases at fifteen minutes; the rest is the packages and the build.
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Accounts, ruleset and sockets of the packaged node
+        run: sh .github/ci/proxy-lab.sh uids
+
   # The conformance suite of the DNS transport and upstream libraries (T-552): one half of what a bump needs for the lighter review of D54 (p4-nodes 11.4).
   # No cache, as in the scan job: govulncheck must not be compiled from what another job saved.
   conformance:

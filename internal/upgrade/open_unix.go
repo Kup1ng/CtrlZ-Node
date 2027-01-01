@@ -46,6 +46,10 @@ func openRegular(src *os.Root, rel string) (*os.File, error) {
 	return f, nil
 }
 
+// flushPath puts a file's data, or a directory's entries, on disk. A read-only handle is enough for
+// fsync on Linux, and it is the same call for both.
+func flushPath(path string) error { return syncDir(path) }
+
 // syncDir makes a rename or an unlink in dir durable. Without it a power cut can bring back the old
 // name or lose the new one although the file's own data was synced.
 func syncDir(dir string) error {

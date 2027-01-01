@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/netip"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -13,6 +14,7 @@ import (
 	"github.com/Kup1ng/CtrlZ-Shared/wire"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/Kup1ng/CtrlZ-Node/internal/agent/hostcheck"
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent/sock"
 	"github.com/Kup1ng/CtrlZ-Node/internal/geo"
 )
@@ -47,6 +49,16 @@ type Part interface {
 // manager). Fragments is read at each config, so it may depend on the part's state.
 type FragmentPart interface {
 	Fragments() bool
+}
+
+// PortCaller is implemented by a part that dials servers on ports of the admin's choosing (the
+// Xray manager: the exits), so that the host filter check does not excuse a rule that cuts them
+// (p6-ops 7.5). udp are the ports it dials over UDP alone, both the rest. It is called from
+// another goroutine than the part's and must not block.
+type PortCaller interface {
+	CalledPorts() (both, udp []hostcheck.PortRange)
+	// CalledAddrs are those of its servers that are given as addresses.
+	CalledAddrs() []netip.Addr
 }
 
 // Guard is the nftables guard of 5.5 as the Xray manager sees it: Check reads the

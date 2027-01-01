@@ -54,9 +54,18 @@ type fakeHost struct {
 	// prc, when not empty, is the policy-rc.d the host already has; the output then ends with
 	// whether it is still there.
 	prc string
+	// syncFails is what the stand-in sync fails on: a file's name, or DIR for a directory. The output
+	// then ends with whether the record of the run is still there.
+	syncFails string
 }
 
 var fakeStubs = map[string]string{
+	// sync writes down what it was asked to flush, among what ran, so that its order to apt shows.
+	"sync": `what=${1##*/}
+[ ! -d "$1" ] || what=DIR
+echo "sync $what" >>"$FAKE/ran"
+[ ! -e "$FAKE/sync-fails" ] || [ "$(cat "$FAKE/sync-fails")" != "$what" ] || exit 1
+`,
 	"id":     "echo 0\n",
 	"setsid": "shift\nexec \"$@\"\n",
 	"dpkg": `case $1 in
@@ -227,6 +236,9 @@ func runFake(t *testing.T, sh string, h fakeHost) (code int, commands []string, 
 	if h.aptBroken {
 		write("fake/apt-broken", "")
 	}
+	if h.syncFails != "" {
+		write("fake/sync-fails", h.syncFails)
+	}
 	release := h.release
 	if release == "" {
 		release = "24.04"
@@ -310,6 +322,13 @@ func runFake(t *testing.T, sh string, h fakeHost) (code int, commands []string, 
 			state = "gone"
 		}
 		out += "policy-rc.d " + state + "\n"
+	}
+	if h.mode == "unbound" && h.before != "" {
+		state := "kept"
+		if _, err := os.Stat(filepath.Join(root, "before")); errors.Is(err, os.ErrNotExist) {
+			state = "gone"
+		}
+		out += "record " + state + "\n"
 	}
 	return code, commands, strings.TrimSpace(string(r)), out
 }

@@ -112,6 +112,12 @@ func (a *Agent) proxyNft() *nft.ProxyParams {
 		return nil
 	}
 	deny := a.nodeAddrs()
+	// A change of the Xray base waits for a drain (internal/xray, cutsDrain) on the word
+	// that these chains refuse whatever it adds, so the panel's addresses come from the
+	// base's own source too.
+	if a.cfg.PanelDeny != nil {
+		deny = append(deny, a.cfg.PanelDeny()...)
+	}
 	add := func(b []byte) {
 		if v, ok := addrOf(b); ok {
 			deny = append(deny, v)

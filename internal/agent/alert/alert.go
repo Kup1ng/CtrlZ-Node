@@ -55,6 +55,7 @@ const (
 	SpoolStuck          = "spool_stuck"           // a directory in the spool that the agent cannot remove: only root can (p5-analytics 4.5)
 	StateDiskShort      = "state_disk_short"      // the state disk is short of room and the listed spool does not account for it: ctrlz-dns is restarted to free files it may hold deleted (p5-analytics 4.7)
 	HostFilterUnread    = "host_filter_unread"    // the host's ruleset could not be read for several rounds: the fault host_filter stands for it (p6-ops 7.5)
+	HostFilterFound     = "host_filter_found"     // a packet filter of the host reaches the node; the line names the table and chain (p6-ops 7.5)
 	RunShort            = "run_short"             // /run is short of room: ctrlz-dns, which can write there, is restarted (p5-analytics 4.7)
 	SpoolOverrun        = "spool_overrun"         // ctrlz-dns makes spool files as fast as the agent removes them: it is restarted (p5-analytics 4.7)
 	CatalogDisk         = "catalog_disk"          // less than 2 GiB free: the catalogue is not fetched (p6-catalog 11.3)

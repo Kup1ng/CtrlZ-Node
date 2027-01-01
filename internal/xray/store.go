@@ -90,6 +90,12 @@ type persisted struct {
 	// process was started with: the slots outlive the agent, so a change of the node
 	// addresses while the agent was down is found by comparing it at the next start.
 	BaseSig string `json:"base_sig,omitempty"`
+	// Bare: the process of the active slot started with no exit, or was switched to with none
+	// from one that was bare, and none has gone in since, so a switch away from it has no
+	// connections made beside an exit to drain (7.5 step 5). The zero value means
+	// "may have carried one": a lost state, or one from an agent before this field, must not get
+	// a running slot stopped under its connections.
+	Bare bool `json:"bare,omitempty"`
 	// CandidateRun is the run id of the last xray.candidate this agent acted on.
 	CandidateRun string `json:"candidate_run,omitempty"`
 	// Healthy is what the last list called healthy and of which process, for an agent that
@@ -181,6 +187,11 @@ func (m *Manager) goodPath(id string) string {
 func (m *Manager) saveState() error {
 	if m.staged {
 		return nil // replaceSet saves what it commits, or nothing
+	}
+	// Whatever path put an exit in, its record ends Bare. The trial record is saved before the
+	// add, so a crash cannot leave a process with an exit under a record that says bare.
+	if len(m.st.Running) > 0 || len(m.st.Retired) > 0 || m.st.Trial != nil {
+		m.st.Bare = false
 	}
 	m.st.Held = m.heldRecords()
 	b, err := json.Marshal(&m.st)

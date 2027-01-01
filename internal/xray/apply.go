@@ -78,6 +78,10 @@ func (m *Manager) reconcile(ctx context.Context) {
 	switch cur := m.baseSignature(); {
 	case m.st.BaseSig == "":
 		m.st.BaseSig = cur
+	case cur == m.st.BaseSig:
+		// Also after a request that ended with no switch, dropped or out of tries, for a base
+		// that has been taken back since: nothing of it is left to hold the next change.
+		m.baseTried = ""
 	case cur != m.st.BaseSig && cur != m.baseTried && m.slotUp:
 		m.baseTried = cur
 		m.queueRebuild(rbBase, "")
@@ -350,6 +354,10 @@ func (m *Manager) ensureActive(ctx context.Context) {
 	if m.st.Version != m.version {
 		m.st.Version = m.version
 	}
+	// Taken before the file is written: the pair table can be applied while the unit starts,
+	// and a base that the process never read must not go on record as the one it runs with.
+	// The other way round costs one rebuild that changes nothing.
+	sig := m.baseSignature()
 	if m.writeActive() != nil {
 		// An older file holds all of the running set and maybe more, which is on record and is
 		// called out again: better than a node with no exit at all.
@@ -378,7 +386,7 @@ func (m *Manager) ensureActive(ctx context.Context) {
 		return
 	}
 	if fresh && !m.st.Stale {
-		m.st.BaseSig = m.baseSignature()
+		m.st.BaseSig = sig
 	}
 	m.rewatch(ctx)
 	m.afterRestart()
@@ -980,7 +988,7 @@ func (m *Manager) dropUnwanted(ctx context.Context) {
 		}
 		m.tieLeaving(ctx)
 		if len(old.drain) > 0 || old.stateful {
-			m.endDrain(ctx) // a stop, and the file with the credential goes
+			m.endDrain(ctx, "a removal") // a stop, and the file with the credential goes
 		}
 		for _, id := range ids {
 			m.forgetGen(id)
@@ -1106,7 +1114,7 @@ func (m *Manager) finishOld(ctx context.Context, h oldHold, mute bool) {
 	if d != nil {
 		m.takeOutNoted(ctx, d.Slot, d.Version, h.drain)
 		if h.stateful {
-			m.endDrain(ctx)
+			m.endDrain(ctx, "a removal")
 		}
 	}
 }
@@ -1114,6 +1122,8 @@ func (m *Manager) finishOld(ctx context.Context, h oldHold, mute bool) {
 // ---- supervision, 7.5 step 4 ---------------------------------------------------
 
 func (m *Manager) tick(ctx context.Context) {
+	// A tick ends drains and runs rebuilds of its own, and no step need follow it.
+	defer m.notePorts()
 	now := m.opt.Now()
 	m.syncGuard(ctx)
 	switch {
@@ -2219,6 +2229,7 @@ func (m *Manager) expireRetired(ctx context.Context, now time.Time) {
 		m.noteLeaving(m.st.Slot, r)
 	}
 	m.st.Retired = keep
+	m.notePorts()
 	m.tieLeaving(ctx)
 	_ = m.saveState()
 	// The list without these addresses goes out before their ports are free: the next add of this

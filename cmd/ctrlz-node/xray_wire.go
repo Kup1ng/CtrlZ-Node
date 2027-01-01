@@ -1,6 +1,7 @@
 package main
 
 import (
+	"log"
 	"path/filepath"
 
 	"github.com/Kup1ng/CtrlZ-Node/internal/agent"
@@ -57,6 +58,7 @@ func xrayOptions(cfg *agent.Config) xray.Options {
 		Faults:         cfg.Faults,
 		Publish:        cfg.DNS.Publish,
 		Alert:          cfg.Alert,
+		Logf:           log.Printf,
 		Resolve:        xray.UnboundResolver(unbound),
 		NodeAddrs:      xrayNodeAddrs(cfg),
 		Unbound:        unbound,

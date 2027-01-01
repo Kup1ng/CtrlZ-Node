@@ -1774,3 +1774,66 @@ func TestUpgradeUnboundExcusesALineCutDuringTheSecondLook(t *testing.T) {
 		t.Fatalf("%d walks, want one for each look", walks)
 	}
 }
+
+// A rollback installs a kept set because its name is there, so every file and directory of a new set
+// is on disk before the set takes its name, and the name before the host changes. A flush that fails
+// ends the run with nothing changed.
+func TestUpgradeUnboundPutsTheKeptSetOnDiskBeforeAnythingChanges(t *testing.T) {
+	for name, fail := range map[string]string{
+		"every flush works":              "",
+		"a package does not flush":       "unbound.deb",
+		"the directory of names fails":   "unbound",
+		"the directory above that fails": "ctrlz-upgrade",
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newDebsHost(t)
+			h.withPreviousNodeCopy(t)
+			h.publish(t, signv1.Kind_KIND_UNBOUND, "unbound", 7, goodFiles("v7"))
+			final := filepath.Join(h.env.KeepDir, "unbound", "7")
+			// before holds what was flushed while the set had not its name yet, after what was flushed
+			// once it had; both only until apply-debs.sh runs.
+			before, after := map[string]bool{}, map[string]bool{}
+			applied := false
+			h.runner.onSh = func(string, string, io.Writer) error { applied = true; return nil }
+			h.env.Flush = func(p string) error {
+				if !applied {
+					if _, err := os.Lstat(final); err != nil {
+						before[filepath.Base(p)] = true
+					} else {
+						after[p] = true
+					}
+				}
+				if fail != "" && filepath.Base(p) == fail {
+					return errors.New("input/output error")
+				}
+				return nil
+			}
+			err := h.env.DoDebs(context.Background(), KindUnbound, 7, false)
+			if fail != "" {
+				if err == nil || !strings.Contains(err.Error(), "nothing was changed") {
+					t.Fatalf("caught: a failed flush that is not an error; err = %v", err)
+				}
+				if applied || strings.Contains(h.runner.seen(), "restart") {
+					t.Fatalf("caught: the host changed after a failed flush: %s", h.runner.seen())
+				}
+				if got := h.kept(t); len(got) != 0 {
+					t.Fatalf("caught: a set left after a failed flush: %v", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range []string{"apply-debs.sh", "manifest.json", "debs", "unbound.deb", "libunbound8.deb", "dns-root-data.deb"} {
+				if !before[f] {
+					t.Errorf("caught: %s was not flushed before the set took its name (flushed: %v)", f, before)
+				}
+			}
+			for _, d := range []string{filepath.Dir(final), h.env.KeepDir, filepath.Dir(h.env.KeepDir)} {
+				if !after[d] {
+					t.Errorf("caught: %s was not flushed between the rename and the install", d)
+				}
+			}
+		})
+	}
+}

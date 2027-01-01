@@ -302,8 +302,13 @@ func clientHello(sni string) ([]byte, error) {
 // openProxied connects to the proxy from src, names sni, waits for the site's first byte and then
 // tells the site what to do. The time returned is from the dial to that first byte.
 func openProxied(d *nsDialer, src, sni string, cmd byte, timeout time.Duration) (net.Conn, time.Duration, error) {
+	return openProxiedAt(d, proxyIP, src, sni, cmd, timeout)
+}
+
+// openProxiedAt is openProxied to another PROXY_IP, for the case that moves it.
+func openProxiedAt(d *nsDialer, addr, src, sni string, cmd byte, timeout time.Duration) (net.Conn, time.Duration, error) {
 	start := time.Now()
-	c, err := d.dial(src, proxyIP+":443", timeout)
+	c, err := d.dial(src, addr+":443", timeout)
 	if err != nil {
 		return nil, 0, err
 	}

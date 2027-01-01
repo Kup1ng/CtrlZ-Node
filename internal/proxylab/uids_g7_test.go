@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -358,30 +359,33 @@ func TestUidsFiles(t *testing.T) {
 	s := uidsSetup(t)
 	s.uidsNode(t)
 
-	// A change of the node's own addresses rebuilds in the idle slot, so both slots have files and
-	// the old one still drains.
-	first := activeSlot()
-	cfg := uidsConfig()
-	cfg.FreeAdvertisedIp = ip4(freeIP2)
-	s.hub.configure(cfg)
+	// The case needs both slots with their files, the old one still draining: a process of the one
+	// in charge then has another slot's files beside it that it must not open. A switch while the
+	// node started may have left that state already, and a change of the node's addresses would
+	// then only wait for the drain to end (p4b-proxy 7.5 step 5), far longer than this case waits.
+	// So the state is used as it stands, and made by such a change otherwise.
 	slotFiles := func(slot string) []string {
 		return []string{etcDir + "/xray/" + slot + ".json", etcDir + "/xray/" + slot + ".version"}
 	}
-	var slot string
-	rebuilt := eventually(2*time.Minute, time.Second, func() bool {
-		slot = activeSlot()
-		if slot == first || !active(slotUnit(slot)) {
-			return false
-		}
-		return !slices.ContainsFunc(append(slotFiles("a"), slotFiles("b")...), func(p string) bool {
-			_, err := os.Stat(p)
-			return err != nil
+	// A drain ends at its time, or with a fault that no case here makes. The reads below take
+	// seconds, so this much of it left holds the state until the last of them.
+	const margin = 3 * time.Minute
+	slot, until, ok := drainStanding(margin, slotFiles)
+	r.add("drain_found", ok)
+	if !ok {
+		cfg := uidsConfig()
+		cfg.FreeAdvertisedIp = ip4(freeIP2)
+		s.hub.configure(cfg)
+		// A drain with less than the margin left is waited out before the change is made.
+		eventually(margin+2*time.Minute, time.Second, func() bool {
+			slot, until, ok = drainStanding(margin, slotFiles)
+			return ok
 		})
-	})
-	if !rebuilt {
-		t.Fatalf("no second slot after a change of the node's addresses: active %s", slot)
 	}
-	other := first
+	if !ok {
+		t.Fatalf("no drain beside the slot in charge after a change of the node's addresses: active %s", activeSlot())
+	}
+	other := map[string]string{"a": "b", "b": "a"}[slot]
 
 	state := nodePaths(t, stateDir, true)
 	etc := nodePaths(t, etcDir, false) // a directory there shows only what was bound into it
@@ -420,5 +424,33 @@ func TestUidsFiles(t *testing.T) {
 	r.add("state_inside", len(inside)+len(inCtl))
 	r.check(slices.Contains(outside, stateDir), "with the group ctrlz %s is closed outside too: the control says nothing", stateDir)
 	r.check(len(inside)+len(inCtl) == 0, "%s is open inside the unit for the group ctrlz: %v %v", stateDir, inside, inCtl)
+	// The reads above say something only if the two slots stood through them.
+	now, still, ok := drainStanding(0, slotFiles)
+	r.check(ok && now == slot && still == until,
+		"the drain of slot %s did not stand through the case (slot %s is in charge now, not %s), so a read above may have failed for that alone",
+		other, now, slot)
 	r.done()
+}
+
+// drainStanding reads which slot is in charge and when the drain of the other ends. ok says that
+// the other drains with more than margin left, both units run and both slots have their files.
+func drainStanding(margin time.Duration, files func(slot string) []string) (slot string, until int64, ok bool) {
+	var st struct {
+		Slot  string `json:"slot"`
+		Drain *struct {
+			Slot  string `json:"slot"`
+			Until int64  `json:"until"`
+		} `json:"drain"`
+	}
+	b, err := os.ReadFile(filepath.Join(stateDir, "xray", "state.json"))
+	if err != nil || json.Unmarshal(b, &st) != nil || st.Drain == nil || st.Drain.Slot == st.Slot ||
+		time.Until(time.Unix(0, st.Drain.Until)) <= margin || !active(unitXrayA) || !active(unitXrayB) {
+		return st.Slot, 0, false
+	}
+	for _, p := range slices.Concat(files("a"), files("b")) {
+		if _, err := os.Stat(p); err != nil {
+			return st.Slot, 0, false
+		}
+	}
+	return st.Slot, st.Drain.Until, true
 }

@@ -79,6 +79,10 @@ type Options struct {
 	// Publish is DNS.Publish of the agent: the locations list goes to dns through it.
 	Publish func(*sock.Msg) error
 	Alert   alert.Alerter
+	// Logf writes a journal line for what happens to the slots: a rebuild, a switch and the end
+	// of a drain, each with its reason and the slot's letter. It is never given an address, a
+	// port, an exit's name or id, or a text of Xray. Nil writes nothing.
+	Logf func(format string, args ...any)
 	// Sockets is the count of 5.5 rule 2, the only bound on the sockets of a silent TLS
 	// or REALITY handshake. Nil is refused: no slot starts without it, unless
 	// AllowNoSockets says this is a test or a lab build.
@@ -168,10 +172,16 @@ type Manager struct {
 	fresh bool
 	wake  chan struct{}
 	view  hbViewBox
+	// called is what CalledPorts returns; the loop writes it.
+	called atomic.Pointer[dialled]
 
 	probeCh chan probeResult
 
 	// Everything below belongs to the loop goroutine.
+	// dials is what notePorts read out of each fragment; dialPass counts its passes.
+	dials    map[string]*dialEntry
+	dialPass uint64
+
 	st      persisted
 	wanted  map[string]*cfgRec
 	order   []string
@@ -212,7 +222,9 @@ type Manager struct {
 	// own state; guardEv wakes the loop.
 	guardNow atomic.Bool
 	cut      atomic.Bool
-	guardEv  chan struct{}
+	// cutFailed says, for slot a and slot b, that the last stop stopSlots asked for failed.
+	cutFailed [2]atomic.Bool
+	guardEv   chan struct{}
 
 	// death is how the active slot's process ended, read in the window of auto-restart
 	// (UnitStatus.AutoRestart) before systemd resets it.
@@ -303,6 +315,9 @@ func New(o Options) *Manager {
 	}
 	if o.Alert == nil {
 		o.Alert = alert.Discard{}
+	}
+	if o.Logf == nil {
+		o.Logf = func(string, ...any) {}
 	}
 	if o.Unbound == "" {
 		o.Unbound = "127.0.0.10:5300"
@@ -413,6 +428,8 @@ type watchState struct {
 // restart of the agent must not cut a connection (the units are not tied to it).
 func (m *Manager) Run(ctx context.Context) {
 	m.loadState()
+	// The first host filter check does not wait for the first pass, which can take minutes.
+	m.notePorts()
 	m.lastQuiet = m.opt.Now()
 	if !m.awaitGuard(ctx) {
 		return
@@ -589,8 +606,9 @@ func (m *Manager) guardLost() bool { return !m.guardNow.Load() || m.cut.Load() }
 
 // stopSlots stops both units. It is safe from any goroutine and idempotent.
 func (m *Manager) stopSlots(ctx context.Context) {
-	_ = m.opt.Units.Stop(ctx, "a")
-	_ = m.opt.Units.Stop(ctx, "b")
+	for i, slot := range []string{"a", "b"} {
+		m.cutFailed[i].Store(m.opt.Units.Stop(ctx, slot) != nil)
+	}
 }
 
 // syncGuard brings the loop's state to the guard's: the guard turning off ends the
@@ -625,6 +643,11 @@ func (m *Manager) guardOff() {
 	if d := m.st.Drain; d != nil {
 		m.dropSlotFile(d.Slot)
 		m.st.Drain = nil
+		line := drainEndedLine
+		if m.cutFailed[0].Load() && d.Slot == "a" || m.cutFailed[1].Load() && d.Slot == "b" {
+			line = drainStuckLine // enforceOff stops it again, and alerts
+		}
+		m.opt.Logf(line, d.Slot, "the guard is off")
 	}
 	m.dropRebuild()
 	_ = m.saveState()
@@ -663,6 +686,7 @@ func (m *Manager) removalWaits() bool {
 
 // step takes the newest snapshot, if any, and reconciles.
 func (m *Manager) step(ctx context.Context) {
+	defer m.notePorts()
 	m.mu.Lock()
 	s, fresh := m.snap, m.fresh
 	m.fresh = false
@@ -676,6 +700,9 @@ func (m *Manager) step(ctx context.Context) {
 			m.order = append(m.order, c.hex)
 		}
 		sort.Slice(m.order, func(i, j int) bool { return m.order[i] < m.order[j] })
+		// The new exits are told before the pass that dials them; the deferred call then
+		// drops what the pass took out.
+		m.notePorts()
 		m.saveWanted(s.configs)
 		if !slices.Equal(m.st.NodeAddrs, s.addrs) {
 			m.st.NodeAddrs = s.addrs

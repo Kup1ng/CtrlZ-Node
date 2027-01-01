@@ -229,3 +229,17 @@ func TestMemberAddrsHoldDnsProxyAndFree(t *testing.T) {
 		t.Error("a nil table gave addresses")
 	}
 }
+
+// nftables refuses to Xray the panel addresses that finalRules does: the two come from one source,
+// since the drain of a base change waits on it (p4b-proxy 5.5). Mutation caught: the list not
+// handed to the agent.
+func TestXrayNodeAddrsHandTheFirewallThePanel(t *testing.T) {
+	cfg := &agent.Config{Root: t.TempDir(), Conf: conf.Agent{PanelAddrs: []netip.Addr{netip.MustParseAddr("203.0.113.9")}}}
+	xrayNodeAddrs(cfg)
+	if cfg.PanelDeny == nil {
+		t.Fatal("the agent is given no panel addresses")
+	}
+	if got := cfg.PanelDeny(); !slices.Equal(got, cfg.Conf.PanelAddrs) {
+		t.Errorf("got %v", got)
+	}
+}

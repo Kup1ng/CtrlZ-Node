@@ -17,6 +17,7 @@
 rules:
   - {id: resend, from: "p4-nodes 7.7, one lost datagram to a plain upstream is not a SERVFAIL"}
   - {id: a1, from: "p5-analytics 11.2 A1, the analytics level of a query"}
+  - {id: a7, from: "p5-analytics 11.2 A7 and D55, a query with no identity is written nowhere but the free counters"}
   - {id: N5, from: "p4-nodes 11.2 N5 and 7.5, step-1 limits, listeners and the firewall table"}
   - {id: N6, from: "p4-nodes 11.2 N6, upstreams are built in one place"}
   - {id: N7, from: "p4-nodes 11.2 N7 and SC 5.2a, no trace of names, addresses or secrets"}
@@ -42,6 +43,7 @@ rules:
   - {id: blockpage, from: "p4b-proxy 10, 15.1 and 15.11, the block process, the agent's part of it and their two sockets"}
   - {id: grants, from: "p4b-proxy 4.1 to 4.6, 15.1 and 15.11 to 15.13, the Grant table and the table of open connections"}
   - {id: certs, from: "p4-nodes 7.3, the CertBundles the hub sends and the agent takes"}
+  - {id: host-filter, from: "p6-ops 7.5, the fault for a packet filter of the host"}
 
 mutants:
   # --- analytics levels: what is recorded about a tenant's queries ---
@@ -80,6 +82,31 @@ mutants:
     must_fail:
       - pkg: ./internal/telemetry
         tests: [TestLevelsWriteWhatTheContractSays]
+
+  # --- a query with no identity (p5-analytics 11.2 A7, D55) ---
+  - id: a7-recorder-called-with-an-empty-endpoint
+    rule: a7
+    why: What strangers ask, and from where, is written to the spool under no account and sent to the hub.
+    linux: true
+    edits:
+      - file: internal/dns/handler.go
+        old: "\tif res.rec.on && h.cfg.Recorder != nil && id.st != nil {"
+        new: "\tif h.cfg.Recorder != nil && id.st == nil {\n\t\th.cfg.Recorder.Record(&Event{At: now, Level: commonv1.AnalyticsLevel_ANALYTICS_LEVEL_FULL, Action: sharedpolicy.ActionBypass, Stage: sharedpolicy.StageDefault,\n\t\t\tProtocol: protocolOf(req.Transport), Source: req.Source.Addr().Unmap(), QName: qn.Wire(), QType: q.Question[0].Qtype})\n\t}\n\tif res.rec.on && h.cfg.Recorder != nil && id.st != nil {"
+    must_fail:
+      - pkg: ./internal/querypath
+        tests: [TestAStrangersQueryLeavesNoTraceOnAnyTransport]
+
+  - id: a7-free-counter-not-raised
+    rule: a7
+    why: The free path serves strangers and the operator sees no count of it at all.
+    linux: true
+    edits:
+      - file: internal/dns/free.go
+        old: "f.cfg.Count(p, o, uint32(rcode))"
+        new: "_ = uint32(rcode)"
+    must_fail:
+      - pkg: ./internal/querypath
+        tests: [TestAStrangersQueryLeavesNoTraceOnAnyTransport]
 
   # --- which pair an Endpoint belongs to (SC 8a.2 step 2) ---
   - id: pairid-only-an-empty-id-is-the-global-pair
@@ -4672,6 +4699,182 @@ mutants:
       - pkg: ./internal/xray
         tests: [TestThePolicyEndsALegSoonAfterTheExitHasEnded]
 
+  - id: xray-slot-with-no-exit-drained
+    rule: xray
+    why: "A new node keeps a second Xray process for 10 min, and the admin's edit of a WireGuard or Hysteria exit waits for it (p4b-proxy 7.5 step 5)."
+    edits:
+      - file: internal/xray/rebuild.go
+        old: "case bare:"
+        new: "case bare && false:"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestASlotWithNoExitIsNotDrained]
+
+  - id: xray-base-on-record-taken-after-the-start
+    rule: xray
+    why: "An address learnt while a slot starts is taken as refused by it, so nothing rebuilds and its finalRules run without it (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/apply.go
+        old: "m.st.BaseSig = sig"
+        new: "_, m.st.BaseSig = sig, m.baseSignature()"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestATableAppliedDuringAStartReachesTheSlotInCharge]
+
+  - id: xray-slot-whose-exit-is-gone-taken-for-bare
+    rule: xray
+    why: "Disabling a node's only WireGuard, Hysteria or xhttp-h3 exit ends every connection the tenants hold through direct, which had 10 min before (p4b-proxy 7.5 step 5)."
+    edits:
+      - file: internal/xray/rebuild.go
+        old: "case bare:"
+        new: "case bare || len(oldRunning) == 0:"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestASlotWhoseOnlyExitWasDisabledStillDrains]
+
+  - id: xray-record-of-an-exit-leaves-the-slot-bare
+    rule: xray
+    why: "A slot that an exit was added to live is later stopped with no drain, and its direct connections end (p4b-proxy 7.5 step 5)."
+    edits:
+      - file: internal/xray/store.go
+        old: "m.st.Bare = false"
+        new: "m.st.Bare = m.st.Bare && true"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestASlotWhoseOnlyExitWasDisabledStillDrains]
+
+  - id: xray-switch-to-no-exit-not-bare
+    rule: xray
+    why: "A node with no exit drains an empty slot at the second change of its base, and later changes wait 10 min behind it (p4b-proxy 7.5 step 5)."
+    edits:
+      - file: internal/xray/rebuild.go
+        old: "m.st.Bare = bare && len(recs) == 0"
+        new: "m.st.Bare = false && bare && len(recs) == 0"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestASlotThatNeverCarriedAnExitStaysBareOverASwitch]
+
+  - id: xray-slot-of-a-removal-taken-for-bare
+    rule: xray
+    why: "After a node's last exit is removed, a later change of the base ends every connection the tenants hold through direct of the slot the removal started (p4b-proxy 7.5 step 5)."
+    edits:
+      - file: internal/xray/rebuild.go
+        old: "m.st.Bare = bare && len(recs) == 0"
+        new: "m.st.Bare = len(recs) == 0 || bare && false"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestASlotWhoseOnlyExitWasDisabledStillDrains]
+
+  - id: xray-state-without-the-field-read-as-bare
+    rule: xray
+    why: "An upgraded node stops a running slot under the connections tenants hold through it (p4b-proxy 7.5 step 5)."
+    edits:
+      - file: internal/xray/store.go
+        old: "m.fillMaps()\n\tm.loadHolds()"
+        new: "m.fillMaps()\n\tm.st.Bare = len(m.st.Running) == 0\n\tm.loadHolds()"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestASlotFromAnOlderStateIsDrained]
+
+  - id: xray-old-slot-stopped-before-the-list
+    rule: xray
+    why: "New connections dns opens through direct fail for as long as the stop of the old slot takes, up to 10 s (p4b-proxy 7.5 step 5)."
+    edits:
+      - file: internal/xray/rebuild.go
+        old: "m.lastPub = nil\n"
+        new: "m.lastPub = nil\n\tif stopWhy != \"\" {\n\t\t_ = m.opt.Units.Stop(ctx, oldSlot)\n\t}\n"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestASlotWithNoExitIsNotDrained]
+
+  - id: xray-base-tried-kept-over-a-switch
+    rule: xray
+    why: "An address the table takes back and gives again is never refused by the running Xray until the agent restarts (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/rebuild.go
+        old: "if m.baseTried != sig {"
+        new: "if m.baseTried == sig {"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestABaseTakenBackWhileItWaitsIsAskedForAgain]
+
+  - id: xray-base-tried-kept-at-the-running-base
+    rule: xray
+    why: "The same after a rebuild that was dropped or ran out of tries (p4b-proxy 5.5)."
+    edits:
+      - file: internal/xray/apply.go
+        old: "case cur == m.st.BaseSig:"
+        new: "case cur == m.st.BaseSig && cur == \"\":"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestABaseTakenBackWhoseRebuildWasDroppedIsAskedForAgain]
+
+  - id: xray-failed-stop-journalled-at-a-switch
+    rule: xray
+    why: "The operator reads that a slot stopped while its process runs on with its credentials (p4b-proxy 7.5 step 5)."
+    edits:
+      - file: internal/xray/rebuild.go
+        old: "line = switchStuckLine"
+        new: "line = switchStopLine"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestAStopThatFailsIsNotJournalledAsDone]
+
+  - id: xray-failed-stop-journalled-at-a-drain-end
+    rule: xray
+    why: "The same at the end of a drain (p4b-proxy 7.5 step 5)."
+    edits:
+      - file: internal/xray/rebuild.go
+        old: "line = drainStuckLine"
+        new: "line = drainEndedLine"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestAStopThatFailsIsNotJournalledAsDone]
+
+  - id: xray-failed-stop-journalled-when-the-guard-ends-a-drain
+    rule: xray
+    why: "The operator reads that the drain is over while the process runs on with no nft rule in front of it (p4b-proxy 7.5 step 5)."
+    edits:
+      - file: internal/xray/manager.go
+        old: "line = drainStuckLine"
+        new: "line = drainEndedLine"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestADrainThatTheGuardEndsSaysThatItsStopFailed]
+
+  - id: xray-wait-for-a-drain-said-at-every-tick
+    rule: xray
+    why: "The journal fills with one line a second for the 10 min a change waits (p4b-proxy 7.5 step 5)."
+    edits:
+      - file: internal/xray/rebuild.go
+        old: "rb.waitSaid = true"
+        new: "rb.waitSaid = false"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestASecondChangeOfTheNodesAddressesWaitsForTheDrain]
+
+  - id: xray-called-ports-parsed-at-every-tick
+    rule: xray
+    why: "Every tick parses up to 192 fragments of 32 KiB again."
+    edits:
+      - file: internal/xray/ports.go
+        old: "if e == nil {"
+        new: "if e == nil || true {"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestCalledPortsParseAFragmentOnce]
+
+  - id: xray-called-ports-cache-never-swept
+    rule: xray
+    why: "The node keeps every fragment it has ever read, exits that were removed with their credentials among them."
+    edits:
+      - file: internal/xray/ports.go
+        old: "return e.pass != m.dialPass })"
+        new: "return e == nil })"
+    must_fail:
+      - pkg: ./internal/xray
+        tests: [TestCalledPortsParseAFragmentOnce]
+
   - id: xray-policy-not-in-the-base
     rule: xray
     why: "A slot that an older agent started keeps its old policy until some other change rebuilds it (p4b-proxy 5.5)."
@@ -5587,3 +5790,36 @@ mutants:
       - pkg: ./internal/proxy
         tests: [TestTheLegsSendQueueAndMemoryAreRead]
     linux: true
+
+  - id: host-filter-nat-chain-judged-as-a-filter-chain
+    rule: host-filter
+    why: "A healthy host whose Docker publishes a port from 10240 up shows host_filter for good, and a real cut added later raises no new fault (p6-ops 7.5)."
+    edits:
+      - file: internal/agent/hostcheck/filter.go
+        old: 'if base.kind == "nat" {'
+        new: 'if base.kind == "no such type" {'
+    must_fail:
+      - pkg: ./internal/agent/hostcheck
+        tests: [TestHostFilterNatChains]
+
+  - id: host-filter-nat-output-without-the-nodes-calls
+    rule: host-filter
+    why: "A host rule that sends the node's own connections elsewhere, its hub link or an exit, is not reported (p6-ops 7.5)."
+    edits:
+      - file: internal/agent/hostcheck/filter.go
+        old: "j.ports = node.dials()"
+        new: "j.ports = ProductPorts"
+    must_fail:
+      - pkg: ./internal/agent/hostcheck
+        tests: [TestHostFilterNatChains]
+
+  - id: host-filter-tcp-field-read-with-equality-alone
+    rule: host-filter
+    why: "A rule about TCP alone, as native nft writes the Azure agent's, is taken to drop the node's questions to its resolver (p6-ops 7.5)."
+    edits:
+      - file: internal/agent/hostcheck/dns.go
+        old: 'case p.Protocol == "tcp":'
+        new: 'case p.Protocol == "tcp" && m.equality():'
+    must_fail:
+      - pkg: ./internal/agent
+        tests: [TestHostFilterKeepsTheHostsResolver]

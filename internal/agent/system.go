@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -249,6 +250,137 @@ func runHostChecks(ctx context.Context, cfg Config, al alert.Alerter, nodeAddrs 
 	}
 }
 
+// servedAddrs is every address the node answers on, the old ones of an open move included.
+func (a *Agent) servedAddrs() []netip.Addr {
+	dnsOld, proxyOld := a.bindOld()
+	var out []netip.Addr
+	for _, ip := range []netip.Addr{a.dnsIP(), a.proxyIP(), a.freeIP(), dnsOld, proxyOld} {
+		if ip.IsValid() {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+// filterNode is what the host filter check holds the rules against. It is read at each
+// round, since a host gains and loses addresses under a running agent.
+func (a *Agent) filterNode() hostcheck.Node {
+	n := hostcheck.Node{Addrs: a.filterAddrs()}
+	n.HubPort, _ = portOfAddr(a.cfg.Conf.HubAddr())
+	n.Called, n.CalledUDP = a.calledPorts()
+	n.Dialled = a.calledAddrs()
+	// A link-local address is on every interface that is up, on a host that uses no IPv6 too,
+	// so only a global one (a unique local one counts) says that neighbours must find it.
+	if slices.ContainsFunc(n.Addrs, func(p netip.Prefix) bool {
+		ip := p.Addr()
+		return ip.Is6() && !ip.Is4In6() && ip.IsGlobalUnicast()
+	}) {
+		n.Groups = ipv6Groups
+	}
+	if a.cfg.Files == nil {
+		return n
+	}
+	// A hub configured by name is looked up through the host's resolver.
+	if _, err := netip.ParseAddr(a.cfg.Conf.HubHost()); err != nil {
+		n.Resolvers = hostcheck.Resolvers(a.cfg.Files)
+	}
+	if raw, err := a.cfg.Files.ReadFile(unbound.EphemeralPath); err == nil {
+		if lo, hi, err := unbound.ParseEphemeral(raw); err == nil && lo > 0 && hi >= lo {
+			n.Ephemeral = hostcheck.PortRange{Lo: uint32(lo), Hi: uint32(hi)}
+		}
+	}
+	return n
+}
+
+// calledPorts is what hostcheck.Node holds as Called and CalledUDP. An upstream with no port of its own uses
+// 53, 443 or 853, which are product ports and count anyway.
+func (a *Agent) calledPorts() (both, udp []hostcheck.PortRange) {
+	for _, u := range a.nodeCfg.Load().GetUpstreams() {
+		hostport, _, _ := strings.Cut(u.GetAddress(), "/") // a DoH address carries its path
+		if p, ok := portOfAddr(hostport); ok {
+			both = append(both, hostcheck.PortRange{Lo: p, Hi: p})
+		}
+	}
+	for _, part := range a.cfg.Parts {
+		if c, ok := part.(PortCaller); ok {
+			b, u := c.CalledPorts()
+			both, udp = append(both, b...), append(udp, u...)
+		}
+	}
+	return both, udp
+}
+
+// calledAddrs is what hostcheck.Node holds as Dialled: the panel, the upstreams and the exits, as
+// far as they are known as addresses. A name is not looked up for this.
+func (a *Agent) calledAddrs() []netip.Addr {
+	out := slices.Clone(a.cfg.Conf.Panel())
+	a.nftTable.mu.Lock()
+	out = append(out, a.nftTable.panel...) // what the hub's name answered
+	a.nftTable.mu.Unlock()
+	for _, u := range a.nodeCfg.Load().GetUpstreams() {
+		if ip, ok := netip.AddrFromSlice(u.GetBootstrapIp()); ok {
+			out = append(out, ip.Unmap())
+		}
+		hostport, _, _ := strings.Cut(u.GetAddress(), "/")
+		host, _, err := net.SplitHostPort(hostport)
+		if err != nil {
+			host = strings.Trim(hostport, "[]") // no port of its own
+		}
+		if ip, err := netip.ParseAddr(host); err == nil {
+			out = append(out, ip.Unmap())
+		}
+	}
+	for _, part := range a.cfg.Parts {
+		if c, ok := part.(PortCaller); ok {
+			out = append(out, c.CalledAddrs()...)
+		}
+	}
+	return out
+}
+
+// portOfAddr is the port of a "host:port".
+func portOfAddr(hostport string) (uint32, bool) {
+	_, port, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return 0, false
+	}
+	p, err := strconv.ParseUint(port, 10, 16)
+	return uint32(p), err == nil
+}
+
+// The groups every IPv6 host listens on: all nodes, where router advertisements arrive, and the
+// solicited-node groups, where a neighbour asks for one of its addresses. A drop of either ends
+// the host's IPv6 while every unicast address stays untouched.
+var ipv6Groups = []netip.Prefix{netip.MustParsePrefix("ff02::1/128"), netip.MustParsePrefix("ff02::1:ff00:0/104")}
+
+// filterAddrs is every destination a packet to the node can carry. The served addresses are not
+// enough: replies to recursion, the hub link and the exits come back to the host's default
+// address, the free Unbound's to its outgoing one, and dns and Xray reach the Unbounds and each
+// other over loopback. So it is every address of the host. A container's address is not one of
+// them, which keeps Docker's drops out. The multicast groups are not here (hostcheck.Node.Groups).
+// With the interfaces unread the list is empty, and then
+// no destination proves a rule harmless.
+func (a *Agent) filterAddrs() []netip.Prefix {
+	if a.cfg.LocalAddrs == nil {
+		return nil
+	}
+	host, err := a.cfg.LocalAddrs()
+	if err != nil {
+		return nil
+	}
+	out := []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("::1/128")}
+	add := func(ip netip.Addr) {
+		if ip = ip.Unmap(); ip.IsValid() {
+			out = append(out, netip.PrefixFrom(ip, ip.BitLen()))
+		}
+	}
+	for _, ip := range append(host, a.servedAddrs()...) {
+		add(ip)
+	}
+	add(a.cfg.Conf.FreeOutgoingInterface)
+	return out
+}
+
 // hostFilter is the check of p6-ops 7.5: the fault host_filter stands while a table of the host,
 // not the agent's, filters what reaches the node. An nft that cannot be asked leaves the fault as
 // it was, because a busy nft is no evidence of a change. When it cannot be asked for
@@ -261,21 +393,26 @@ func (a *Agent) hostFilter(ctx context.Context) {
 	if a.cfg.SkipHostChecks {
 		return
 	}
-	bad, known := hostcheck.HostFilter(ctx, a.cfg.Runner, "inet", nft.Table)
+	found, err := hostcheck.HostFilter(ctx, a.cfg.Runner, "inet", nft.Table, a.filterNode())
 	if ctx.Err() != nil {
 		return // the agent is stopping: the read was cut, not refused
 	}
-	if known {
+	if err == nil {
 		if a.filterUnread >= hostcheck.UnknownRounds {
 			alert.Clear(a.al, alert.HostFilterUnread)
 		}
 		a.filterUnread = 0
-		a.cfg.Faults.Set(hubv1.NodeFault_NODE_FAULT_HOST_FILTER, bad)
+		a.cfg.Faults.Set(hubv1.NodeFault_NODE_FAULT_HOST_FILTER, found != "")
+		if found == "" {
+			alert.Clear(a.al, alert.HostFilterFound)
+			return
+		}
+		a.al.Alert(alert.Alert{Code: alert.HostFilterFound, Detail: "a packet filter of the host reaches the node: " + found})
 		return
 	}
 	a.filterUnread++
 	if a.filterUnread >= hostcheck.UnknownRounds {
-		a.al.Alert(alert.Alert{Code: alert.HostFilterUnread, Detail: "the host ruleset cannot be read, so its packet filter is not checked"})
+		a.al.Alert(alert.Alert{Code: alert.HostFilterUnread, Detail: "the host ruleset cannot be read, so its packet filter is not checked: " + err.Error()})
 		a.cfg.Faults.Set(hubv1.NodeFault_NODE_FAULT_HOST_FILTER, true)
 	}
 }

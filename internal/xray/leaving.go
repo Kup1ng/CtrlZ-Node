@@ -194,8 +194,10 @@ func (m *Manager) forgetGen(id string) {
 // file says. From a written file that is the running set and nothing else, so nothing that was
 // leaving the slot is in it. (A record with no process yet would otherwise be tied to the new
 // one, which never had it, and a stateful one would then ask for a rebuild or for another
-// restart.) From a file that could not be written the records stay.
+// restart.) From a file that could not be written the records stay. With nothing in the running
+// set the new process is bare: no exit of it is on any list, whatever an older file holds.
 func (m *Manager) startedFresh() {
+	m.st.Bare = len(m.st.Running) == 0
 	if !m.st.Stale {
 		var gone []string
 		m.st.Leaving = slices.DeleteFunc(m.st.Leaving, func(l leavingRec) bool {

@@ -65,8 +65,10 @@ func writeIdentity(t testing.TB, h *hubSide) {
 		write(filepath.Join(stateDir, "keys", name), b, 0o600, agentUID, groupGID)
 	}
 	write(filepath.Join(etcDir, "root.json"), root, 0o644, 0, 0)
-	conf := "hub=" + hubIP + "\ndns_bind_ip=" + dnsIP + "\ndns_advertised_ip=" + dnsIP +
-		"\nproxy_bind_ip=" + proxyIP + "\nproxy_advertised_ip=" + proxyIP + "\n"
+	conf := "hub=" + hubIP + "\ndns_bind_ip=" + labSelf.confDNS + "\ndns_advertised_ip=" + labSelf.confDNS + "\n"
+	if labSelf.confProxy != "" {
+		conf += "proxy_bind_ip=" + labSelf.confProxy + "\nproxy_advertised_ip=" + labSelf.confProxy + "\n"
+	}
 	write(filepath.Join(etcDir, "agent.conf"), []byte(conf), 0o644, 0, 0)
 }
 

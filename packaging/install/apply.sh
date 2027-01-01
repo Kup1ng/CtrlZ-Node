@@ -399,7 +399,11 @@ put_chrony_conf() {
 			cp -p "$dest" "$STAGE/chrony.conf.prev"
 			CHRONY_PREV="$STAGE/chrony.conf.prev"
 			if [ ! -e "$dest.ctrlz-orig" ]; then
-				cp -p "$dest" "$dest.ctrlz-orig"
+				# It is never copied again once the name is there, so the name must not come first.
+				cp -p "$dest" "$dest.ctrlz-orig.new"
+				sync "$dest.ctrlz-orig.new" || die "the host's chrony.conf could not be saved to disk"
+				mv -f "$dest.ctrlz-orig.new" "$dest.ctrlz-orig"
+				sync "${dest%/*}" || die "the host's chrony.conf could not be saved to disk"
 				CHRONY_ORIG_NEW=1
 			fi
 		else
@@ -846,6 +850,14 @@ apply_services() {
 KEEP=/var/lib/ctrlz-upgrade/node
 PREV_VERSION=
 
+# A name is read as proof that what stands under it is whole: the upgrade unit resumes a cut run when
+# both kept copies are there, and takes node.running as proof that the build is in. ext4 can put a new
+# name in its journal before the data of the files under it is written, so after a power cut the name
+# is there and the files are empty. Each such name is therefore given only after its content is on
+# disk, and the name itself is flushed before anything relies on it. `sync FILE` is fsync of that one
+# file or directory; `sync -f` flushes the whole file system a path is on. Both report a write error,
+# which plain `sync` does not.
+
 keep_copy() {
 	# The version that ran before is the running one, which after a rollback is below the floor.
 	for f in /etc/ctrlz/versions/node.running /etc/ctrlz/versions/node; do
@@ -871,6 +883,8 @@ keep_copy() {
 	# copy to its manifest and refuses any file the manifest does not list, so a copy that carried
 	# chrony.conf.prev could never be rolled back to.
 	rm -f "$KEEP/$VERSION.new/chrony.conf.prev"
+	# Before the rename: the name $KEEP/$VERSION says the copy is whole (p7-admin-ops 10.3.1).
+	sync -f "$KEEP/$VERSION.new" || { rm -rf "$KEEP/$VERSION.new"; die 'the copy of the bundle could not be flushed to disk'; }
 	rm -rf "$KEEP/$VERSION"
 	mv "$KEEP/$VERSION.new" "$KEEP/$VERSION"
 	# The copy of the build that ran before is the way back, and a copy that a script from before P7 made
@@ -880,6 +894,9 @@ keep_copy() {
 	if [ -n "$PREV_VERSION" ] && [ "$PREV_VERSION" != "$VERSION" ] && [ -d "$KEEP/$PREV_VERSION" ] && [ ! -L "$KEEP/$PREV_VERSION" ]; then
 		rm -f "$KEEP/$PREV_VERSION/chrony.conf.prev"
 	fi
+	# The new name and the removal just above, both before the caller stops a service. A scratch file
+	# that came back after a power cut would make ctrlz-verify refuse the way back.
+	sync -f "$KEEP" || die 'the kept copy of the bundle could not be flushed to disk'
 }
 
 # prune_copies keeps this version and the one that ran before it, and removes every other name.
@@ -898,7 +915,19 @@ prune_copies() {
 write_version() {
 	printf '%s\n' "$2" >"$1.new"
 	chmod 0644 "$1.new"
+	# A first install renames over no file, and ext4 then does not flush for us: an empty version file
+	# refuses every later upgrade.
+	sync "$1.new" || die 'a version file could not be flushed to disk'
 	mv -f "$1.new" "$1"
+	sync "${1%/*}" || die 'a version file could not be flushed to disk'
+}
+
+# flush_host puts what the run installed on disk before a version file or a removed copy says it is
+# in: binaries, units, configuration, keys and the agent's directories. A new file has no rename over
+# an old one that would flush it.
+flush_host() {
+	sync -f /usr/local/bin /usr/local/sbin /etc /var/lib/ctrlz /var/lib/ctrlz-upgrade ||
+		die 'what was installed could not be flushed to disk; the version was not recorded'
 }
 
 apply_version() {
@@ -906,6 +935,7 @@ apply_version() {
 	# written first and the running version after it, so the floor is never below what runs. The
 	# upgrade reads the running one to refuse anything not above it, and ctrlz-verify the floor to
 	# refuse a rollback (SC 13, p7-admin-ops 10.3).
+	flush_host
 	write_version /etc/ctrlz/versions/node "$VERSION"
 	write_version /etc/ctrlz/versions/node.running "$VERSION"
 	prune_copies
@@ -916,6 +946,7 @@ apply_version() {
 # would still take. The kept copy of the version that was left goes, so that a second rollback finds
 # none, and nothing else is pruned: the copy of VERSION is the one in use.
 apply_rollback_version() {
+	flush_host
 	write_version /etc/ctrlz/versions/node.running "$VERSION"
 	[ ! -L "$KEEP/$LEAVING" ] || return 0
 	# The copy leaves its name by one rename and is deleted after that: the unit takes "the copy is gone"

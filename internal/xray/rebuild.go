@@ -32,12 +32,54 @@ const (
 	rbUpgrade                       // a new release (7.7)
 )
 
-// waitsForDrain: an add, an edit, an upgrade or a stuck remote waits for the idle
-// slot to finish draining, at most 10 min, and cuts nothing. Every other reason stops
-// the draining slot first and its connections end (7.5 step 5).
-func (r rbReason) waitsForDrain() bool {
-	return r == rbAdd || r == rbStuck || r == rbUpgrade
+// The journal lines of the slots (Options.Logf): what happened, why, and the slot by its letter.
+const (
+	rebuildLine    = "xray: rebuild in slot %s for %s"
+	drainWaitLine  = "xray: the rebuild for %s waits for the drain of slot %s"
+	switchLine     = "xray: switched to slot %s for %s; slot %s drains"
+	switchStopLine = "xray: switched to slot %s for %s; slot %s stopped at once: %s"
+	drainEndedLine = "xray: the drain of slot %s ended: %s"
+	// A stop that failed is not journalled as done. The error's own words stay out of the line:
+	// they are the service manager's.
+	switchStuckLine = "xray: switched to slot %s for %s; slot %s was to stop at once (%s) and the stop failed"
+	drainStuckLine  = "xray: the drain of slot %s ended: %s; the stop of its process failed"
+)
+
+// String is the reason as a journal line names it.
+func (r rbReason) String() string {
+	switch r {
+	case rbAdd:
+		return "an add or edit"
+	case rbBase:
+		return "a changed base"
+	case rbAPI:
+		return "an API error"
+	case rbRemove:
+		return "a removal"
+	case rbStuck:
+		return "a stuck remote"
+	case rbAllSilent:
+		return "the memory of the uid"
+	case rbUpgrade:
+		return "an upgrade"
+	}
+	return "an unknown reason"
 }
+
+// cutsDrain: the reasons that cannot wait for the idle slot to finish draining: an API error
+// while the process runs, the removal of a stateful config and the memory of the uid. The
+// draining slot stops first and its connections end (7.5 step 5). Everything else waits, at
+// most 10 min, and cuts nothing. A change of the base waits too: nftables refuses the addresses
+// it adds to the uid of Xray as well (5.5), a node's at once and the panel's at the agent's next
+// host pass at the latest (agent.Config.PanelDeny), so the slot that runs on reaches none of them
+// for the length of the drain, and the second of two changes of a node's bind addresses (9.1) no
+// longer ends the connections that the first one left draining.
+func (r rbReason) cutsDrain() bool { return r == rbAPI || r == rbRemove || r == rbAllSilent }
+
+// givesWay: an add, an edit, an upgrade or a stuck remote only put something in. Merged with
+// a request of another reason, the request takes that reason, which is what the healthy
+// comparison reads (changesNoFragment, B5 r2-7).
+func (r rbReason) givesWay() bool { return r == rbAdd || r == rbStuck || r == rbUpgrade }
 
 type rebuildReq struct {
 	reason  rbReason
@@ -55,6 +97,11 @@ type rebuildReq struct {
 	// stuck and allSilent say which latches of 5.5 this request holds, also when it was
 	// merged into a request of another reason.
 	stuck, allSilent bool
+	// cut is set by any reason of this request that cannot wait for a drain (cutsDrain),
+	// whichever of them came first.
+	cut bool
+	// waitSaid is set once the journal has said that this request waits for a drain.
+	waitSaid bool
 	// refused holds what a candidate release's own check said about a config while this request
 	// renders the new slot (config id in hex -> text). It is never written to a config's status
 	// during the render: the status is the running release's verdict, and a request that ends
@@ -110,8 +157,8 @@ func (m *Manager) candidateRefusal(rb *rebuildReq, version string, c *cfgRec, te
 // when another reason was merged into it, so its end is reported as an upgrade's.
 func (r *rebuildReq) isUpgrade() bool { return r.reason == rbUpgrade || r.version != "" }
 
-// queueRebuild asks for a rebuild. A request that stops the draining slot outranks
-// one that waits, and an upgrade keeps its version.
+// queueRebuild asks for a rebuild. A request that stops the draining slot stays one
+// whatever is merged into it, and an upgrade keeps its version.
 func (m *Manager) queueRebuild(reason rbReason, version string) {
 	if m.rb == nil {
 		m.rb = &rebuildReq{reason: reason, version: version}
@@ -120,7 +167,7 @@ func (m *Manager) queueRebuild(reason rbReason, version string) {
 		if reason == rbRemove {
 			m.rb.retryAt = time.Time{} // a removal does not wait out another request's long wait
 		}
-		if !reason.waitsForDrain() && m.rb.reason.waitsForDrain() {
+		if !reason.givesWay() && m.rb.reason.givesWay() {
 			m.rb.reason = reason
 		}
 		if reason == rbAllSilent {
@@ -135,6 +182,9 @@ func (m *Manager) queueRebuild(reason rbReason, version string) {
 		m.rb.stuck = true
 	case rbAllSilent:
 		m.rb.allSilent = true
+	}
+	if reason.cutsDrain() {
+		m.rb.cut = true
 	}
 }
 
@@ -289,7 +339,11 @@ func (m *Manager) runRebuild(ctx context.Context) {
 		return
 	}
 	if m.st.Drain != nil {
-		if rb.reason.waitsForDrain() {
+		if !rb.cut {
+			if !rb.waitSaid {
+				rb.waitSaid = true
+				m.opt.Logf(drainWaitLine, rb.reason, m.st.Drain.Slot)
+			}
 			for _, id := range m.order {
 				if m.status[id] == nil {
 					m.setStatus(id, kPending, "", m.wanted[id].hash)
@@ -297,7 +351,7 @@ func (m *Manager) runRebuild(ctx context.Context) {
 			}
 			return
 		}
-		m.endDrain(ctx)
+		m.endDrain(ctx, "a rebuild for "+rb.reason.String()+" cannot wait")
 		m.publish() // without its addresses, before the new slot listens on them
 	}
 	version := rb.version
@@ -391,6 +445,7 @@ func (m *Manager) runRebuild(ctx context.Context) {
 	// short leaves it up, and `systemctl start` does nothing for an active unit, so the
 	// probes below would greet the stale process and the switch would put it in charge
 	// (B5 r1-1). It is stopped, with its file, before the new file is written.
+	m.opt.Logf(rebuildLine, idle, rb.reason)
 	m.abandonIdle(ctx, idle)
 	if st, err := m.opt.Units.Status(ctx, idle); err != nil || st.Active {
 		m.rbFail(rb, "units")
@@ -993,9 +1048,10 @@ func (m *Manager) probeAll(ctx context.Context, slot string, recs []runRec, need
 
 // switchTo moves the map to the new slot: the old slot drains 10 min and stops, or
 // stops at once when a wireguard outbound is in the wanted set or in the old slot's
-// running set, or when the memory of the uid asked for the rebuild (7.5 step 5).
+// running set, when the memory of the uid asked for the rebuild, or when the old slot's
+// process never carried an exit (7.5 step 5).
 func (m *Manager) switchTo(ctx context.Context, rb *rebuildReq, idle, version, sig string, recs []runRec, res map[string]probeResult) {
-	oldSlot, oldVersion := m.st.Slot, m.version
+	oldSlot, oldVersion, bare := m.st.Slot, m.version, m.st.Bare
 	// The candidate is the running release from here on, so what it said about each config is now
 	// that config's state, stamped against the generation that ran before the switch (D106).
 	for _, id := range m.order {
@@ -1035,8 +1091,15 @@ func (m *Manager) switchTo(ctx context.Context, rb *rebuildReq, idle, version, s
 	m.idleStopFailed, m.restartStopFailed = false, false
 	m.silentAdds = 0
 	m.st.BaseSig = sig
+	// Another base was asked for and taken back while it waited: asked for again, it is new.
+	if m.baseTried != sig {
+		m.baseTried = ""
+	}
 	m.st.Running = recs
 	m.st.Retired = nil
+	// A slot with no exit is bare only if the one it leaves was: after the last exit is removed
+	// the tenants go on through direct of the new slot, and it keeps its drain like any other.
+	m.st.Bare = bare && len(recs) == 0
 	for _, r := range recs {
 		m.st.Gens[r.ID] = r.Gen
 		h := &health{}
@@ -1068,9 +1131,24 @@ func (m *Manager) switchTo(ctx context.Context, rb *rebuildReq, idle, version, s
 			delete(m.hl, id)
 		}
 	}
-	if wg || rb.reason == rbAllSilent {
-		_ = m.opt.Units.Stop(ctx, oldSlot)
-		m.dropSlotFile(oldSlot)
+	stopWhy := ""
+	switch {
+	case wg:
+		stopWhy = "a wireguard exit"
+	case rb.reason == rbAllSilent:
+		stopWhy = "the memory of the uid"
+	case bare:
+		// A drain is for the connections made while the node had an exit, and this process never
+		// had one, nor did any it was switched from. Not "has none now": an exit that was just
+		// disabled leaves `direct` with connections that tenants opened beside it, on this slot
+		// and on the one its removal starts, and they keep their 10 min. A new node comes
+		// here when its first list meets a base that changed after its first slot had started,
+		// and a drain kept a second process up for 10 min with every later change that needs the
+		// idle slot waiting behind it. What ends with the stop is at most the connections of
+		// `direct`, which the manager does not count.
+		stopWhy = "it never carried an exit"
+	}
+	if stopWhy != "" {
 		m.st.Drain = nil
 	} else {
 		if stale {
@@ -1078,6 +1156,7 @@ func (m *Manager) switchTo(ctx context.Context, rb *rebuildReq, idle, version, s
 		}
 		m.st.Drain = &drainRec{Slot: oldSlot, Version: oldVersion, Running: oldRunning,
 			Until: m.opt.Now().Add(m.t.Drain).UnixNano()}
+		m.opt.Logf(switchLine, idle, rb.reason, oldSlot)
 	}
 	if rb.isUpgrade() {
 		m.upgrade.ok, m.upgrade.blocked = true, false
@@ -1088,17 +1167,35 @@ func (m *Manager) switchTo(ctx context.Context, rb *rebuildReq, idle, version, s
 	_ = m.saveState()
 	m.refreshView()
 	m.publish()
+	if stopWhy == "" {
+		return
+	}
+	// Only now: under the old list dns would go on dialling `direct` of a process that is on its
+	// way down, for as long as the stop takes (TimeoutStopSec). An agent that dies in between
+	// finds the slot idle and stops it at its start (recover).
+	line := switchStopLine
+	if m.opt.Units.Stop(ctx, oldSlot) != nil {
+		line = switchStuckLine // superviseIdle stops it again, and alerts
+	}
+	m.dropSlotFile(oldSlot)
+	m.opt.Logf(line, idle, rb.reason, oldSlot, stopWhy)
 }
 
-// endDrain stops the draining slot and deletes its file, which holds credentials.
-func (m *Manager) endDrain(ctx context.Context) {
+// endDrain stops the draining slot and deletes its file, which holds credentials. why is
+// for the journal.
+func (m *Manager) endDrain(ctx context.Context, why string) {
 	d := m.st.Drain
 	if d == nil {
 		return
 	}
-	_ = m.opt.Units.Stop(ctx, d.Slot)
+	line := drainEndedLine
+	if m.opt.Units.Stop(ctx, d.Slot) != nil {
+		line = drainStuckLine // superviseIdle stops it again, and alerts
+	}
 	m.dropSlotFile(d.Slot)
 	m.st.Drain = nil
+	m.opt.Logf(line, d.Slot, why)
+	m.notePorts()
 	_ = m.saveState()
 }
 
@@ -1110,13 +1207,13 @@ func (m *Manager) superviseDrain(ctx context.Context, now time.Time) {
 		return
 	}
 	if now.UnixNano() >= d.Until {
-		m.endDrain(ctx)
+		m.endDrain(ctx, "its time is up")
 		m.publish()
 		return
 	}
 	st, err := m.opt.Units.Status(ctx, d.Slot)
 	if err == nil && !st.Active {
-		m.endDrain(ctx)
+		m.endDrain(ctx, "its process ended")
 		m.publish()
 	}
 }
@@ -1201,7 +1298,7 @@ func (m *Manager) recover(ctx context.Context) {
 	}
 	m.st.Retired = nil
 	if m.st.Drain != nil {
-		m.endDrain(ctx)
+		m.endDrain(ctx, "the agent started")
 	}
 	// The other slot is recorded nowhere but as the drain: a rebuild that the stop of the
 	// agent cut short leaves its idle slot running with credentials, and the next rebuild

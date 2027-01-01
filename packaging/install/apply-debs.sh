@@ -1008,7 +1008,15 @@ fi
 if [ "$MODE" = unbound ] && [ -n "$BEFORE" ]; then
 	rm -f "$BEFORE"
 	cp "$TARGETS" "$BEFORE.new"
+	# A later run reads this record after a power cut inside apt: an empty one would forget what was
+	# handed over. It is on disk, content first, before apt is asked. A record that is not is removed,
+	# since its name alone tells the caller that apt may have run.
+	sync "$BEFORE.new" || die "the record of the run could not be written to disk; $NOTHING"
 	mv -f "$BEFORE.new" "$BEFORE"
+	sync "${BEFORE%/*}" || {
+		rm -f "$BEFORE"
+		die "the record of the run could not be written to disk; $NOTHING"
+	}
 fi
 
 # The dry run takes no lock and the real run may wait for one: an apt run by hand can have moved a

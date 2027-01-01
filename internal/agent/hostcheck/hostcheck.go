@@ -129,13 +129,24 @@ func dropInOK(b []byte) bool {
 // HostResolver reports when the host's resolver configuration names one of the
 // node addresses (T-561): condition (b) of SC 5.2a drops the queries that leave
 // a node from its DNS_IP, so a host that resolves through it breaks itself.
-// Both files are read, because with systemd-resolved /etc/resolv.conf holds only
-// the stub and the real servers are in the second.
 func HostResolver(files sysx.Files, nodeAddrs []netip.Addr) []Finding {
 	set := map[netip.Addr]bool{}
 	for _, a := range nodeAddrs {
 		set[a.Unmap()] = true
 	}
+	for _, a := range Resolvers(files) {
+		if set[a] {
+			return []Finding{{Code: alert.HostResolver, Detail: "the host resolver names a node DNS_IP"}}
+		}
+	}
+	return nil
+}
+
+// Resolvers are the servers the host's resolver configuration names. Both files are read,
+// because with systemd-resolved /etc/resolv.conf holds only the stub and the real servers are
+// in the second.
+func Resolvers(files sysx.Files) []netip.Addr {
+	var out []netip.Addr
 	for _, p := range []string{ResolvConf, ResolvedConf} {
 		b, err := files.ReadFile(p)
 		if err != nil {
@@ -148,12 +159,12 @@ func HostResolver(files sysx.Files, nodeAddrs []netip.Addr) []Finding {
 				continue
 			}
 			ns, _, _ := strings.Cut(f[1], "%")
-			if a, err := netip.ParseAddr(ns); err == nil && set[a.Unmap()] {
-				return []Finding{{Code: alert.HostResolver, Detail: "the host resolver names a node DNS_IP"}}
+			if a, err := netip.ParseAddr(ns); err == nil {
+				out = append(out, a.Unmap())
 			}
 		}
 	}
-	return nil
+	return out
 }
 
 // EnsureConntrack raises nf_conntrack_max to want when it is lower, through
